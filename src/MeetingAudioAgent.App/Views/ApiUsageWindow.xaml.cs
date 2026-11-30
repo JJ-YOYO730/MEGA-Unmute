@@ -1,0 +1,147 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Windows;
+using System.Windows.Controls;
+using MeetingAudioAgent.App.Presentation;
+using MeetingAudioAgent.Core.TextProcessing;
+
+namespace MeetingAudioAgent.App.Views;
+
+public partial class ApiUsageWindow : Window
+{
+    private readonly ApiUsageStore usage;
+    private RequestRow[] requests = [];
+    private bool loading;
+
+    public ApiUsageWindow(ApiUsageStore usage, int filter = 0)
+    {
+        this.usage = usage;
+        InitializeComponent();
+        HistoryFilter.SelectedIndex = filter;
+        Loaded += async (_, _) => await RefreshAsync();
+    }
+
+    private async void RefreshUsage_Click(object sender, RoutedEventArgs e) => await RefreshAsync();
+
+    internal async Task RefreshAsync()
+    {
+        if (loading) return;
+        loading = true;
+        RefreshUsage.IsEnabled = false;
+        try
+        {
+            var (summary, history) = await Task.Run(() => (usage.GetReport(), usage.GetRequestHistory()));
+            var totals = new List<UsageRow> { UsageRow.From(Label(null), summary.Speech) };
+            totals.AddRange(Enum.GetValues<TextUsagePurpose>()
+                .Where(purpose => purpose != TextUsagePurpose.Other || summary.Text.ContainsKey(purpose))
+                .Select(purpose => UsageRow.From(Label(purpose), summary.Text.GetValueOrDefault(purpose))));
+            UsageTable.ItemsSource = totals;
+            requests = history.Select(request => new RequestRow(request)).ToArray();
+            FilterHistory();
+            var note = "按服务回传计量，缺少数值时显示 —。";
+            if (summary.SummaryOnlyTextResponses > 0)
+                note += $" 旧版 {summary.SummaryOnlyTextResponses} 次文字应答仅保存了汇总。";
+            if (summary.TextWriteFailed)
+                note += " 部分文本用量写入失败。";
+            UiFeedback.Show(UsageNote, note, summary.TextWriteFailed ? StatusTone.Warning : StatusTone.Info);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or Microsoft.Data.Sqlite.SqliteException)
+        {
+            UiFeedback.Show(UsageNote, "读取用量失败，可稍后刷新。", StatusTone.Warning);
+        }
+        finally { loading = false; RefreshUsage.IsEnabled = true; }
+    }
+
+    private void HistoryFilter_Changed(object sender, SelectionChangedEventArgs e) => FilterHistory();
+    private void HistorySearch_Changed(object sender, TextChangedEventArgs e) => FilterHistory();
+
+    private void FilterHistory()
+    {
+        if (HistoryTable is null || HistoryCount is null) return;
+        var term = HistorySearch.Text.Trim();
+        var previouslySelected = (HistoryTable.SelectedItem as RequestRow)?.Request;
+        var filtered = requests.Where(row => HistoryFilter.SelectedIndex switch
+        {
+            1 => row.Request.Purpose is null,
+            2 => row.Request.Purpose is not null,
+            _ => true
+        }).Where(row => term.Length == 0 || row.Request.Target.Contains(term, StringComparison.OrdinalIgnoreCase)
+            || row.Label.Contains(term, StringComparison.OrdinalIgnoreCase) || row.Request.Model?.Contains(term, StringComparison.OrdinalIgnoreCase) == true).ToArray();
+        HistoryTable.ItemsSource = filtered;
+        HistoryTable.SelectedItem = filtered.FirstOrDefault(row => row.Request == previouslySelected);
+        HistoryCount.Text = filtered.Length == 0 ? "暂无请求记录" : $"{filtered.Length:N0} 笔";
+    }
+
+    private void HistoryTable_Changed(object sender, SelectionChangedEventArgs e)
+    {
+        if (RequestDetails is null) return;
+        if (HistoryTable.SelectedItem is not RequestRow row)
+        {
+            RequestDetails.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var request = row.Request;
+        var details = new List<string> { row.Label };
+        if (request.Target is { Length: > 0 } target && target != "—") details.Add(target);
+        if (StepLabel(request) is { } step) details.Add(step);
+        if (request.Model is { Length: > 0 } model) details.Add(model);
+        if (request.HttpStatus is { } status) details.Add($"HTTP {status}");
+        RequestInfo.Text = string.Join(" · ", details);
+        var tokens = new List<string> { $"输入 {Format(request.InputTokens)}", $"输出 {Format(request.OutputTokens)}", $"合计 {Format(request.TotalTokens)}" };
+        if (request.CachedTokens is { } cached)
+        {
+            var share = request.InputTokens is { } input && input > 0 && cached <= input ? $"（{(double)cached / input:P1}）" : "";
+            tokens.Add($"缓存命中 {Format(cached)}{share}");
+        }
+        if (request.ReasoningTokens is { } reasoning) tokens.Add($"推理 {Format(reasoning)}");
+        RequestTokens.Text = string.Join(" · ", tokens);
+        RequestDetails.Visibility = Visibility.Visible;
+    }
+
+    private static string Label(TextUsagePurpose? purpose) => purpose switch
+    {
+        null => "语音转写", TextUsagePurpose.MeetingExtract => "分块提取", TextUsagePurpose.MeetingMerge => "合并事实",
+        TextUsagePurpose.MeetingBody => "生成纪要", TextUsagePurpose.MeetingWhole => "整场纪要",
+        TextUsagePurpose.DayDigest => "当日重点", TextUsagePurpose.ConnectionTest => "连接测试",
+        TextUsagePurpose.MeetingQuestion => "问会议", _ => "其他文本"
+    };
+
+    private static string Format(long? count) => count?.ToString("N0", CultureInfo.CurrentCulture) ?? "—";
+
+    private static string? StepLabel(ApiUsageRequest request)
+    {
+        if (request.Purpose is null) return request.Step;
+        if (request.Purpose == TextUsagePurpose.MeetingWhole) return null;
+        if (request.Step is not { } key) return null;
+        var parts = key.Split('-');
+        if (!int.TryParse(parts[^1], out var number)) return null;
+        if (key.Contains("-merge-", StringComparison.Ordinal) || key.StartsWith("merge-", StringComparison.Ordinal))
+            return parts.Length >= 3 && int.TryParse(parts[^2], out var level) ? $"第 {level} 层 · 第 {number} 组" : $"第 {number} 组";
+        return $"第 {number} 块";
+    }
+
+    private sealed record UsageRow(string Label, string Input, string Output, string Total, string Responses)
+    {
+        public static UsageRow From(string label, ApiUsageSummary? summary) =>
+            new(label, Format(summary?.InputTokens), Format(summary?.OutputTokens), Format(summary?.TotalTokens),
+                $"{Format(summary?.ReportedResponses ?? 0)} / {Format(summary?.Responses ?? 0)}");
+    }
+
+    private sealed record RequestRow(ApiUsageRequest Request)
+    {
+        public string Label => ApiUsageWindow.Label(Request.Purpose);
+        public string Started => Request.StartedUtc.ToLocalTime().ToString("MM-dd HH:mm:ss", CultureInfo.CurrentCulture);
+        public string Model => string.IsNullOrWhiteSpace(Request.Model) ? "—" : Request.Model;
+        public string Input => Format(Request.InputTokens);
+        public string Output => Format(Request.OutputTokens);
+        public string Cached => Format(Request.CachedTokens);
+        public string Total => Format(Request.TotalTokens);
+        public string Elapsed => Request.Elapsed is not { } time ? "—" : time.TotalMinutes < 1
+            ? $"{time.TotalSeconds:0.0} 秒" : $"{(int)time.TotalMinutes} 分 {time.Seconds} 秒";
+        public string Outcome => Request.Outcome switch
+        {
+            ApiRequestOutcome.Response => "已应答", ApiRequestOutcome.Rejected => "失败",
+            ApiRequestOutcome.Uncertain => "待核对", _ => "进行中"
+        };
+    }
+}

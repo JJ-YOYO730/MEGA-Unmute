@@ -1,0 +1,96 @@
+FFmpeg 9.0.2, Windows x64, standalone ffmpeg.exe
+Official source: https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz
+Source SHA-256: 8C3850283EB25FA026482078A04051E0BE17347B09EF81A0849BEC15A96E002E
+Executable SHA-256: 2D1388345EA3F0D5CBE640F1D4442F142BC05A3A74E682EA5E9007F04719EDD8
+Source modifications: none. The original release archive is included unchanged.
+Compiler adapter: included cl-msvc.sh normalizes only version banners for MSVC installations without English resources; all compilation arguments pass through unchanged.
+Build tools: Microsoft Visual C++ from C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat; Git Bash from C:\Program Files\Git\bin\bash.exe; GNU Make 4.4.1-3; zstd 1.5.7 (archive extraction only).
+Runtime: MSVC static CRT (-MT); no FFmpeg shared libraries or external codec libraries.
+SOURCE_DATE_EPOCH=1789698612; -Brepro is requested. Bit-identical rebuilds across toolchain versions/paths have not been established.
+Configure arguments:
+--toolchain=msvc
+--cc=/c/UnmuteBuild/ffmpeg-9.0.2-030014/cl-msvc.sh
+--cxx=/c/UnmuteBuild/ffmpeg-9.0.2-030014/cl-msvc.sh
+--arch=x86_64
+--target-os=win64
+--disable-autodetect
+--disable-gpl
+--disable-version3
+--disable-nonfree
+--enable-small
+--disable-debug
+--disable-x86asm
+--disable-doc
+--disable-ffplay
+--disable-ffprobe
+--disable-shared
+--enable-static
+--disable-avdevice
+--disable-swscale
+--disable-network
+--disable-hwaccels
+--disable-devices
+--disable-encoders
+--enable-encoder=pcm_s16le
+--disable-muxers
+--enable-muxer=wav
+--disable-protocols
+--enable-protocol=file
+--disable-filters
+--enable-filter=aresample,aformat,anull
+--disable-bzlib
+--disable-iconv
+--disable-lzma
+--disable-schannel
+--disable-sdl2
+--disable-zlib
+--disable-amf
+--disable-cuda-llvm
+--disable-cuvid
+--disable-d3d11va
+--disable-d3d12va
+--disable-dxva2
+--disable-ffnvcodec
+--disable-nvdec
+--disable-nvenc
+--disable-mediafoundation
+--disable-vaapi
+--disable-vdpau
+--disable-vulkan
+--extra-cflags=-MT -Brepro
+--extra-ldflags=-Brepro
+
+ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers
+built with Microsoft (R) C/C++ Optimizing Compiler Version 19.44.35229 for x64
+configuration: --toolchain=msvc --cc=/c/UnmuteBuild/ffmpeg-9.0.2-030014/cl-msvc.sh --cxx=/c/UnmuteBuild/ffmpeg-9.0.2-030014/cl-msvc.sh --arch=x86_64 --target-os=win64 --disable-autodetect --disable-gpl --disable-version3 --disable-nonfree --enable-small --disable-debug --disable-x86asm --disable-doc --disable-ffplay --disable-ffprobe --disable-shared --enable-static --disable-avdevice --disable-swscale --disable-network --disable-hwaccels --disable-devices --disable-encoders --enable-encoder=pcm_s16le --disable-muxers --enable-muxer=wav --disable-protocols --enable-protocol=file --disable-filters --enable-filter='aresample,aformat,anull' --disable-bzlib --disable-iconv --disable-lzma --disable-schannel --disable-sdl2 --disable-zlib --disable-amf --disable-cuda-llvm --disable-cuvid --disable-d3d11va --disable-d3d12va --disable-dxva2 --disable-ffnvcodec --disable-nvdec --disable-nvenc --disable-mediafoundation --disable-vaapi --disable-vdpau --disable-vulkan --extra-cflags='-MT -Brepro' --extra-ldflags=-Brepro
+libavutil      61.  1.102 / 61.  1.102
+libavcodec     63.  1.102 / 63.  1.102
+libavformat    63.  1.102 / 63.  1.102
+libavfilter    12.  1.102 / 12.  1.102
+libswresample   7.  1.102 /  7.  1.102
+
+Exiting with exit code 0
+
+Microsoft (R) COFF/PE Dumper Version 14.44.35229.0
+Copyright (C) Microsoft Corporation.  All rights reserved.
+
+
+Dump of file ffmpeg.exe
+
+File Type: EXECUTABLE IMAGE
+
+  Image has the following dependencies:
+
+    bcrypt.dll
+    PSAPI.DLL
+    SHELL32.dll
+    KERNEL32.dll
+
+  Summary
+
+      691000 .data
+        1000 .fptable
+       24000 .pdata
+      318000 .rdata
+        A000 .reloc
+      679000 .text

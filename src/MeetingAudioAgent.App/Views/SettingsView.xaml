@@ -1,0 +1,290 @@
+<UserControl x:Class="MeetingAudioAgent.App.Views.SettingsView" Style="{StaticResource {x:Type UserControl}}"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" SizeChanged="View_SizeChanged">
+  <DockPanel Margin="24">
+    <Border DockPanel.Dock="Bottom" Background="{DynamicResource Brush.Surface.Subtle}"
+            BorderBrush="{DynamicResource Brush.Border.Subtle}" BorderThickness="0,1,0,0" Padding="12" Margin="0,16,0,0">
+      <Grid>
+        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+          <Button x:Name="SaveSettings" Content="保存设置" Style="{DynamicResource Primary}" Click="Save_Click" ToolTip="保存设置（Ctrl+S）" Margin="0,0,8,0"/>
+          <Button x:Name="CancelSettings" Content="取消修改" Click="CancelSettings_Click" IsEnabled="False" ToolTip="恢复上次保存的设置"/>
+        </StackPanel>
+        <TextBlock x:Name="Notice" Grid.Column="1" Style="{DynamicResource Hint}" Margin="16,0,0,0" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"
+                   TextWrapping="Wrap"/>
+      </Grid>
+    </Border>
+    <ScrollViewer x:Name="SettingsScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" PanningMode="VerticalOnly"
+                  AutomationProperties.Name="录音与个人转写设置">
+      <StackPanel x:Name="FormContent" Margin="0,0,12,4" MaxWidth="960">
+        <TextBlock Text="设置" Style="{DynamicResource ViewTitle}" Margin="0,0,0,24"/>
+        <TextBlock Text="录音" Style="{DynamicResource SectionTitle}" Margin="0,0,0,14"/>
+        <StackPanel>
+          <TextBlock Text="录音文件夹" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+          <Grid Margin="0,0,0,6">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <TextBox x:Name="InputDirectories" AcceptsReturn="True" TextWrapping="Wrap" Height="64" VerticalScrollBarVisibility="Auto" AutomationProperties.Name="录音输入目录，每行一个" Margin="0,0,8,0"/>
+            <Button Grid.Column="1" Content="添加文件夹…" VerticalAlignment="Top" Click="InputBrowse_Click"/>
+          </Grid>
+          <TextBlock x:Name="InputError" Visibility="Collapsed" Foreground="{DynamicResource Brush.Danger.Foreground}" TextWrapping="Wrap" Margin="0,0,0,6"/>
+          <Grid Margin="0,10,0,16">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <StackPanel>
+              <Label Content="最短录音（秒）" Target="{Binding ElementName=RecordingMinimumSeconds}" Padding="0,0,0,6"/>
+              <TextBox x:Name="RecordingMinimumSeconds" AutomationProperties.Name="最短录音秒数" ToolTip="填写 0 可关闭录音时长过滤。"/>
+            </StackPanel>
+            <StackPanel Grid.Column="2">
+              <Label Content="最短有效人声（秒）" Target="{Binding ElementName=RecordingSpeechMinimumSeconds}" Padding="0,0,0,6"/>
+              <TextBox x:Name="RecordingSpeechMinimumSeconds" AutomationProperties.Name="最短有效人声秒数" ToolTip="填写 0 可关闭人声时长过滤。"/>
+            </StackPanel>
+          </Grid>
+          <TextBlock Text="默认导出文件夹" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+          <Grid>
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <TextBox x:Name="OutputDirectory" AutomationProperties.Name="输出目录" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Margin="0,0,8,0"/>
+            <Button Grid.Column="1" Content="选择…" Click="OutputBrowse_Click" AutomationProperties.Name="选择输出目录"/>
+          </Grid>
+          <TextBlock x:Name="OutputError" Visibility="Collapsed" Foreground="{DynamicResource Brush.Danger.Foreground}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+        </StackPanel>
+        <Separator Margin="0,24,0,24"/>
+        <Grid x:Name="ServicesLayout">
+          <Grid.ColumnDefinitions><ColumnDefinition x:Name="VoiceServiceColumn" Width="*"/><ColumnDefinition x:Name="ServicesGap" Width="32"/><ColumnDefinition x:Name="TextServiceColumn" Width="*"/></Grid.ColumnDefinitions>
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+          <StackPanel x:Name="VoiceServicePanel">
+            <TextBlock Text="语音转写" Style="{DynamicResource SectionTitle}" Margin="0,0,0,8"/>
+            <TextBlock Text="服务地址（HTTPS）" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+            <TextBox x:Name="ApiBaseUrl" ToolTip="由服务提供方给出的 HTTPS 地址" AutomationProperties.Name="HTTPS 服务根地址"/>
+            <TextBlock x:Name="ApiError" Visibility="Collapsed" Foreground="{DynamicResource Brush.Danger.Foreground}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+            <Label Content="转写模型" Target="{Binding ElementName=AsrModel}" Padding="0,0,0,6" Margin="0,16,0,0"/>
+            <Grid>
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <ComboBox x:Name="AsrModel" IsEditable="True" IsTextSearchEnabled="False" IsSynchronizedWithCurrentItem="False"
+                        AutomationProperties.Name="转写模型" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Margin="0,0,8,0"/>
+              <Button x:Name="FetchSpeechModels" Grid.Column="1" Content="获取模型列表" Click="FetchSpeechModels_Click" IsEnabled="False"
+                      AutomationProperties.Name="获取转写模型列表"/>
+            </Grid>
+            <TextBlock x:Name="SpeechModelStatus" Style="{DynamicResource Hint}" Visibility="Collapsed" TextWrapping="Wrap"
+                       Margin="0,6,0,0" AutomationProperties.LiveSetting="Polite"/>
+            <TextBlock x:Name="SpeechModelError" Visibility="Collapsed" Foreground="{DynamicResource Brush.Danger.Foreground}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+            <TextBlock Text="API Key" Style="{DynamicResource FieldLabel}" Margin="0,16,0,6"/>
+            <PasswordBox x:Name="ApiKey" AutomationProperties.Name="个人 API 密钥，留空保留已有密钥"
+                         ToolTip="{Binding Text, ElementName=KeyStatus}" Margin="0,0,0,12"/>
+            <TextBlock x:Name="KeyStatus" Visibility="Collapsed"/>
+            <Button Content="清除转写密钥" Click="DeleteKey_Click" Style="{DynamicResource Quiet}" HorizontalAlignment="Left" Margin="0,0,0,12"/>
+            <CheckBox x:Name="AutoProcess" AutomationProperties.Name="自动处理新录音，满足完成策略后入队" Margin="0,0,0,6"><TextBlock Text="自动转写新录音" TextWrapping="Wrap"/></CheckBox>
+          </StackPanel>
+          <Expander x:Name="TextSettings" Grid.Column="2" IsExpanded="True" AutomationProperties.Name="独立文本整理服务设置">
+            <Expander.Header><TextBlock Text="会议纪要" Style="{DynamicResource SectionTitle}"/></Expander.Header>
+            <StackPanel Margin="0,8,0,0">
+              <TextBlock Text="服务地址（HTTPS）" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+              <TextBox x:Name="TextApiBaseUrl" AutomationProperties.Name="独立文本API HTTPS地址" ToolTip="更改服务地址后需重新填写密钥。"/>
+              <TextBlock x:Name="TextApiError" Visibility="Collapsed" Foreground="{DynamicResource Brush.Danger.Foreground}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+              <Label Content="模型名称" Target="{Binding ElementName=TextApiModel}" Padding="0,0,0,6" Margin="0,16,0,0"/>
+              <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <ComboBox x:Name="TextApiModel" IsEditable="True" IsTextSearchEnabled="False" IsSynchronizedWithCurrentItem="False"
+                          AutomationProperties.Name="文本整理模型名称" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Margin="0,0,8,0"/>
+                <Button x:Name="FetchTextModels" Grid.Column="1" Content="获取模型列表" Click="FetchTextModels_Click" IsEnabled="False"
+                        AutomationProperties.Name="获取纪要模型列表"/>
+              </Grid>
+              <TextBlock x:Name="TextModelStatus" Style="{DynamicResource Hint}" Visibility="Collapsed" TextWrapping="Wrap"
+                         Margin="0,6,0,0" AutomationProperties.LiveSetting="Polite"/>
+              <TextBlock x:Name="TextModelError" Visibility="Collapsed" Foreground="{DynamicResource Brush.Danger.Foreground}" TextWrapping="Wrap" Margin="0,6,0,0"/>
+              <TextBlock Text="API Key" Style="{DynamicResource FieldLabel}" Margin="0,16,0,6"/>
+              <PasswordBox x:Name="TextApiKey" AutomationProperties.Name="独立文本API密钥，留空保留已保存密钥"
+                           ToolTip="{Binding Text, ElementName=TextKeyStatus}" Margin="0,0,0,12"/>
+              <TextBlock x:Name="TextKeyStatus" Visibility="Collapsed"/>
+              <WrapPanel><Button x:Name="TestTextConnection" Content="测试连接" Click="TestText_Click" Margin="0,0,8,8"
+                                 ToolTip="发送固定短文本测试服务，可能产生服务费用。"/><Button Content="清除纪要密钥" Click="DeleteTextKey_Click" Style="{DynamicResource Quiet}" Margin="0,0,0,8"/></WrapPanel>
+              <TextBlock x:Name="TextTestStatus" Style="{DynamicResource Hint}" AutomationProperties.LiveSetting="Polite"/>
+              <CheckBox x:Name="AutoGenerateMinutes" AutomationProperties.Name="自动为新录音整理纪要" Margin="0,0,0,6"><TextBlock Text="自动为新录音整理和归档纪要" TextWrapping="Wrap"/></CheckBox>
+              <TextBlock Text="文字整理初始并发（1–16）" Style="{DynamicResource FieldLabel}" Margin="0,16,0,6"/>
+              <TextBox x:Name="TextConcurrency" Width="110" HorizontalAlignment="Left" AutomationProperties.Name="文字整理初始并发，1 至 16"
+                       ToolTip="默认 8 路。设为 8 路或以上时，程序按耗时和限流情况调整。"/>
+            </StackPanel>
+          </Expander>
+        </Grid>
+        <Button x:Name="OpenUsage" Content="接口 Token 用量…" Click="OpenUsage_Click" HorizontalAlignment="Left" Margin="0,22,0,0"/>
+        <Separator Margin="0,24,0,20"/>
+        <Expander x:Name="CompanionOptions" IsExpanded="True" IsEnabled="False" AutomationProperties.Name="个人助理">
+          <Expander.Header><TextBlock Text="个人助理" Style="{DynamicResource SectionTitle}"/></Expander.Header>
+          <StackPanel Margin="0,12,0,0">
+            <WrapPanel Margin="0,0,0,10">
+              <StackPanel Margin="0,0,24,8">
+                <CheckBox x:Name="CompanionAfterMeetingEnabled" Content="会后小结"/>
+                <Label Target="{Binding ElementName=CompanionAfterMeetingLimit}" Content="每天上限" Padding="0,6,0,4"/>
+                <TextBox x:Name="CompanionAfterMeetingLimit" Width="80" HorizontalAlignment="Left"
+                         IsEnabled="{Binding IsChecked, ElementName=CompanionAfterMeetingEnabled}"
+                         AutomationProperties.Name="会后小结每天上限"/>
+              </StackPanel>
+              <StackPanel Margin="0,0,24,8">
+                <CheckBox x:Name="CompanionQuestionEnabled" Content="不确定就问"/>
+                <Label Target="{Binding ElementName=CompanionQuestionLimit}" Content="每天上限（最多 3 条）" Padding="0,6,0,4"/>
+                <TextBox x:Name="CompanionQuestionLimit" Width="80" HorizontalAlignment="Left"
+                         IsEnabled="{Binding IsChecked, ElementName=CompanionQuestionEnabled}"
+                         AutomationProperties.Name="不确定就问每天上限"/>
+              </StackPanel>
+              <StackPanel Margin="0,0,12,8">
+                <CheckBox x:Name="CompanionWrapUpEnabled" Content="下班收尾"/>
+                <CheckBox x:Name="CompanionWeekdaysOnly" Content="仅工作日"/>
+                <Label Target="{Binding ElementName=CompanionWrapUpTime}" Content="收尾时间（HH:mm）" Padding="0,6,0,4"/>
+                <TextBox x:Name="CompanionWrapUpTime" Width="92" HorizontalAlignment="Left"
+                         IsEnabled="{Binding IsChecked, ElementName=CompanionWrapUpEnabled}" AutomationProperties.Name="下班收尾时间"/>
+              </StackPanel>
+            </WrapPanel>
+            <WrapPanel Margin="0,0,0,6">
+              <CheckBox x:Name="CompanionHabitsEnabled" Content="记住我的习惯" Margin="0,0,18,8"/>
+              <CheckBox x:Name="CompanionPersonMemoryEnabled" Content="记住与人物的相处" Margin="0,0,0,8"/>
+            </WrapPanel>
+            <CheckBox x:Name="CompanionWeeklyPraiseEnabled" Content="收尾时显示本周完成情况"/>
+            <CheckBox x:Name="CompanionFloatingPipEnabled" Content="显示桌面悬浮 Pip" ToolTip="共享整个桌面时可见。可开启 Pip 演示模式收起。"/>
+            <CheckBox x:Name="CompanionWeeklyReviewEnabled" Content="提醒每周回看"/>
+            <Label Target="{Binding ElementName=CompanionWeeklyReviewTime}" Content="每周回看时间（HH:mm）" Padding="0,4,0,4"/>
+            <TextBox x:Name="CompanionWeeklyReviewTime" Width="92" HorizontalAlignment="Left" AutomationProperties.Name="每周回看时间"
+                     IsEnabled="{Binding IsChecked, ElementName=CompanionWeeklyReviewEnabled}" Margin="0,0,0,10"/>
+            <CheckBox x:Name="CompanionQuietEnabled" Content="勿扰时段" Margin="0,0,0,6"/>
+            <WrapPanel IsEnabled="{Binding IsChecked, ElementName=CompanionQuietEnabled}">
+              <StackPanel Margin="0,0,16,8">
+                <Label Target="{Binding ElementName=CompanionQuietStart}" Content="开始（HH:mm）" Padding="0,0,0,4"/>
+                <TextBox x:Name="CompanionQuietStart" Width="92" HorizontalAlignment="Left" AutomationProperties.Name="勿扰开始时间"/>
+              </StackPanel>
+              <StackPanel Margin="0,0,0,8">
+                <Label Target="{Binding ElementName=CompanionQuietEnd}" Content="结束（HH:mm）" Padding="0,0,0,4"/>
+                <TextBox x:Name="CompanionQuietEnd" Width="92" HorizontalAlignment="Left" AutomationProperties.Name="勿扰结束时间"/>
+              </StackPanel>
+            </WrapPanel>
+            <WrapPanel Margin="0,6,0,0">
+              <Button x:Name="SaveCompanionSettings" Content="保存助理设置" Click="SaveCompanion_Click" Margin="0,0,8,6"/>
+              <Button x:Name="ClearCompanionMemories" Content="清空记忆…" Click="ClearCompanion_Click"
+                      Style="{DynamicResource Danger}" Margin="0,0,0,6"/>
+            </WrapPanel>
+            <TextBlock x:Name="CompanionSettingsNotice" Style="{DynamicResource Hint}" TextWrapping="Wrap"
+                       AutomationProperties.LiveSetting="Polite"/>
+          </StackPanel>
+        </Expander>
+        <Separator Margin="0,24,0,20"/>
+        <TextBlock x:Name="ComponentStatus" Text="正在检查随附组件…" Visibility="Collapsed"/>
+        <Expander x:Name="AdvancedSettings" IsExpanded="False" Header="高级设置" AutomationProperties.Name="高级设置"
+                  ToolTip="{Binding Text, ElementName=ComponentStatus}">
+          <StackPanel Margin="0,20,0,4">
+            <TextBlock Text="录音来源" Style="{DynamicResource SectionTitle}" Margin="0,0,0,12"/>
+            <TextBlock Style="{DynamicResource Hint}" Margin="0,0,0,16" Text="扫描只整理本机文件，原录音保持只读；位于录音文件夹内的输出文件夹会自动排除。"/>
+          <CheckBox x:Name="Recursive" Content="扫描子目录" AutomationProperties.Name="扫描子目录" Margin="0,0,0,16"
+                    ToolTip="「文档」、用户主文件夹和磁盘根目录默认只扫描当前层。可在导入时选择扫描子目录。"/>
+          <TextBlock Text="音频后缀（用逗号分隔）" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+          <TextBox x:Name="Extensions" AutomationProperties.Name="音频后缀，用逗号分隔" Margin="0,0,0,4"/>
+          <Separator Margin="0,24,0,20"/>
+          <TextBlock Text="录音完成规则" Style="{DynamicResource SectionTitle}" Margin="0,0,0,12"/>
+          <TextBlock Text="录音完成策略" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+          <ComboBox x:Name="CompletionPolicy" SelectedIndex="0" AutomationProperties.Name="录音完成策略" Margin="0,0,0,8">
+            <ComboBoxItem Content="自动稳定模式"/><ComboBoxItem Content="严格完成确认"/>
+          </ComboBox>
+          <TextBlock Style="{DynamicResource Hint}" Margin="0,0,0,16"
+                     Text="自动模式适用于全程持有写句柄、结束后释放且成品不变的来源。无法保证这一点时使用严格模式，完成后手动确认或提供完成标记。"/>
+          <Grid Margin="0,0,0,16">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <StackPanel><TextBlock Text="稳定等待（秒）" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+              <TextBox x:Name="StableSeconds" AutomationProperties.Name="稳定等待，秒"/>
+            </StackPanel>
+            <StackPanel Grid.Column="2"><TextBlock Text="完成标记后缀" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+              <TextBox x:Name="MarkerSuffix" AutomationProperties.Name="完成标记后缀"/>
+            </StackPanel>
+          </Grid>
+            <Separator Margin="0,24,0,20"/>
+            <TextBlock Text="文本整理与会议时间" Style="{DynamicResource SectionTitle}" Margin="0,0,0,12"/>
+            <TextBlock Text="会议时区" Style="{DynamicResource FieldLabel}"/><TextBox x:Name="MeetingsTimeZone" AutomationProperties.Name="会议时区标识" Margin="0,6,0,12"/>
+            <WrapPanel>
+              <StackPanel Margin="0,0,12,12"><TextBlock Text="文本请求超时（秒）" Style="{DynamicResource FieldLabel}"/><TextBox x:Name="TextTimeout" Width="160" AutomationProperties.Name="文本请求超时秒数" Margin="0,6,0,0"/></StackPanel>
+              <StackPanel Margin="0,0,12,12"><TextBlock Text="文本限流重试（0–5）" Style="{DynamicResource FieldLabel}"/><TextBox x:Name="TextRetries" Width="160" AutomationProperties.Name="文本限流重试次数" Margin="0,6,0,0"/></StackPanel>
+              <StackPanel Margin="0,0,12,12"><TextBlock Text="单次输入字符上限" Style="{DynamicResource FieldLabel}"/><TextBox x:Name="TextInputLimit" Width="160" AutomationProperties.Name="文本单次输入字符上限" Margin="0,6,0,0" ToolTip="整场纪要使用一次请求。可按配置的模型容量调整此上限。"/></StackPanel>
+              <StackPanel Margin="0,0,0,12"><TextBlock Text="输出 Token 上限" Style="{DynamicResource FieldLabel}"/><TextBox x:Name="TextOutputLimit" Width="160" AutomationProperties.Name="文本输出Token上限" Margin="0,6,0,0"/></StackPanel>
+            </WrapPanel>
+            <TextBlock Text="模型思考强度（留空跟随服务）" Style="{DynamicResource FieldLabel}"/>
+            <ComboBox x:Name="TextReasoningEffort" IsEditable="True" AutomationProperties.Name="模型思考强度，留空跟随服务" Margin="0,6,0,12">
+              <ComboBoxItem Content=""/><ComboBoxItem Content="none"/><ComboBoxItem Content="low"/><ComboBoxItem Content="medium"/><ComboBoxItem Content="high"/>
+            </ComboBox>
+            <CheckBox x:Name="TextUseMaxCompletion" Content="兼容使用 max_completion_tokens 的服务" AutomationProperties.Name="文本服务使用max_completion_tokens参数"/>
+            <Separator Margin="0,24,0,20"/>
+            <TextBlock Text="转写服务" Style="{DynamicResource SectionTitle}" Margin="0,0,0,12"/>
+          <TextBlock Text="工作空间（可留空）" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+          <TextBox x:Name="Workspace" AutomationProperties.Name="工作空间，可留空" Margin="0,0,0,16"/>
+          <Button Content="清除已保存密钥" Click="DeleteKey_Click" Style="{DynamicResource Danger}" HorizontalAlignment="Left" Margin="0,0,0,16"/>
+          <WrapPanel Margin="0,0,0,12">
+            <Button x:Name="ManageHotwords" Content="热词管理…" Click="ManageHotwords_Click" Style="{DynamicResource Quiet}" Margin="0,0,8,0"/>
+          </WrapPanel>
+          <CheckBox x:Name="KeepOnlySelf" Content="新录音默认启用『麦克风仅保留本人』" Margin="0,0,0,16"
+                    ToolTip="适用于已确认声道来源的录音。可在「人物 → 我」核对声纹。"/>
+          <WrapPanel>
+            <StackPanel Margin="0,0,12,8"><TextBlock Text="转写在途请求（1–16）" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+              <TextBox x:Name="Concurrency" Width="110" AutomationProperties.Name="转写在途请求数，1 至 16"/>
+            </StackPanel>
+            <StackPanel Margin="0,0,12,8"><TextBlock Text="请求超时（秒）" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+              <TextBox x:Name="TimeoutSeconds" Width="110" AutomationProperties.Name="请求超时，秒"/>
+            </StackPanel>
+            <StackPanel Margin="0,0,0,8"><TextBlock Text="限流重试（0–3）" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+              <TextBox x:Name="RateRetries" Width="110" AutomationProperties.Name="转写限流重试次数，0 至 3"/>
+            </StackPanel>
+          </WrapPanel>
+            <Separator Margin="0,24,0,20"/>
+          <TextBlock Text="音频处理与人物组件" Style="{DynamicResource SectionTitle}" Margin="0,0,0,12"/>
+          <TextBlock Text="自定义音频组件位置（留空使用随附组件）" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+          <Grid Margin="0,0,0,12">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <TextBox x:Name="FfmpegPath" AutomationProperties.Name="音频组件位置，FFmpeg" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Margin="0,0,8,0"/>
+            <Button Grid.Column="1" Content="导入…" Click="FfmpegBrowse_Click" AutomationProperties.Name="导入音频组件"/>
+          </Grid>
+          <WrapPanel>
+            <Button x:Name="InstallComponent" Content="下载备用音频组件（联网）" Click="InstallComponent_Click" Margin="0,0,8,8"/>
+            <Button x:Name="CancelInstall" Content="取消下载" Click="CancelInstall_Click" IsEnabled="False" Style="{DynamicResource Quiet}" Margin="0,0,0,8"/>
+          </WrapPanel>
+          <TextBlock Style="{DynamicResource Hint}" Margin="0,0,0,20">
+            <Hyperlink NavigateUri="https://github.com/imageio/imageio-ffmpeg" RequestNavigate="Link_RequestNavigate">来源</Hyperlink>
+            <Run Text=" · "/><Hyperlink NavigateUri="https://www.gyan.dev/ffmpeg/builds/" RequestNavigate="Link_RequestNavigate">构建来源</Hyperlink>
+            <Run Text=" · "/><Hyperlink NavigateUri="https://www.gnu.org/licenses/gpl-3.0.html" RequestNavigate="Link_RequestNavigate">许可</Hyperlink>
+          </TextBlock>
+          <TextBlock Text="人物模型位置（留空使用随附模型）" Style="{DynamicResource FieldLabel}" TextWrapping="Wrap" Margin="0,0,0,6"/>
+          <Grid Margin="0,0,0,8">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+            <TextBox x:Name="ModelPath" AutomationProperties.Name="人物模型位置，留空使用随附模型" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Margin="0,0,8,0"/>
+            <Button Grid.Column="1" Content="导入…" Click="ModelBrowse_Click" AutomationProperties.Name="导入人物模型" ToolTip="导入模型须通过版本校验。"/>
+          </Grid>
+          <Grid Margin="0,0,0,8">
+            <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="16"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+            <StackPanel><TextBlock Text="匹配相似度阈值" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+              <TextBox x:Name="MatchThreshold" AutomationProperties.Name="匹配相似度阈值"/>
+            </StackPanel>
+            <StackPanel Grid.Column="2"><TextBlock Text="与第二名的分差" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+              <TextBox x:Name="MatchMargin" AutomationProperties.Name="与第二名的分差"/>
+            </StackPanel>
+          </Grid>
+          <TextBlock Style="{DynamicResource Hint}" Margin="0"
+                     Text="阈值是可调整的工程初值，需要用已确认样本实测；不代表人物识别准确率。自动结果统一标为“推测”。"/>
+            <Separator Margin="0,24,0,20"/>
+            <TextBlock Text="本机数据" Style="{DynamicResource SectionTitle}" Margin="0,0,0,12"/>
+          <TextBlock Text="本机数据目录" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+          <TextBlock x:Name="DataDirectory" Style="{DynamicResource Hint}" Margin="0"
+                     ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+          </StackPanel>
+        </Expander>
+        <Separator Margin="0,24,0,20"/>
+        <DockPanel>
+          <Image x:Name="AboutLogo" DockPanel.Dock="Left" Source="/Resources/AppIconAbout.png" Width="48" Height="48"
+                 Margin="0,0,10,0" VerticalAlignment="Top" IsHitTestVisible="False"/>
+          <StackPanel>
+            <TextBlock Text="关于 Unmute" Style="{DynamicResource SectionTitle}" Margin="0,0,0,8"/>
+            <TextBlock x:Name="ProductVersion" Style="{DynamicResource Hint}"/>
+            <Expander x:Name="AboutAdvanced" Header="高级选项" IsExpanded="False" Margin="0,12,0,0">
+              <StackPanel Margin="0,8,0,4">
+                <TextBlock Text="问题反馈" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+                <Button x:Name="ExportIssueLog" Content="导出问题日志…" HorizontalAlignment="Left" Click="ExportIssueLog_Click"
+                        ToolTip="诊断包包含版本、系统信息、处理状态和错误记录。"/>
+                <TextBlock x:Name="IssueExportStatus" Style="{DynamicResource Hint}" Margin="0,6,0,0"
+                           TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+              </StackPanel>
+            </Expander>
+          </StackPanel>
+        </DockPanel>
+      </StackPanel>
+    </ScrollViewer>
+  </DockPanel>
+</UserControl>

@@ -1,0 +1,5 @@
+# Approved prompt/template hashes cover their original bytes, including CRLF.
+assets/minutes/* -text whitespace=cr-at-eol
+# These files must match the corresponding FFmpeg source-kit records byte for byte.
+assets/licenses/FFmpeg/BUILD-INFO.txt -text whitespace=cr-at-eol
+assets/licenses/FFmpeg/SOURCE-INFO.md -text whitespace=cr-at-eol

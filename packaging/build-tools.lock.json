@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "nsis": {
+    "bundleVersion": "2.0.4",
+    "compilerVersion": "3.13",
+    "url": "https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis%402.0.4/nsis-bundle-3.13.tar.gz",
+    "sha256": "c18e9ad9684cf4c5bbd7b768cbf1b056d40771d7bd9ae1b513346452decf89d2",
+    "source": "https://github.com/electron-userland/electron-builder-binaries/releases/tag/nsis%402.0.4",
+    "compilerRelativePath": "nsis-bundle/windows/makensis.exe",
+    "compilerSha256": "d9992e27ce2f641d7bfc87607e7d3f71603c01e05ade09b188e1c7b8db1640de",
+    "licenseRelativePath": "nsis-bundle/LICENSE",
+    "installation": "Portable archive only. No system installation, registration, elevation, or PATH changes."
+  }
+}

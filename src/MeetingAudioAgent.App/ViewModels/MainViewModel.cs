@@ -1,0 +1,257 @@
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Windows.Threading;
+using MeetingAudioAgent.Core;
+using MeetingAudioAgent.Core.Contracts;
+using MeetingAudioAgent.Core.Domain;
+using MeetingAudioAgent.Core.Settings;
+using MeetingAudioAgent.Core.Meetings;
+
+namespace MeetingAudioAgent.App.ViewModels;
+
+public sealed class MainViewModel : INotifyPropertyChanged
+{
+    public AgentEngine Engine { get; }
+    public IVoiceService Voice { get; }
+    public AppSettings Settings { get; }
+    public SettingsService SettingsService { get; }
+    public AppPaths Paths { get; }
+    public bool IsReviewOnly { get; }
+    public ObservableCollection<RecordingRow> Recordings { get; } = [];
+    public ObservableCollection<PersonProfile> Persons { get; } = [];
+    public event PropertyChangedEventHandler? PropertyChanged;
+    public event EventHandler? Refreshed;
+    public event EventHandler? RefreshStarting;
+    public event EventHandler<string>? Message;
+    private readonly Dispatcher _dispatcher;
+    private readonly MeetingMinutesCoordinator? _meetings;
+    private readonly SemaphoreSlim _refreshGate = new(1, 1);
+    private bool _refreshQueued;
+    private bool _refreshRequested;
+    private Dictionary<Guid, MicrophoneFilter> _filters = [];
+    public MainViewModel(AgentEngine engine, IVoiceService voice, AppSettings settings, SettingsService settingsService, AppPaths paths, Dispatcher dispatcher, MeetingMinutesCoordinator? meetings = null, bool reviewOnly = false)
+    {
+        Engine = engine; Voice = voice; Settings = settings; SettingsService = settingsService; Paths = paths; _dispatcher = dispatcher; _meetings = meetings;
+        IsReviewOnly = reviewOnly;
+        Engine.StateChanged += Engine_StateChanged;
+        if (_meetings is not null) _meetings.Changed += (_, _) => QueueRefresh();
+    }
+    private void Engine_StateChanged(object? sender, AgentStateChangedEventArgs e)
+    {
+        QueueRefresh(e.Message);
+    }
+    private void QueueRefresh(string? message = null)
+    {
+        _dispatcher.BeginInvoke(async () =>
+        {
+            if (!string.IsNullOrWhiteSpace(message)) Message?.Invoke(this, message);
+            _refreshRequested = true;
+            if (_refreshQueued) return;
+            _refreshQueued = true;
+            try
+            {
+                do { _refreshRequested = false; await RefreshAsync(); }
+                while (_refreshRequested);
+            }
+            catch (Exception ex) { Message?.Invoke(this, "刷新任务状态失败：" + ex.Message); }
+            finally { _refreshQueued = false; }
+        });
+    }
+    public async Task RefreshAsync()
+    {
+        await _refreshGate.WaitAsync();
+        try
+        {
+            var (rows, persons) = await Task.Run(async () =>
+            {
+                var recordings = await Engine.GetRecordingsAsync();
+                _filters = await MicrophoneFilter.ReadAsync(Engine, Paths, recordings, IsReviewOnly, _filters);
+                var profiles = await Voice.GetPersonsAsync();
+                var zoneId = Settings.MeetingsTimeZoneId;
+                var zone = MeetingTime.GetTimeZone(zoneId);
+                var meetings = new Dictionary<Guid, MeetingSummary>();
+                if (_meetings is not null)
+                {
+                    try { meetings = (await _meetings.GetMeetingSummariesAsync()).ToDictionary(meeting => meeting.Id,
+                        meeting => Presentation.MeetingDisplayTitles.Show(meeting, zone, Paths)); }
+                    catch (InvalidOperationException) { /* Test startup may refresh before the coordinator is initialized. */ }
+                }
+                var nextRows = recordings.Select(recording =>
+                {
+                    var meeting = meetings.GetValueOrDefault(recording.Id);
+                    var start = meeting is null ? MeetingTime.FilenameStartUtc(recording.Name, zoneId) : meeting.StartUtc;
+                    var time = start ?? recording.SourceModifiedUtc;
+                    return new RecordingRow(recording, meeting) { Filter = _filters.GetValueOrDefault(recording.Id),
+                        LocalRecordingTime = time is { } utc ? TimeZoneInfo.ConvertTime(utc, zone) : null };
+                }).OrderByDescending(row => row.LocalRecordingTime).ThenBy(row => row.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(row => row.Id).ToArray();
+                return (nextRows, profiles);
+            });
+            await _dispatcher.InvokeAsync(() =>
+            {
+                RefreshStarting?.Invoke(this, EventArgs.Empty);
+                // Keep unchanged items alive so a background update does not reset scrolling or keyboard focus.
+                Synchronize(Recordings, rows, x => x.Id);
+                Synchronize(Persons, persons, x => x.Id);
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Recordings)));
+                Refreshed?.Invoke(this, EventArgs.Empty);
+            });
+        }
+        finally { _refreshGate.Release(); }
+    }
+    private static void Synchronize<T, TKey>(ObservableCollection<T> target, IReadOnlyList<T> source, Func<T, TKey> key) where TKey : notnull
+    {
+        var keys = source.Select(key).ToHashSet();
+        for (var index = target.Count - 1; index >= 0; index--) if (!keys.Contains(key(target[index]))) target.RemoveAt(index);
+        for (var index = 0; index < source.Count; index++)
+        {
+            if (index < target.Count && EqualityComparer<TKey>.Default.Equals(key(target[index]), key(source[index])))
+            { if (!EqualityComparer<T>.Default.Equals(target[index], source[index])) target[index] = source[index]; continue; }
+            var existing = -1;
+            for (var candidate = index + 1; candidate < target.Count; candidate++) if (EqualityComparer<TKey>.Default.Equals(key(target[candidate]), key(source[index]))) { existing = candidate; break; }
+            if (existing >= 0) { target.Move(existing, index); if (!EqualityComparer<T>.Default.Equals(target[index], source[index])) target[index] = source[index]; }
+            else target.Insert(index, source[index]);
+        }
+    }
+    public Task<VoiceStatus> GetVoiceStatusAsync() => Voice.GetStatusAsync();
+    public static string FormatTime(long? ms)
+    {
+        if (!ms.HasValue) return "时间未知";
+        var duration = TimeSpan.FromMilliseconds(Math.Max(0, ms.Value));
+        var clock = $"{duration.Minutes:00}:{duration.Seconds:00}";
+        return duration.TotalHours >= 1 ? $"{(long)duration.TotalHours:00}:{clock}" : clock;
+    }
+    public static string StateText(RecordingState state) => state switch
+    {
+        RecordingState.Discovered => "已发现", RecordingState.WaitingStable => "等待录制结束", RecordingState.WaitingConfirmation => "待完成确认",
+        RecordingState.Ready => "可开始", RecordingState.Queued => "排队中", RecordingState.Preprocessing => "准备音频", RecordingState.Transcribing => "转写中",
+        RecordingState.Matching => "识别人名", RecordingState.Completed => "已完成", RecordingState.Partial => "部分完成", RecordingState.Failed => "失败",
+        RecordingState.Uncertain => "结果不确定", RecordingState.SourceChanged => "源文件已变更", _ => state.ToString()
+    };
+    public static string StateText(ChunkState state) => state switch
+    {
+        ChunkState.Pending => "待处理", ChunkState.Requesting => "请求中", ChunkState.ResponseSaved => "已收到结果", ChunkState.Completed => "完成", ChunkState.Failed => "失败",
+        ChunkState.ConfigurationError => "请检查设置", ChunkState.Uncertain => "结果不确定", ChunkState.SourceChanged => "源文件已变更", _ => state.ToString()
+    };
+}
+public sealed record RecordingRow(RecordingSummary Model, MeetingSummary? Meeting = null)
+{
+    internal MicrophoneFilter? Filter { get; init; }
+    public Guid Id => Model.Id;
+    public DateTimeOffset? LocalRecordingTime { get; init; }
+    public DateTimeOffset? LocalExclusionTime { get; init; }
+    public string CalendarDay => LocalRecordingTime?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? "日期未知";
+    public string RecordingTimeText => LocalRecordingTime?.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture) ?? "—";
+    public string Name => Model.Name;
+    public string DisplayTitle => Meeting?.Title ?? Model.Name;
+    public string? SourceLabel => Meeting?.SourceLabel;
+    public string SearchText => DisplayTitle + " " + SourceLabel + " " + Model.Name + " " + Model.SourcePath;
+    public bool HasProblem => Model.State is RecordingState.Failed or RecordingState.Partial or RecordingState.Uncertain or RecordingState.SourceChanged
+        || Meeting?.Status is MinutesJobState.Failed or MinutesJobState.Uncertain || Meeting?.IsProvisionalMinutes == true;
+    public bool IsComplete => Model.State == RecordingState.Completed &&
+        (Meeting is null || Meeting.HasMinutes && !Meeting.IsProvisionalMinutes && Meeting.Status == MinutesJobState.Completed);
+    public string StateLabel => Model.Visibility == RecordingVisibility.Filtered ? "已过滤"
+        : Model.Visibility == RecordingVisibility.RecentlyDeleted ? "最近删除"
+        : Model.State == RecordingState.Ready && Model.CombinedRecordingId.HasValue ? "已包含在合并会议"
+        : Model.State != RecordingState.Completed || Meeting is null ? AudioStateLabel : Meeting.Status switch
+    {
+        MinutesJobState.Queued => "纪要排队中",
+        MinutesJobState.Generating => "正在整理纪要",
+        MinutesJobState.Failed => "纪要失败",
+        MinutesJobState.Uncertain => "纪要待核对",
+        _ when !Meeting.HasMinutes => "转写完成 · 待整理",
+        _ when Meeting.IsProvisionalMinutes => "分段稿 · 待核对",
+        _ => "已完成"
+    };
+    private string AudioStateLabel => MainViewModel.StateText(Model.State) + (Meeting?.Status switch
+    {
+        MinutesJobState.Generating => " · 提取要点",
+        MinutesJobState.Failed => " · 整理失败",
+        MinutesJobState.Uncertain => " · 整理待核对",
+        _ => ""
+    });
+    public string Duration => Model.DurationMs is { } milliseconds ? MainViewModel.FormatTime(milliseconds) : "—";
+    public string Progress => Meeting?.RecordingToMinutesElapsed is { } elapsed
+        ? $"{(Meeting.IsProvisionalMinutes ? "分段稿" : "耗时")} {MainViewModel.FormatTime((long)elapsed.TotalMilliseconds)}"
+        : Model.TotalChunks == 0 ? "—" : $"{Model.CompletedChunks} / {Model.TotalChunks}";
+    public string ProgressTooltip => Meeting?.RecordingToMinutesElapsed is not null
+        ? Meeting.IsProvisionalMinutes ? "从录音结束到分段稿可用的耗时" : "从录音结束到完整纪要可用的耗时"
+        : "已完成 / 总分片数";
+    public ProcessingEstimate? EstimatedProgress => Model.Progress ?? Meeting?.Progress;
+    public string Detail => Model.Visibility == RecordingVisibility.Library ? Model.Error ?? Meeting?.Error ?? (Model.CombinedRecordingId.HasValue
+        ? "已包含在合并会议 · " + Model.SourcePath : Model.SourcePath)
+        ?? (Model.SegmentCount > 0 ? $"由 {Model.SegmentCount} 段录音合并" : "来源暂不可用")
+        : string.Join(" · ", new[]
+        {
+            Model.Visibility == RecordingVisibility.Filtered ? Model.FilterReason : null,
+            LocalExclusionTime?.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture),
+            Model.AudioWasRecycled ? "音频已移到 Windows 回收站" : null
+        }.OfType<string>());
+}
+public sealed record UtteranceRow(Utterance Model, string PersonName, string? ClockTime = null, string? VoiceCandidateName = null,
+    MicrophoneReviewState MicrophoneState = MicrophoneReviewState.None, bool HasFoldedMicrophoneEcho = false)
+{
+    public string Time => ClockTime ?? MainViewModel.FormatTime(Model.StartMs);
+    public string Text => Model.DisplayText;
+    public string ReadingText => (Model.RecognitionWarning is not null && Model.EditedText is null ? "【听辨疑点】" : "") + Text
+        + (Model.ExcludesGroupInheritedAudio ? MicrophoneState == MicrophoneReviewState.None ? "　〔重叠〕" : "　〔重叠·同组继承〕" : "")
+        + (HasFoldedMicrophoneEcho ? "　〔麦克风回声已折叠〕" : "")
+        + (Model.PossibleStereoEchoOfUtteranceId.HasValue && !Model.ManualEchoOfUtteranceId.HasValue ? "　〔疑似麦克风回声〕" : "");
+    public string ReadingTip
+    {
+        get
+        {
+            var tip = Text;
+            if (Model.ExcludesGroupInheritedAudio) tip += "\n重叠发言的人名沿用本场同组归属，该句不参与声纹提取和补样。";
+            if (Model.RecognitionWarning is not null && Model.EditedText is null) tip += "\n" + Model.RecognitionWarning;
+            if (HasFoldedMicrophoneEcho) tip += "\n选择本句后点「核对麦克风」可试听并恢复对应回声。";
+            if (Model.PossibleStereoEchoOfUtteranceId.HasValue) tip += "\n麦克风部分声音与电脑播放相似，双击本句可试听麦克风录音。";
+            if (!Model.IsOverlapping || Model.PrincipalSpeakerRanges is not { Count: > 0 } ranges) return tip;
+            var offset = Model.StartMs - Model.LocalStartMs;
+            var times = ranges.Select(range => $"{MainViewModel.FormatTime(offset + range.StartMs)}–{MainViewModel.FormatTime(offset + range.EndMs)}");
+            return tip + "\n主讲人匹配依据：" + string.Join("，", times);
+        }
+    }
+    public string Identity => MicrophoneState switch
+    {
+        MicrophoneReviewState.Hidden when Model.ManualEchoOfUtteranceId.HasValue => "人工折叠",
+        MicrophoneReviewState.Hidden when Model.IsVerifiedWeakEcho => "回声折叠",
+        MicrophoneReviewState.Hidden => "已隐藏",
+        MicrophoneReviewState.Unconfirmed => "未确认",
+        _ => IdentityLabel
+    };
+    private string IdentityLabel => Model.IdentitySource switch
+    {
+        IdentitySource.GroupInherited => "同组继承",
+        _ when Model.VoiceRecheckPending => "待补算",
+        _ when Model.IsOverlapping && Model.PrincipalSpeakerRanges is { Count: > 0 } && Model.PersonId.HasValue => "重叠发言·主讲",
+        IdentitySource.Manual => "已确认",
+        IdentitySource.Suggested when Model.MeetingSpeakerKey is not null => "已认定",
+        IdentitySource.Suggested => "推测",
+        _ => HasVoiceCandidate ? "待确认" : "未知"
+    };
+    public string Lock => Model.IsLocked ? "已锁定" : "";
+    public bool HasVoiceCandidate => VoiceCandidateName is not null;
+    public string VoiceCandidateLabel => (Model.IsOverlapping ? "主讲人可能是 " : "可能是 ") + VoiceCandidateName;
+    public string SpeakerEvidenceTip
+    {
+        get
+        {
+            if (Model.ExcludesGroupInheritedAudio) return $"{PersonName}\n人名来自本场同一说话人分组。";
+            if (Model.VoiceEvidence is not { } evidence) return PersonName;
+            var runner = evidence.RunnerUpScore is { } second ? $"，次名 {second:F2}" : "，库中只有一个可比人物";
+            var reference = evidence.BestReference is { } sample
+                ? $"\n首名人物中最相似的参考样本 {sample.SampleId:N}，相似度 {sample.Score:F2}" : "";
+            var excluded = evidence.ScoreWithoutBestReference is { } score ? $"；排除后该人物得分 {score:F2}" : "";
+            return $"{PersonName}\n上次声音比对：首名 {evidence.BestScore:F2}{runner}，自动线 {evidence.AutomaticThreshold:F2}{reference}{excluded}";
+        }
+    }
+}
+public sealed record ChunkRow(ChunkSummary Model)
+{
+    public string Segment => $"第 {Model.Index + 1} 片 · {MainViewModel.FormatTime(Model.StartMs)}" + (Model.Channel switch
+    { AudioChannel.Microphone => " · 麦克风", AudioChannel.Computer => " · 电脑", _ => "" });
+    public string State => MainViewModel.StateText(Model.State);
+    public string Detail => Model.Error ?? $"已发送 {Model.AttemptCount} 次";
+}

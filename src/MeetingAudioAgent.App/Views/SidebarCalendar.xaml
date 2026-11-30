@@ -1,0 +1,97 @@
+<UserControl x:Class="MeetingAudioAgent.App.Views.SidebarCalendar"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             AutomationProperties.Name="概览日历">
+    <UserControl.Resources>
+        <Style x:Key="CalendarButton" TargetType="Button">
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderBrush" Value="Transparent"/>
+            <Setter Property="Foreground" Value="{DynamicResource Brush.Text.Primary}"/>
+            <Setter Property="FocusVisualStyle" Value="{StaticResource KeyboardFocus}"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="1" CornerRadius="7">
+                            <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Stretch"/>
+                        </Border>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource Brush.Shell.Hover}"/>
+                </Trigger>
+                <Trigger Property="IsPressed" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource Brush.Selection.Background}"/>
+                </Trigger>
+                <Trigger Property="IsEnabled" Value="False">
+                    <Setter Property="Opacity" Value="0.35"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="CalendarMonthButton" TargetType="Button" BasedOn="{StaticResource CalendarButton}">
+            <Setter Property="Width" Value="22"/>
+            <Setter Property="Height" Value="24"/>
+        </Style>
+        <Style x:Key="CalendarArrow" TargetType="Path">
+            <Setter Property="Stroke" Value="{DynamicResource Brush.Text.Secondary}"/>
+            <Setter Property="StrokeThickness" Value="1.5"/>
+            <Setter Property="StrokeStartLineCap" Value="Round"/>
+            <Setter Property="StrokeEndLineCap" Value="Round"/>
+            <Setter Property="StrokeLineJoin" Value="Round"/>
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style x:Key="CalendarWeekday" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource Brush.Shell.Secondary}"/>
+            <Setter Property="FontSize" Value="11"/>
+            <Setter Property="HorizontalAlignment" Value="Center"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style x:Key="CalendarDayButton" TargetType="Button" BasedOn="{StaticResource CalendarButton}">
+            <Setter Property="MaxWidth" Value="26"/>
+            <Setter Property="Height" Value="26"/>
+            <Setter Property="Margin" Value="0,1"/>
+            <Setter Property="FontFamily" Value="Segoe UI"/>
+            <Setter Property="FontSize" Value="13"/>
+        </Style>
+    </UserControl.Resources>
+    <Border BorderBrush="{DynamicResource Brush.Shell.Separator}" BorderThickness="0,1,0,0" Padding="0,8,0,0">
+        <StackPanel>
+            <Grid Height="28" Margin="3,0,0,0">
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="MonthTitle" FontSize="13" FontWeight="SemiBold"
+                           Foreground="{DynamicResource Brush.Text.Primary}" VerticalAlignment="Center"/>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="PreviousMonth" Style="{StaticResource CalendarMonthButton}"
+                            Click="PreviousMonth_Click" AutomationProperties.Name="上个月"
+                            AutomationProperties.AutomationId="OverviewCalendarPreviousMonth" ToolTip="上个月">
+                        <Path Style="{StaticResource CalendarArrow}" Data="M5,1 L1,5 L5,9"/>
+                    </Button>
+                    <Button x:Name="NextMonth" Style="{StaticResource CalendarMonthButton}"
+                            Click="NextMonth_Click" AutomationProperties.Name="下个月"
+                            AutomationProperties.AutomationId="OverviewCalendarNextMonth" ToolTip="下个月">
+                        <Path Style="{StaticResource CalendarArrow}" Data="M1,1 L5,5 L1,9"/>
+                    </Button>
+                </StackPanel>
+            </Grid>
+            <UniformGrid Rows="1" Columns="7" Height="24">
+                <TextBlock Style="{StaticResource CalendarWeekday}" Text="一"/>
+                <TextBlock Style="{StaticResource CalendarWeekday}" Text="二"/>
+                <TextBlock Style="{StaticResource CalendarWeekday}" Text="三"/>
+                <TextBlock Style="{StaticResource CalendarWeekday}" Text="四"/>
+                <TextBlock Style="{StaticResource CalendarWeekday}" Text="五"/>
+                <TextBlock Style="{StaticResource CalendarWeekday}" Text="六"/>
+                <TextBlock Style="{StaticResource CalendarWeekday}" Text="日"/>
+            </UniformGrid>
+            <UniformGrid x:Name="DayGrid" Rows="6" Columns="7" Height="168"
+                         KeyboardNavigation.TabNavigation="Once" KeyboardNavigation.DirectionalNavigation="Contained"/>
+        </StackPanel>
+    </Border>
+</UserControl>

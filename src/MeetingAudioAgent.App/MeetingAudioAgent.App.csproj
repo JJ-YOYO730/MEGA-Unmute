@@ -1,0 +1,39 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.17763.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>MeetingAudioAgent.App</AssemblyName>
+    <RootNamespace>MeetingAudioAgent.App</RootNamespace>
+    <Product>Unmute</Product>
+    <AssemblyTitle>Unmute</AssemblyTitle>
+    <Description>Unmute</Description>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Resources\AppIcon.ico</ApplicationIcon>
+    <!-- UI check harness is only compiled into test builds: dotnet build -p:UiTests=true -->
+    <UiTests Condition="'$(UiTests)' == ''">false</UiTests>
+    <DefineConstants Condition="'$(UiTests)' == 'true'">$(DefineConstants);UI_TESTS</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(UiTests)' != 'true'">
+    <Compile Remove="*ActionsCheck*.cs;*Fixture*.cs;*SmokeChecks.cs;*SmokeRunner.cs;SmokeTestRunner.cs;UiTourRunner.cs;VoiceIdentityUiCheck.cs;BundledAudioSmoke.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(UiTests)' == 'true'">
+    <EmbeddedResource Include="Resources\BundledAudioSmokeFixture.mp3" LogicalName="MeetingAudioAgent.App.Resources.BundledAudioSmokeFixture.mp3" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Web\*.html;Web\*.css;Web\*.js" LogicalName="web/%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Resources\Pip\*-28.png;Resources\Pip\*-40.png" LogicalName="web/pip/%(Filename)%(Extension)" />
+    <Resource Include="Resources\AppIcon.ico;Resources\AppIcon*.png;Resources\Tray*.ico" />
+    <Resource Include="Resources\Pip\*.png" />
+    <Resource Include="Resources\NotoSansSC-*.ttf" />
+    <None Include="../../THIRD-PARTY-NOTICES.md" Link="THIRD-PARTY-NOTICES.md" CopyToOutputDirectory="PreserveNewest" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4191.47" />
+    <PackageReference Include="NAudio" Version="2.3.0" />
+    <PackageReference Include="NAudio.Lame" Version="2.1.0" />
+    <ProjectReference Include="../MeetingAudioAgent.Core/MeetingAudioAgent.Core.csproj" />
+    <ProjectReference Include="../MeetingAudioAgent.Voice/MeetingAudioAgent.Voice.csproj" />
+  </ItemGroup>
+</Project>

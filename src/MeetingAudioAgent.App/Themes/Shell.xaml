@@ -1,0 +1,163 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:primitives="clr-namespace:System.Windows.Controls.Primitives;assembly=PresentationFramework">
+    <Style x:Key="ShellIcon" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/>
+        <Setter Property="FontSize" Value="16"/>
+        <Setter Property="VerticalAlignment" Value="Center"/>
+    </Style>
+    <Style x:Key="SidebarIcon" TargetType="Path">
+        <Setter Property="Width" Value="20"/><Setter Property="Height" Value="20"/><Setter Property="VerticalAlignment" Value="Center"/>
+        <Setter Property="Stroke" Value="{Binding (TextElement.Foreground), RelativeSource={RelativeSource Self}}"/><Setter Property="StrokeThickness" Value="1.5"/>
+        <Setter Property="StrokeStartLineCap" Value="Round"/><Setter Property="StrokeEndLineCap" Value="Round"/><Setter Property="StrokeLineJoin" Value="Round"/>
+        <Setter Property="Margin" Value="0,0,8,0"/>
+    </Style>
+    <Style x:Key="CaptionGlyph" TargetType="Path" BasedOn="{StaticResource SidebarIcon}"><Setter Property="Width" Value="16"/><Setter Property="Height" Value="16"/><Setter Property="Margin" Value="0"/><Setter Property="StrokeThickness" Value="1"/></Style>
+    <Style x:Key="CaptionButton" TargetType="Button" BasedOn="{StaticResource Quiet}">
+        <Setter Property="Width" Value="46"/><Setter Property="Height" Value="32"/><Setter Property="MinHeight" Value="0"/><Setter Property="Padding" Value="0"/>
+        <Setter Property="Tag" Value="M3,3 H13 V13 H3 Z"/>
+        <Style.Triggers><DataTrigger Binding="{Binding WindowState, RelativeSource={RelativeSource AncestorType=Window}}" Value="Maximized"><Setter Property="Tag" Value="M3,5 H11 V13 H3 Z M5,5 V3 H13 V11 H11"/></DataTrigger></Style.Triggers>
+    </Style>
+    <Style x:Key="SidebarItem" TargetType="RadioButton">
+        <Setter Property="Foreground" Value="{DynamicResource Brush.Text.Secondary}"/>
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="FontSize" Value="14"/>
+        <Setter Property="Padding" Value="10,8"/>
+        <Setter Property="Margin" Value="0,0,0,4"/>
+        <Setter Property="MinHeight" Value="39"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource KeyboardFocus}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="RadioButton">
+                    <Grid><Border Background="{TemplateBinding Background}" CornerRadius="{StaticResource Radius.Control}" Padding="{TemplateBinding Padding}">
+                        <ContentPresenter VerticalAlignment="Center" RecognizesAccessKey="True"/>
+                    </Border><Border x:Name="Marker" Width="3" Height="18" CornerRadius="1.5" HorizontalAlignment="Left" Background="{DynamicResource Brush.Shell.Accent}" Visibility="Collapsed"/></Grid>
+                    <ControlTemplate.Triggers><Trigger Property="IsChecked" Value="True">
+                        <Setter TargetName="Marker" Property="Visibility" Value="Visible"/>
+                        <Setter Property="Foreground" Value="{DynamicResource Brush.Text.Primary}"/>
+                        <Setter Property="FontWeight" Value="SemiBold"/>
+                    </Trigger></ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+        <Style.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Background" Value="{DynamicResource Brush.Shell.Fill}"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+                <Setter Property="Background" Value="{DynamicResource Brush.Shell.Hover}"/>
+            </Trigger>
+            <Trigger Property="IsChecked" Value="True">
+                <Setter Property="Background" Value="{DynamicResource Brush.Shell.Selection}"/>
+                <Setter Property="Foreground" Value="{DynamicResource Brush.Shell.SelectionText}"/>
+                <Setter Property="FontWeight" Value="SemiBold"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Foreground" Value="{DynamicResource Brush.Disabled.Foreground}"/>
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+    <Style x:Key="ShellButton" TargetType="Button" BasedOn="{StaticResource Secondary}">
+        <Setter Property="MinHeight" Value="32"/>
+        <Setter Property="FontFamily" Value="{StaticResource FontFamily.Shell}"/>
+        <Setter Property="FontSize" Value="13"/>
+        <Setter Property="Padding" Value="10,5"/>
+        <Setter Property="Background" Value="{DynamicResource Brush.Shell.Fill}"/>
+        <Setter Property="BorderBrush" Value="Transparent"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Style.Triggers>
+            <MultiTrigger>
+                <MultiTrigger.Conditions>
+                    <Condition Property="IsEnabled" Value="True"/>
+                    <Condition Property="IsMouseOver" Value="True"/>
+                </MultiTrigger.Conditions>
+                <Setter Property="Background" Value="{DynamicResource Brush.Shell.Hover}"/>
+                <Setter Property="BorderBrush" Value="Transparent"/>
+            </MultiTrigger>
+        </Style.Triggers>
+    </Style>
+    <Style x:Key="ShellSearch" TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
+        <Setter Property="FontFamily" Value="{StaticResource FontFamily.Shell}"/>
+        <Setter Property="FontSize" Value="13"/>
+        <Setter Property="MinHeight" Value="34"/>
+        <Setter Property="Background" Value="{DynamicResource Brush.Shell.Fill}"/>
+        <Setter Property="BorderBrush" Value="Transparent"/>
+        <Setter Property="Padding" Value="33,5,64,5"/>
+    </Style>
+    <Style x:Key="RecordButton" TargetType="Button" BasedOn="{StaticResource Primary}">
+        <Setter Property="MinHeight" Value="34"/><Setter Property="Padding" Value="12,4"/>
+        <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="Button">
+            <Border x:Name="Face" Background="{TemplateBinding Background}" CornerRadius="8" Padding="{TemplateBinding Padding}"><Border.Effect><DropShadowEffect Color="#1A6FE0" BlurRadius="14" ShadowDepth="3" Direction="270" Opacity=".28"/></Border.Effect><ContentPresenter VerticalAlignment="Center" HorizontalAlignment="Center"/></Border>
+            <ControlTemplate.Triggers>
+                <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Face" Property="Effect" Value="{x:Null}"/></Trigger>
+                <Trigger Property="Tag" Value="Recording">
+                    <Setter TargetName="Face" Property="CornerRadius" Value="20"/>
+                    <Setter TargetName="Face" Property="Effect"><Setter.Value><DropShadowEffect Color="#E5484D" BlurRadius="14" ShadowDepth="0" Opacity=".4"/></Setter.Value></Setter>
+                    <Trigger.EnterActions><BeginStoryboard Name="Breathe"><Storyboard>
+                        <DoubleAnimation Storyboard.TargetName="Face" Storyboard.TargetProperty="(Border.Effect).(DropShadowEffect.Opacity)" From=".15" To=".7" Duration="0:0:0.8" AutoReverse="True" RepeatBehavior="Forever"/>
+                        <DoubleAnimation Storyboard.TargetName="Face" Storyboard.TargetProperty="(Border.Effect).(DropShadowEffect.BlurRadius)" From="8" To="22" Duration="0:0:0.8" AutoReverse="True" RepeatBehavior="Forever"/>
+                    </Storyboard></BeginStoryboard></Trigger.EnterActions>
+                    <Trigger.ExitActions><RemoveStoryboard BeginStoryboardName="Breathe"/></Trigger.ExitActions>
+                </Trigger>
+            </ControlTemplate.Triggers>
+        </ControlTemplate></Setter.Value></Setter>
+        <Style.Triggers>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Background" Value="{DynamicResource Brush.Button.Primary}"/><Setter Property="Foreground" Value="{DynamicResource Brush.Text.OnAccent}"/><Setter Property="Opacity" Value="0.76"/></Trigger>
+            <Trigger Property="Tag" Value="Recording"><Setter Property="Background" Value="{DynamicResource Brush.Danger.Background}"/><Setter Property="Foreground" Value="{DynamicResource Brush.Danger.Foreground}"/></Trigger>
+        </Style.Triggers>
+    </Style>
+    <Style x:Key="RecordingPulse" TargetType="Ellipse">
+        <Setter Property="Width" Value="8"/><Setter Property="Height" Value="8"/><Setter Property="Margin" Value="0,0,8,0"/><Setter Property="Fill" Value="{DynamicResource Brush.Recording.Indicator}"/>
+        <Style.Triggers><MultiDataTrigger><MultiDataTrigger.Conditions>
+            <Condition Binding="{Binding IsVisible, RelativeSource={RelativeSource Self}}" Value="True"/><Condition Binding="{Binding Tag, RelativeSource={RelativeSource Self}}" Value="True"/>
+        </MultiDataTrigger.Conditions><MultiDataTrigger.EnterActions><BeginStoryboard Name="Pulse"><Storyboard>
+            <DoubleAnimation Storyboard.TargetProperty="Opacity" From="1" To="0.36" Duration="0:0:0.8" AutoReverse="True" RepeatBehavior="Forever"/>
+        </Storyboard></BeginStoryboard></MultiDataTrigger.EnterActions><MultiDataTrigger.ExitActions><RemoveStoryboard BeginStoryboardName="Pulse"/></MultiDataTrigger.ExitActions></MultiDataTrigger></Style.Triggers>
+    </Style>
+    <Style x:Key="ProcessingStatusButton" TargetType="Button" BasedOn="{StaticResource ShellButton}">
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Foreground" Value="{DynamicResource Brush.Shell.Secondary}"/>
+        <Setter Property="Padding" Value="8,7"/>
+        <Setter Property="MinHeight" Value="34"/>
+        <Setter Property="HorizontalContentAlignment" Value="Left"/>
+        <Style.Triggers>
+            <Trigger Property="Tag" Value="Warning">
+                <Setter Property="Foreground" Value="{DynamicResource Brush.Shell.Warning}"/>
+                <Setter Property="Background" Value="{DynamicResource Brush.Shell.WarningBackground}"/>
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+    <Style x:Key="ProcessingStatusToggle" TargetType="primitives:ToggleButton">
+        <Setter Property="Background" Value="Transparent"/>
+        <Setter Property="Foreground" Value="{DynamicResource Brush.Shell.Secondary}"/>
+        <Setter Property="FocusVisualStyle" Value="{StaticResource KeyboardFocus}"/>
+        <Setter Property="Padding" Value="8,7"/>
+        <Setter Property="Cursor" Value="Hand"/>
+        <Setter Property="MinHeight" Value="34"/>
+        <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="primitives:ToggleButton">
+                    <Border Background="{TemplateBinding Background}" CornerRadius="{StaticResource Radius.Control}"
+                            Padding="{TemplateBinding Padding}">
+                        <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
+                                          VerticalAlignment="Center"/>
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+        <Style.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Background" Value="{DynamicResource Brush.Shell.Fill}"/>
+            </Trigger>
+            <Trigger Property="IsChecked" Value="True">
+                <Setter Property="Background" Value="{DynamicResource Brush.Shell.Fill}"/>
+            </Trigger>
+            <Trigger Property="Tag" Value="Warning">
+                <Setter Property="Foreground" Value="{DynamicResource Brush.Shell.Warning}"/>
+                <Setter Property="Background" Value="{DynamicResource Brush.Shell.WarningBackground}"/>
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+</ResourceDictionary>

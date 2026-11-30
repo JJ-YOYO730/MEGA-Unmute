@@ -1,0 +1,72 @@
+<UserControl x:Class="MeetingAudioAgent.App.Capture.CapturePanel"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Margin="{DynamicResource Padding.Page}" MaxWidth="1000">
+            <Border Style="{StaticResource Panel}" Margin="0,0,0,16">
+                <StackPanel>
+                    <DockPanel>
+                        <Image DockPanel.Dock="Left" Source="/Resources/Pip/listen-40.png" Width="40" Height="40"
+                               Margin="0,0,10,0" VerticalAlignment="Top" IsHitTestVisible="False"/>
+                        <StackPanel>
+                            <WrapPanel>
+                                <TextBlock x:Name="RecordingMarker" Text="录音中" Visibility="Collapsed" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource Brush.Danger.Foreground}" Margin="0,0,12,0" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="Clock" FontSize="{DynamicResource FontSize.View}" FontWeight="SemiBold"/>
+                            </WrapPanel>
+                            <TextBlock x:Name="RecordingTitle" Margin="0,4,0,0" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="PipTime" Style="{DynamicResource Caption}" Visibility="Collapsed"/>
+                            <TextBlock x:Name="StatusLine" Margin="0,4,0,0" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+                        </StackPanel>
+                    </DockPanel>
+                    <TextBlock x:Name="SuppressionLine" Visibility="Collapsed" Margin="0,4,0,0"
+                               Foreground="{DynamicResource Brush.Text.Secondary}" TextWrapping="Wrap"/>
+                    <WrapPanel Margin="0,16,0,0">
+                        <Button x:Name="StartButton" Style="{StaticResource Primary}" Content="开始录音" Click="Start_Click" Margin="0,0,8,8"/>
+                        <Button x:Name="StopButton" Style="{StaticResource Danger}" Content="停止并保存" Click="Stop_Click" Margin="0,0,12,8"/>
+                        <CheckBox x:Name="ManualMute" Content="关闭麦克风录音" Checked="ManualMute_Changed" Unchecked="ManualMute_Changed"
+                                  VerticalAlignment="Center" Margin="0,0,0,8"/>
+                    </WrapPanel>
+                    <TextBlock x:Name="ChannelStatus" Visibility="Collapsed" Foreground="{DynamicResource Brush.Text.Secondary}" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="PanelError" Foreground="{DynamicResource Brush.Danger.Foreground}" TextWrapping="Wrap"
+                               AutomationProperties.LiveSetting="Polite"/>
+                </StackPanel>
+            </Border>
+
+            <Button Content="录音设备与归档设置…" Click="Settings_Click" HorizontalAlignment="Left" Margin="0,0,0,16"/>
+            <Border x:Name="PendingPanel" Style="{StaticResource Panel}" Margin="0,0,0,16" Visibility="Collapsed">
+                <StackPanel>
+                    <TextBlock Text="待恢复录音" FontSize="{DynamicResource FontSize.Section}" FontWeight="SemiBold"/>
+                    <ListBox x:Name="PendingFiles" Margin="0,8,0,0" MaxHeight="210" SelectionChanged="PendingFiles_Changed"
+                             AutomationProperties.Name="待恢复录音列表" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate>
+                                <StackPanel Margin="0,4,0,4">
+                                    <TextBlock Text="{Binding Title}" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                    <TextBlock Text="{Binding Message, TargetNullValue=''}" Foreground="{DynamicResource Brush.Text.Secondary}" TextWrapping="Wrap">
+                                        <TextBlock.Style>
+                                            <Style TargetType="TextBlock">
+                                                <Style.Triggers><Trigger Property="Text" Value=""><Setter Property="Visibility" Value="Collapsed"/></Trigger></Style.Triggers>
+                                            </Style>
+                                        </TextBlock.Style>
+                                    </TextBlock>
+                                </StackPanel>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                    <TextBox x:Name="PendingPath" IsReadOnly="True" Margin="0,8,0,0" TextWrapping="Wrap" AutomationProperties.Name="待恢复录音本地路径"/>
+                    <WrapPanel Margin="0,8,0,0">
+                        <Button x:Name="Recover" Content="恢复并加入录音列表" Click="Recover_Click" Margin="0,0,8,0"/>
+                        <Button x:Name="OpenPending" Content="打开所在文件夹" Click="OpenPending_Click"/>
+                    </WrapPanel>
+                </StackPanel>
+            </Border>
+
+            <Border x:Name="ReportPanel" Style="{StaticResource Panel}" Visibility="Collapsed">
+                <Expander Header="录音报告" IsExpanded="False">
+                    <TextBox x:Name="Report" IsReadOnly="True" Margin="0,8,0,0" TextWrapping="Wrap" AutomationProperties.Name="录音报告"/>
+                </Expander>
+            </Border>
+        </StackPanel>
+    </ScrollViewer>
+</UserControl>

@@ -1,0 +1,146 @@
+{
+  "schemaVersion": 1,
+  "sileroVad": {
+    "fileSha256": "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6",
+    "fileBytes": 643854,
+    "bundledPath": "assets/models/silero_vad.onnx",
+    "license": "MIT",
+    "source": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
+  },
+  "lame": {
+    "version": "3.100",
+    "fileSha256": "71dba147b6c16d8d0f012b8e657d52e12cb8796a659e1151200d0a6c8b04bce3",
+    "sourceArchiveUrl": "https://deb.debian.org/debian/pool/main/l/lame/lame_3.100.orig.tar.gz",
+    "sourceArchiveSha256": "ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e"
+  },
+  "ffmpeg": {
+    "fileSha256": "2d1388345ea3f0d5cbe640f1d4442f142bc05a3a74e682ea5e9007f04719edd8",
+    "fileBytes": 10223104,
+    "targetName": "ffmpeg.exe",
+    "bundledPath": "components/ffmpeg/ffmpeg.exe",
+    "license": "LGPL-2.1-or-later",
+    "version": "9.0.2",
+    "source": "https://ffmpeg.org/",
+    "sourceArchiveUrl": "https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz",
+    "sourceArchiveSha256": "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e",
+    "sourceArchiveBytes": 12040788,
+    "sourceUnmodified": true,
+    "buildSource": "sources/ffmpeg/build-bundled-ffmpeg.ps1",
+    "sourceFiles": [
+      {
+        "path": "build-bundled-ffmpeg.ps1",
+        "bytes": 15787,
+        "sha256": "fc7b462e352d787b0eeddf4f4b17b54591ba7d9bef225fcbdb9add381f518dab"
+      },
+      {
+        "path": "BUILD-INFO.txt",
+        "bytes": 3895,
+        "sha256": "e854f55c35517934ff6754d5c5f675f8d74737a4b305c9f36d821fb69416cdb8"
+      },
+      {
+        "path": "build-native.sh",
+        "bytes": 2836,
+        "sha256": "8d33e2eb355221dd962da660134d605cc046015857df39937af87a19946a9d55"
+      },
+      {
+        "path": "cl-msvc.sh",
+        "bytes": 589,
+        "sha256": "e15ca94df16e4a5496a683db9f4158dfc6e7d22d4fce39f4052c1b3cc9cdf2c5"
+      },
+      {
+        "path": "config_components.h",
+        "bytes": 75690,
+        "sha256": "919e60ccb1df798f80132981d50e268b23859f99fbfa2156827c13ec53f0f834"
+      },
+      {
+        "path": "config.h",
+        "bytes": 25011,
+        "sha256": "8514b71d616f1902d81ec9f204a05e12feb4b4ecbb3eb7312dd377258c1e02b1"
+      },
+      {
+        "path": "config.mak",
+        "bytes": 89260,
+        "sha256": "8dd4ac6c851c76fef0f3465ee666deb703c1f038abcd968e102a8cfe076e443c"
+      },
+      {
+        "path": "CONFIGURE-RECORD.txt",
+        "bytes": 21078,
+        "sha256": "f57cfbe89b836e6e537ee8cfdfeba02f109ffed8507f3bea69b5295ca37aa4d2"
+      },
+      {
+        "path": "COPYING.LGPLv2.1",
+        "bytes": 26517,
+        "sha256": "246041b6ecf9bc32d718a62c57877c78b5eb397b6467e74ed7ae2626ab189c30"
+      },
+      {
+        "path": "decoders.txt",
+        "bytes": 17135,
+        "sha256": "fa9db36abca13d7f22b6bc6827e4b822cf671341e102fe5fc98ad725c9929e9b"
+      },
+      {
+        "path": "demuxers.txt",
+        "bytes": 10026,
+        "sha256": "699f9df56d3c3b5bb705b0e4a1207f0d4e4b9efeff07d39007cf573bc6b69732"
+      },
+      {
+        "path": "encoders.txt",
+        "bytes": 1683,
+        "sha256": "e0b59d9a4aee37eb7f7fb5b55fc806bac892627886c72853f3bbb2e0d3e7ea44"
+      },
+      {
+        "path": "ffmpeg-9.0.2.tar.xz",
+        "bytes": 12040788,
+        "sha256": "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e"
+      },
+      {
+        "path": "imports.txt",
+        "bytes": 424,
+        "sha256": "be9a7ec10082d54e11b248c00364122ebf20a61ba237d6bf934a296f5bfd266a"
+      },
+      {
+        "path": "LICENSE.md",
+        "bytes": 4346,
+        "sha256": "2e1d16c72fd74e12063776371da757322f8b77589386532f4fd8634bde7de1af"
+      },
+      {
+        "path": "license.txt",
+        "bytes": 2084,
+        "sha256": "fad7de40f5f5237fc23a345ec5ff52c7002aa6a49153e47f17c92f8c5abe6e11"
+      },
+      {
+        "path": "protocols.txt",
+        "bytes": 1447,
+        "sha256": "438fde96d8c909df506f806ca3ef6f409ce830b7264a0c900947add60a608560"
+      },
+      {
+        "path": "SHA256SUMS.txt",
+        "bytes": 1553,
+        "sha256": "e01022a4cc1c75c8f826c5f984282a4e6569628959a89cf287fdd7804e0f66bd"
+      },
+      {
+        "path": "SOURCE-INFO.md",
+        "bytes": 2359,
+        "sha256": "8e4db86f1a94b02a443a5cd076c40f99d330b31ee66287da27d976101fd2fad2"
+      },
+      {
+        "path": "version.txt",
+        "bytes": 1401,
+        "sha256": "df34b022983519e4440c1fc67ecfa422ca2310362d08e26377515af11dcd3c9e"
+      }
+    ]
+  },
+  "legacyFfmpegDownload": {
+    "fileSha256": "3256173f3f8bffd7df12227c68adf68025edb1832273a9530688a7bb1ed8edec",
+    "targetName": "ffmpeg.exe",
+    "license": "GPL-3.0-or-later",
+    "archiveUrl": "https://files.pythonhosted.org/packages/82/0c/a1d49f3dd2688bd750b4986f8e271ad11f8e729a896070ea25f587b44da8/imageio_ffmpeg-0.8.1-py3-none-win_amd64.whl",
+    "archiveEntry": "imageio_ffmpeg/binaries/ffmpeg-win-x86_64-v9.0.2.exe",
+    "archiveSha256": "f27ca4cb85e2d4946deedbce1a81245dfd942a2bcf94b53676fb3956aa95bf1b",
+    "source": "https://github.com/imageio/imageio-ffmpeg",
+    "version": "9.0.2",
+    "buildSource": "https://www.gyan.dev/ffmpeg/builds/",
+    "buildRelease": "https://github.com/GyanD/codexffmpeg/releases/tag/9.0.2",
+    "ffmpegSourceCommit": "946fcce07b",
+    "ffmpegSource": "https://github.com/FFmpeg/FFmpeg/tree/946fcce07b"
+  }
+}

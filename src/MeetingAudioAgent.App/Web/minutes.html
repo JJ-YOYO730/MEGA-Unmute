@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>会议纪要</title>
+<link rel="stylesheet" href="ui.css">
+<link rel="stylesheet" href="minutes.css">
+<script src="bridge.js"></script>
+<script src="minutes.js" defer></script>
+</head>
+<body>
+<svg width="0" height="0" class="minutes-icons" aria-hidden="true">
+  <symbol id="i-doc" viewBox="0 0 24 24"><path d="M7 3h7l5 5v12a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M14 3v5h5M9 13h6M9 17h6"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 12 7-12 7z"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></symbol>
+  <symbol id="i-quote" viewBox="0 0 24 24"><path d="M6 4h12a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-7l-5 4v-4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM8 9h8m-8 3h5"/></symbol>
+</svg>
+
+<main class="page minutes-page" id="minutes-scroll" aria-label="会议纪要">
+  <div class="minutes-wrap">
+    <div class="minutes-main">
+    <header class="minutes-header">
+      <button class="minutes-back" data-action="back" aria-label="返回上一页">← 返回</button>
+      <div class="minutes-heading">
+        <h1 class="selectable" id="minutes-title">会议纪要</h1>
+        <span class="meeting-source-label" id="minutes-source-label" hidden></span>
+      </div>
+      <ul class="minutes-meta selectable" id="minutes-meta" aria-label="会议信息" hidden></ul>
+      <div class="rhythm" id="minutes-rhythm" aria-label="发言节奏" hidden></div>
+      <div class="minutes-toolbar" aria-label="纪要操作">
+        <button class="btn plain" data-action="transcript" hidden><svg class="i" aria-hidden="true"><use href="#i-doc"/></svg>原始转写与试听</button>
+        <button class="btn plain" data-action="copy" hidden><svg class="i" aria-hidden="true"><use href="#i-copy"/></svg>复制正文</button>
+        <button class="btn plain" id="minutes-more" aria-haspopup="menu" aria-expanded="false" aria-controls="minutes-menu" hidden><svg class="i" aria-hidden="true"><use href="#i-more"/></svg>更多</button>
+      </div>
+    </header>
+
+    <section class="minutes-state" id="minutes-state" aria-labelledby="minutes-state-title" tabindex="-1">
+      <img id="minutes-status-pip" alt="" width="28" height="28" hidden>
+      <h2 id="minutes-state-title" role="status">正在读取纪要</h2>
+      <p id="minutes-estimate" hidden></p>
+      <p id="minutes-state-description" class="selectable" hidden></p>
+      <progress id="minutes-progress" aria-label="纪要整理进度" max="100" hidden></progress>
+      <details id="minutes-error" hidden>
+        <summary>错误详情</summary>
+        <p id="minutes-error-text" class="selectable"></p>
+      </details>
+      <div class="minutes-state-actions">
+        <button class="btn primary" data-action="generate" hidden>整理会议</button>
+        <button class="btn primary" data-action="retry" hidden>重试整理</button>
+      </div>
+    </section>
+
+    <div class="minutes-notes selectable" id="minutes-notes" hidden>
+      <div id="mic-filter" hidden><label><input type="checkbox" id="mic-enabled" data-action="setFilter"> 麦克风仅保留本人</label>
+        <span id="mic-status" role="status"></span> <button class="btn text sm" data-action="fixFilter" id="mic-fix" hidden></button></div>
+      <p id="minutes-coverage" hidden></p>
+      <p id="minutes-archive-status" hidden></p>
+      <p id="minutes-notice" role="status" hidden></p>
+    </div>
+    <label class="minutes-partial" id="minutes-partial" hidden><input type="checkbox" id="minutes-allow-partial">整理已完成的部分转写（内容可能遗漏）</label>
+
+    <section class="minutes-speaker-review" id="minutes-speaker-review" aria-labelledby="speaker-review-title" hidden>
+      <h2 id="speaker-review-title">会后认人</h2>
+      <div class="speaker-review-summary" id="speaker-review-summary" hidden>
+        <span id="speaker-review-count"></span>
+        <button type="button" class="btn text sm" id="speaker-review-toggle" aria-controls="speaker-review-list" aria-expanded="false"></button>
+      </div>
+      <ul id="speaker-review-list"></ul>
+    </section>
+
+    <section id="minutes-agenda" class="minutes-marks" aria-labelledby="minutes-agenda-title" hidden>
+      <h2 id="minutes-agenda-title">议题清单</h2>
+      <ul id="minutes-agenda-list" class="agenda-result"></ul>
+    </section>
+    <section id="minutes-keywords" class="minutes-marks minutes-keywords" aria-labelledby="minutes-keywords-title" hidden>
+      <h2 id="minutes-keywords-title">关注词</h2>
+      <div class="kw-chips" id="minutes-kw-chips"></div>
+      <form class="kw-add" id="minutes-kw-form"><input id="minutes-kw-input" maxlength="20" placeholder="添加关注词，回车确认" aria-label="添加关注词"></form>
+      <ul id="minutes-kw-list"></ul>
+    </section>
+    <section id="minutes-marks" class="minutes-marks" aria-labelledby="minutes-marks-title" hidden>
+      <h2 id="minutes-marks-title"><img src="pip/note-28.png" alt="" width="28" height="28">录音标记</h2>
+      <ul id="minutes-marks-list"></ul>
+    </section>
+
+    <section class="minutes-history" id="minutes-history" aria-label="版本历史" hidden>
+      <label for="minutes-versions">版本历史</label>
+      <select id="minutes-versions" aria-label="选择纪要版本进行预览"></select>
+      <button class="btn primary" data-action="restoreVersion" id="minutes-restore">恢复所选版本</button>
+      <button class="btn plain" data-action="closeHistory">返回当前版</button>
+    </section>
+
+    <article class="minutes-document selectable" id="minutes-document" aria-label="会议纪要正文" hidden></article>
+    <details class="minutes-focus" id="minutes-focus" hidden>
+      <summary>与我相关</summary>
+      <ul id="minutes-focus-items"></ul>
+    </details>
+    </div>
+
+    <aside class="minutes-sidebar" id="minutes-sidebar" aria-label="纪要导航" hidden>
+      <section aria-labelledby="minutes-side-actions-title">
+        <h2 id="minutes-side-actions-title">我的行动项</h2>
+        <ul id="minutes-side-actions"></ul>
+      </section>
+      <nav aria-labelledby="minutes-side-outline-title">
+        <h2 id="minutes-side-outline-title">目录</h2>
+        <ul id="minutes-side-outline"></ul>
+      </nav>
+      <section aria-labelledby="minutes-side-people-title">
+        <h2 id="minutes-side-people-title">参会人</h2>
+        <ul id="minutes-side-people"></ul>
+      </section>
+    </aside>
+  </div>
+</main>
+
+<section class="minutes-player" id="minutes-player" aria-label="录音试听" hidden>
+  <button id="player-toggle">暂停</button><output id="player-position" class="num"></output>
+  <input id="player-seek" aria-label="试听进度" type="range" min="0" step="100">
+  <output id="player-end" class="num"></output>
+  <button id="player-rate" title="切换播放倍速" aria-live="polite">1×</button>
+  <button id="player-close" class="icon-btn" aria-label="关闭试听"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button>
+</section>
+
+<div class="minutes-updated" id="minutes-updated" hidden>
+  <span role="status">已更新为新版纪要</span><span aria-hidden="true"> · </span>
+  <button data-action="previousVersion" class="btn text sm">查看旧版</button>
+</div>
+<div id="minutes-name-tooltip" class="minutes-name-tooltip" role="tooltip" hidden><span></span></div>
+
+<div class="menu minutes-menu" id="minutes-menu" role="menu" aria-label="更多纪要操作" hidden>
+  <button role="menuitem" data-action="edit">编辑纪要</button>
+        <button role="menuitem" data-local="keywords">关注词…</button>
+  <button role="menuitem" data-action="metadata">会议信息</button>
+  <button role="menuitem" data-action="undoTitle">恢复原标题</button>
+  <button role="menuitem" data-action="history">版本历史<span id="minutes-version-count" class="num"></span></button>
+  <hr role="separator" id="minutes-export-separator">
+  <button role="menuitem" id="minutes-export" aria-haspopup="menu" aria-expanded="false" aria-controls="minutes-export-menu">导出<svg class="i minutes-chevron" aria-hidden="true"><use href="#i-chevron"/></svg></button>
+  <button role="menuitem" data-action="archive">打开纪要归档</button>
+  <button role="menuitem" data-action="regenerate">重新生成…</button>
+  <button role="menuitem" class="danger" data-action="deleteMeeting" aria-describedby="minutes-delete-reason">删除这场会议</button>
+  <p class="label minutes-delete-reason" id="minutes-delete-reason" hidden></p>
+</div>
+<div class="menu minutes-menu" id="minutes-export-menu" role="menu" aria-label="导出纪要" hidden>
+  <button role="menuitem" data-action="exportHtml">导出 HTML…</button>
+  <button role="menuitem" data-action="exportText">导出纯文字…</button>
+  <button role="menuitem" data-action="openHtml">在浏览器中打开</button>
+</div>
+
+<div class="scrim" id="minutes-evidence-scrim"></div>
+<aside class="sheet minutes-evidence selectable" id="minutes-evidence" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="minutes-evidence-title" data-evidence-state="closed" inert>
+  <header class="sheet-h">
+    <h2 id="minutes-evidence-title">会议原话</h2>
+    <button class="icon-btn" id="minutes-evidence-close" aria-label="关闭原话面板"><svg class="i" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </header>
+  <div class="sheet-b" id="minutes-evidence-body">
+    <div class="claim"><small id="minutes-claim-kind"></small><p id="minutes-claim"></p></div>
+    <p id="minutes-evidence-message" role="status" hidden></p>
+    <div id="minutes-evidence-lines" hidden>
+      <div class="quote minutes-context" id="minutes-evidence-before" hidden>
+        <p class="minutes-quote-label">上一句</p><p class="who"></p><p class="txt"></p>
+      </div>
+      <div class="quote minutes-original" id="minutes-evidence-original">
+        <p class="minutes-quote-label">原话</p><p class="who"></p><p class="txt" id="minutes-original-text"></p>
+        <div class="acts">
+          <button class="btn tint" id="minutes-play" hidden><svg class="i" aria-hidden="true"><use href="#i-play"/></svg><span>播放这一句</span></button>
+          <button class="btn plain" id="minutes-jump" hidden><svg class="i" aria-hidden="true"><use href="#i-doc"/></svg>在原始转写中定位</button>
+        </div>
+        <p id="minutes-playback-message" role="status" hidden></p>
+      </div>
+      <div class="quote minutes-context" id="minutes-evidence-after" hidden>
+        <p class="minutes-quote-label">下一句</p><p class="who"></p><p class="txt"></p>
+      </div>
+    </div>
+  </div>
+</aside>
+
+</body>
+</html>

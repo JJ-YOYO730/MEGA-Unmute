@@ -1,0 +1,219 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using NAudio.Wave;
+
+namespace MeetingAudioAgent.App.Capture;
+
+internal enum CaptureFileState { Recording, NeedsReview, ReadyToRegister }
+
+internal sealed record CaptureJournalEntry(
+    Guid Id, string ArchiveRoot, string Title, string? MeetingProcess, DateTimeOffset StartedAt,
+    bool Automatic, CaptureFileState State = CaptureFileState.Recording, CaptureReport? Report = null,
+    string? Reason = null, bool Interrupted = false)
+{
+    private string DateDirectory => Path.Combine(ArchiveRoot, CaptureArchive.RawDirectoryName,
+        StartedAt.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture));
+    internal string FinalPath => Path.Combine(DateDirectory,
+        StartedAt.ToString("yyyyMMdd_HHmmss", System.Globalization.CultureInfo.InvariantCulture) + $"_capture_{Id:N}.mp3");
+    internal string PartialPath => FinalPath + ".partial";
+    internal string RepairedPath => FinalPath + ".repaired";
+    internal string ReceiptPath => FinalPath + ".capture.json";
+}
+
+internal sealed class CaptureArchive(string stateDirectory)
+{
+    internal const string RawDirectoryName = "原始录音";
+    internal const string ResultsDirectoryName = "转写与纪要";
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+    private readonly string _journalDirectory = Path.Combine(stateDirectory, "capture-journal");
+
+    internal CaptureJournalEntry Prepare(string root, string title, string? meetingProcess, DateTimeOffset startedAt, bool automatic)
+    {
+        if (!Path.IsPathFullyQualified(root)) throw new IOException("请选择一个有效的录音归档文件夹。");
+        var entry = new CaptureJournalEntry(Guid.NewGuid(), Path.GetFullPath(root), title, meetingProcess, startedAt, automatic);
+        Directory.CreateDirectory(Path.GetDirectoryName(entry.FinalPath)!);
+        Directory.CreateDirectory(Path.Combine(entry.ArchiveRoot, ResultsDirectoryName));
+        Save(entry);
+        return entry;
+    }
+
+    internal CaptureJournalEntry NeedsReview(CaptureJournalEntry entry, string reason, CaptureReport? report)
+    {
+        entry = entry with { State = CaptureFileState.NeedsReview, Reason = reason, Report = report };
+        Save(entry);
+        return entry;
+    }
+
+    internal void DiscardUnopened(CaptureJournalEntry entry)
+    {
+        if (!File.Exists(entry.PartialPath) && !File.Exists(entry.FinalPath) && !File.Exists(entry.RepairedPath))
+            File.Delete(JournalPath(entry.Id));
+    }
+
+    internal CaptureJournalEntry Seal(CaptureJournalEntry entry, CaptureReport report, bool interrupted)
+    {
+        entry = entry with { State = CaptureFileState.ReadyToRegister, Report = report, Interrupted = interrupted, Reason = null };
+        Save(entry);
+        return entry;
+    }
+
+    internal async Task<CapturedRecording> PublishAsync(CaptureJournalEntry entry, CancellationToken ct = default)
+    {
+        if (entry.State != CaptureFileState.ReadyToRegister || entry.Report?.EndedAt is not { } endedAt)
+            throw new InvalidOperationException("录音尚未完成封存。");
+
+        var stagedFile = entry.Interrupted ? entry.RepairedPath : entry.PartialPath;
+        var published = File.Exists(entry.FinalPath);
+        var availablePath = published ? entry.FinalPath : stagedFile;
+        long fileLength;
+        string sha256;
+        using (var source = new FileStream(availablePath, FileMode.Open, FileAccess.Read, FileShare.Read,
+                   64 * 1024, FileOptions.SequentialScan | FileOptions.Asynchronous))
+        {
+            fileLength = source.Length;
+            if (fileLength <= 0) throw new InvalidDataException("本地录音文件没有音频数据。");
+            sha256 = Convert.ToHexStringLower(await SHA256.HashDataAsync(source, ct).ConfigureAwait(false));
+        }
+
+        ct.ThrowIfCancellationRequested();
+        // Generic discovery can be scanning at any moment. The app receipt has to be
+        // visible before the atomic rename makes the MP3 visible, including during replay.
+        if (File.Exists(entry.ReceiptPath))
+        {
+            using var savedReceipt = File.OpenRead(entry.ReceiptPath);
+            var original = JsonSerializer.Deserialize<CaptureReceipt>(savedReceipt, JsonOptions);
+            if (original is null || original.SchemaVersion != 2 || original.Id != entry.Id ||
+                original.FileLength != fileLength || !string.Equals(original.Sha256, sha256, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("录音与保存时的校验值不一致。");
+        }
+        else WriteAtomic(entry.ReceiptPath, new CaptureReceipt(2, entry.Id, entry.StartedAt, endedAt,
+            entry.Report.Duration, entry.Interrupted, fileLength, sha256, entry.Report));
+        if (!published) File.Move(stagedFile, entry.FinalPath);
+
+        return new(entry.Id, entry.FinalPath, entry.ArchiveRoot, entry.Title, entry.MeetingProcess,
+            entry.StartedAt, endedAt, entry.Report.Duration, entry.Interrupted);
+    }
+
+    internal void Acknowledge(CaptureJournalEntry entry)
+    {
+        if (entry.Interrupted) File.Delete(entry.PartialPath);
+        File.Delete(JournalPath(entry.Id));
+    }
+
+    internal CaptureJournalEntry Recover(CaptureJournalEntry entry)
+    {
+        if (entry.State == CaptureFileState.ReadyToRegister) return entry;
+        if (!File.Exists(entry.PartialPath)) throw new FileNotFoundException("没有可恢复的录音数据。", entry.PartialPath);
+
+        var (frames, length) = ReadCompleteMp3Prefix(entry.PartialPath);
+        if (frames == 0) throw new InvalidDataException("暂存文件中没有完整的立体声 MP3 音频帧。");
+
+        // Preserve the interrupted original until the repaired copy has been registered.
+        var workPath = entry.RepairedPath + ".tmp";
+        using (var input = File.OpenRead(entry.PartialPath))
+        using (var output = new FileStream(workPath, FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            var buffer = new byte[64 * 1024];
+            while (length > 0)
+            {
+                var count = input.Read(buffer, 0, (int)Math.Min(buffer.Length, length));
+                if (count == 0) throw new EndOfStreamException("暂存文件已发生变化。");
+                output.Write(buffer, 0, count);
+                length -= count;
+            }
+            output.Flush(flushToDisk: true);
+        }
+        File.Move(workPath, entry.RepairedPath, overwrite: true);
+
+        var recoveredDuration = TimeSpan.FromSeconds((double)frames / CaptureTimeline.SampleRate);
+        var duration = entry.Report is { Duration: var known } && known > TimeSpan.Zero && known <= recoveredDuration ? known : recoveredDuration;
+        var report = entry.Report is { } existing ? existing with { EndedAt = entry.StartedAt + duration, Duration = duration } :
+            new CaptureReport(entry.Id, entry.Title, entry.StartedAt,
+                entry.StartedAt + duration, duration, entry.Automatic, null, null, null, "未保留状态",
+                0, 0, 0, 0, frames, [new(TimeSpan.Zero, "根据暂存 MP3 的完整帧估算时长")]);
+        return Seal(entry, report, interrupted: true);
+    }
+
+    internal IReadOnlyList<CaptureJournalEntry> Load()
+    {
+        if (!Directory.Exists(_journalDirectory)) return [];
+        var entries = new List<CaptureJournalEntry>();
+        foreach (var path in Directory.EnumerateFiles(_journalDirectory, "*.json"))
+        {
+            try
+            {
+                using var stream = File.OpenRead(path);
+                var entry = JsonSerializer.Deserialize<CaptureJournalEntry>(stream, JsonOptions);
+                if (entry is not null && entry.Id != Guid.Empty && Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id) &&
+                    entry.Id == id && !string.IsNullOrWhiteSpace(entry.ArchiveRoot) && Path.IsPathFullyQualified(entry.ArchiveRoot)) entries.Add(entry);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+            {
+                System.Diagnostics.Debug.WriteLine("录音恢复记录不可读：" + ex.Message);
+            }
+        }
+        return entries.OrderByDescending(entry => entry.StartedAt).ToArray();
+    }
+
+    internal static CapturePending Pending(CaptureJournalEntry entry)
+    {
+        var ready = entry.State == CaptureFileState.ReadyToRegister;
+        var final = ready && File.Exists(entry.FinalPath);
+        var staged = ready && entry.Interrupted ? entry.RepairedPath : entry.PartialPath;
+        var path = final ? entry.FinalPath : staged;
+        bool hasAudio;
+        try { hasAudio = new FileInfo(path).Length > 0; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { hasAudio = false; }
+        return new(entry.Id, entry.Title, entry.StartedAt, path,
+            entry.Reason ?? (ready ? "录音已保存，等待加入录音列表。" : null), ready, final || hasAudio);
+    }
+
+    private void Save(CaptureJournalEntry entry)
+    {
+        Directory.CreateDirectory(_journalDirectory);
+        WriteAtomic(JournalPath(entry.Id), entry);
+    }
+
+    private string JournalPath(Guid id) => Path.Combine(_journalDirectory, id.ToString("N") + ".json");
+
+    private static void WriteAtomic<T>(string path, T data)
+    {
+        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(output, data, JsonOptions);
+                output.Flush(flushToDisk: true);
+            }
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally
+        {
+            try { File.Delete(temporary); }
+            catch (IOException) { }
+        }
+    }
+
+    private static (long Frames, long Length) ReadCompleteMp3Prefix(string path)
+    {
+        using var file = File.OpenRead(path);
+        long frameCount = 0;
+        long completeLength = 0;
+        while (file.Position + 4 <= file.Length)
+        {
+            var previous = file.Position;
+            Mp3Frame? frame;
+            try { frame = Mp3Frame.LoadFromStream(file, readData: false); }
+            catch (EndOfStreamException) { break; }
+            if (frame is null || frame.SampleRate != CaptureTimeline.SampleRate || frame.ChannelMode == ChannelMode.Mono ||
+                file.Position > file.Length || file.Position - previous != frame.FrameLength && frameCount > 0) break;
+            frameCount += frame.SampleCount;
+            completeLength = file.Position;
+        }
+        return (frameCount, completeLength);
+    }
+
+    private sealed record CaptureReceipt(int SchemaVersion, Guid Id, DateTimeOffset StartedAt,
+        DateTimeOffset EndedAt, TimeSpan Duration, bool Interrupted, long FileLength, string Sha256, CaptureReport Report);
+}

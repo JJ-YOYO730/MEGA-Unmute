@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>人物</title>
+  <link rel="stylesheet" href="ui.css">
+  <link rel="stylesheet" href="persons.css">
+</head>
+<body>
+  <svg hidden>
+    <symbol id="i-wave" viewBox="0 0 24 24"><path d="M4 10v4m4-8v12m4-14v16m4-13v10m4-7v4"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M8 5l11 7-11 7z"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></symbol>
+  </svg>
+  <main class="page people-page" aria-labelledby="peopleTitle">
+    <h1 id="peopleTitle">人物</h1>
+    <button class="me-card" id="meCard" type="button" data-person-action="open-me" aria-labelledby="meLabel" aria-describedby="meStats" hidden>
+      <span id="meAvatar"></span>
+      <span class="person-copy">
+        <span class="me-name"><strong id="meLabel">选择本人</strong><span id="meTag">我</span></span>
+      </span>
+      <span id="meStats" class="me-stats" hidden>
+        <span><b id="mePromised"></b>我答应的</span>
+        <span><b id="meWaiting"></b>别人答应我的</span>
+      </span>
+      <svg class="i" aria-hidden="true"><use href="#i-chev"/></svg>
+    </button>
+    <aside class="people-sidebar" aria-label="本机人物列表">
+      <div class="people-toolbar">
+        <h2>其他人物</h2>
+        <button class="btn tint sm" data-person-action="create" id="createPerson" hidden>新建</button>
+      </div>
+      <ul id="peopleList" class="people-list"></ul>
+      <div id="peopleStatus" data-skeleton="正在读取人物档案…"></div>
+      <div id="peopleEmpty" class="people-empty" role="status" hidden>
+        <img class="empty-pip" src="AppIconSmall.png" alt="" width="40" height="40">
+        <strong>还没有其他人物</strong>
+        <p class="muted">在原始转写中确认人物归属后，即可在这里查看。</p>
+      </div>
+      <div class="people-actions">
+        <button class="btn text sm" data-person-action="refresh">刷新档案</button>
+      </div>
+    </aside>
+    <article class="people-reader" aria-labelledby="personName">
+      <header class="person-header" hidden>
+        <div class="person-identity" id="personIdentity" hidden>
+          <span id="selectedAvatar"></span>
+          <div class="person-copy"><h2 id="personName">人物详情</h2></div>
+          <div class="people-actions" id="quickVoice" hidden>
+            <button type="button" class="btn plain sm" id="quickPlay" data-person-action="play-sample">
+              <svg class="i" aria-hidden="true"><use href="#i-play"/></svg><span>试听声音样本</span>
+            </button>
+            <button type="button" class="btn text sm" data-person-action="pause-sample" title="暂停这条样本并保留来源">暂停样本</button>
+          </div>
+        </div>
+        <div class="relationship-summary" id="relationshipSummary" hidden></div>
+        <div class="people-actions" id="mySettings" hidden>
+          <button class="btn plain sm" data-person-action="reminder-settings">提醒设置</button>
+          <button class="btn plain sm" data-person-action="quiet-settings">勿扰设置</button>
+          <button class="btn text sm" data-person-action="profile-materials">档案资料</button>
+        </div>
+        <div id="personControls" hidden>
+          <nav id="personSections" class="stepper" aria-label="人物详情分区">
+            <button id="showRelationship" type="button" class="on" aria-pressed="true" aria-controls="relationship">相处</button>
+            <button id="showVoiceSamples" type="button" aria-pressed="false" aria-controls="voiceSamples">声音样本</button>
+          </nav>
+          <details id="personManagement" class="person-management" hidden>
+            <summary>管理档案</summary>
+            <div class="management-actions">
+              <button class="btn plain sm" data-person-action="rename">修改姓名</button>
+              <button class="btn plain sm" id="changeIdentity" hidden>更换本人档案</button>
+              <button class="btn danger sm" data-person-action="delete-person">删除人物</button>
+              <div id="mergeControls" class="people-actions">
+                <select id="mergeTarget" aria-label="合并目标人物"></select>
+                <button class="btn plain sm" data-person-action="merge">合并</button>
+              </div>
+            </div>
+          </details>
+        </div>
+      </header>
+      <section class="person-document" id="identitySetup" aria-labelledby="identityTitle" hidden>
+        <h2 id="identityTitle">选择本人档案</h2>
+        <p class="muted">选好本人后，配置别名并查看与你有关的跟进。</p>
+        <div class="people-actions" id="identityActions">
+          <select id="selfPick" aria-label="选择本人档案"></select>
+          <button class="btn primary sm" id="selfSave" type="button">这是我</button>
+          <button class="btn text sm" type="button" data-person-action="create-self">新建本人档案</button>
+          <button class="btn text sm" id="selfCancel" type="button" hidden>取消</button>
+        </div>
+      </section>
+      <div id="personBody" hidden>
+        <div class="profile-column">
+          <section id="personAliases" class="person-document" aria-labelledby="aliasTitle">
+            <div class="person-group-head"><h2 id="aliasTitle">别名</h2><button id="editAliases" class="btn text sm" type="button">编辑</button></div>
+            <p id="aliasList" class="muted"></p>
+            <form id="aliasForm" hidden>
+              <label class="muted" for="aliasInput">每行一个别名</label>
+              <textarea id="aliasInput" rows="3" spellcheck="false"></textarea>
+              <div class="people-actions">
+                <button class="btn primary sm" id="aliasSave" type="submit">保存</button>
+                <button class="btn text sm" id="aliasCancel" type="button">取消</button>
+              </div>
+            </form>
+          </section>
+          <section id="voiceSamples" class="person-document" aria-label="声音样本" hidden></section>
+        </div>
+        <div class="profile-column">
+          <div id="relationship" class="person-document selectable" aria-label="相处记忆"></div>
+          <section id="myHabits" class="person-document" aria-labelledby="habitsTitle" hidden>
+            <h2 id="habitsTitle">我记住的习惯</h2>
+            <p id="habitsStatus" class="habits-status" role="status"></p>
+            <div id="habitsList"></div>
+          </section>
+        </div>
+      </div>
+    </article>
+  </main>
+  <dialog class="card person-more-dialog" id="personMoreDialog" aria-labelledby="personMoreTitle">
+    <div class="card-h"><h2 id="personMoreTitle"></h2><span class="grow"></span><button type="button" class="btn text sm" id="personMoreClose" autofocus>关闭</button></div>
+    <div id="personMoreStatus" class="muted" role="status" hidden></div>
+    <ul class="person-memory-list" id="personMoreList"></ul>
+  </dialog>
+  <script src="bridge.js"></script>
+  <script src="persons.js"></script>
+</body>
+</html>

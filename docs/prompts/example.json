@@ -1,0 +1,242 @@
+{
+  "description": "虚构会议。meeting_input 作为 user 内容；meeting_output 是对照样例，不要追加为本次事实。",
+  "meeting_input": {
+    "meeting_id": "DEMO-01",
+    "meeting_start": "2026-11-17T10:00:00+08:00",
+    "timezone": "Asia/Shanghai",
+    "self": "林工",
+    "coverage": "full",
+    "lines": [
+      {
+        "id": "L001",
+        "time": "00:00:08",
+        "speaker": "主持人",
+        "identity": "已确认",
+        "text": "这轮评审沿用 A 版，B 版等测试结果再定。"
+      },
+      {
+        "id": "L002",
+        "time": "00:00:19",
+        "speaker": "林工",
+        "identity": "已确认",
+        "text": "周工，能把 A 版接口清单发我吗？"
+      },
+      {
+        "id": "L003",
+        "time": "00:00:23",
+        "speaker": "周工",
+        "identity": "已确认",
+        "text": "可以，我明天下午三点前发你。"
+      },
+      {
+        "id": "L004",
+        "time": "00:00:35",
+        "speaker": "林工",
+        "identity": "已确认",
+        "text": "我拿到清单以后，尽量周五把差异表发给测试组。"
+      },
+      {
+        "id": "L005",
+        "time": "00:00:50",
+        "speaker": "主持人",
+        "identity": "已确认",
+        "text": "再请测试组补一份异常截图，谁接还没定。"
+      },
+      {
+        "id": "L006",
+        "time": "00:01:06",
+        "speaker": "主持人",
+        "identity": "已确认",
+        "text": "刚才说的 B 版还没定，别写成已经切换。"
+      }
+    ]
+  },
+  "meeting_output": {
+    "meeting_id": "DEMO-01",
+    "coverage": "full",
+    "title": "评审版本和接口清单交付",
+    "overview": "本轮评审沿用 A 版，B 版等测试结果再定。周工答应次日发清单；林工收到后争取周五交差异表。",
+    "topics": [
+      {
+        "id": "P1",
+        "title": "评审版本",
+        "refs": [
+          "L001",
+          "L006"
+        ]
+      },
+      {
+        "id": "P2",
+        "title": "评审材料交付",
+        "refs": [
+          "L002",
+          "L003",
+          "L004",
+          "L005"
+        ]
+      }
+    ],
+    "items": [
+      {
+        "id": "I1",
+        "topic_id": "P1",
+        "kind": "decision",
+        "text": "本轮评审沿用 A 版。",
+        "evidence": [
+          {
+            "ref": "L001",
+            "quote": "这轮评审沿用 A 版，B 版等测试结果再定。"
+          }
+        ]
+      },
+      {
+        "id": "I2",
+        "topic_id": "P1",
+        "kind": "open",
+        "text": "是否切换 B 版要等测试结果。",
+        "evidence": [
+          {
+            "ref": "L001",
+            "quote": "这轮评审沿用 A 版，B 版等测试结果再定。"
+          },
+          {
+            "ref": "L006",
+            "quote": "刚才说的 B 版还没定，别写成已经切换。"
+          }
+        ]
+      }
+    ],
+    "tasks": [
+      {
+        "id": "T1",
+        "topic_id": "P2",
+        "action": "把 A 版接口清单发给林工",
+        "assignment": "assigned",
+        "direction": "waiting",
+        "owner": "周工",
+        "requested_from": "周工",
+        "recipient": "林工",
+        "condition": null,
+        "due": {
+          "raw": "明天下午三点前",
+          "value": "2026-11-18T15:00:00+08:00",
+          "strength": "firm"
+        },
+        "evidence": [
+          {
+            "ref": "L002",
+            "quote": "周工，能把 A 版接口清单发我吗？"
+          },
+          {
+            "ref": "L003",
+            "quote": "可以，我明天下午三点前发你。"
+          }
+        ]
+      },
+      {
+        "id": "T2",
+        "topic_id": "P2",
+        "action": "把差异表发给测试组",
+        "assignment": "assigned",
+        "direction": "mine",
+        "owner": "林工",
+        "requested_from": null,
+        "recipient": "测试组",
+        "condition": "拿到清单以后",
+        "due": {
+          "raw": "尽量周五",
+          "value": "2026-11-20",
+          "strength": "target"
+        },
+        "evidence": [
+          {
+            "ref": "L004",
+            "quote": "我拿到清单以后，尽量周五把差异表发给测试组。"
+          }
+        ]
+      },
+      {
+        "id": "T3",
+        "topic_id": "P2",
+        "action": "补一份异常截图",
+        "assignment": "requested",
+        "direction": "unassigned",
+        "owner": null,
+        "requested_from": "测试组",
+        "recipient": null,
+        "condition": null,
+        "due": {
+          "raw": null,
+          "value": null,
+          "strength": "unspecified"
+        },
+        "evidence": [
+          {
+            "ref": "L005",
+            "quote": "再请测试组补一份异常截图，谁接还没定。"
+          }
+        ]
+      }
+    ],
+    "uncertainties": []
+  },
+  "reminder_example": {
+    "input": {
+      "now": "2026-11-18T09:00:00+08:00",
+      "timezone": "Asia/Shanghai",
+      "self": "林工",
+      "task": {
+        "id": "T1",
+        "topic_id": "P2",
+        "action": "把 A 版接口清单发给林工",
+        "assignment": "assigned",
+        "direction": "waiting",
+        "owner": "周工",
+        "requested_from": "周工",
+        "recipient": "林工",
+        "condition": null,
+        "due": {
+          "raw": "明天下午三点前",
+          "value": "2026-11-18T15:00:00+08:00",
+          "strength": "firm"
+        },
+        "evidence": [
+          {
+            "ref": "L002",
+            "quote": "周工，能把 A 版接口清单发我吗？"
+          },
+          {
+            "ref": "L003",
+            "quote": "可以，我明天下午三点前发你。"
+          }
+        ],
+        "key": "DEMO-01:T1",
+        "status": "open"
+      },
+      "preferences": null,
+      "context": null
+    },
+    "output": {
+      "task_key": "DEMO-01:T1",
+      "reminders": [
+        {
+          "kind": "followUp",
+          "notify_at": "2026-11-18T15:00:00+08:00",
+          "remind_on": null,
+          "text": "问周工：A 版接口清单发过来了吗？"
+        }
+      ],
+      "reason": "周工承诺三点前交付，林工在等清单。"
+    }
+  },
+  "state_check_examples": [
+    {
+      "new_line": "清单的事我们下午再聊。",
+      "changes": []
+    },
+    {
+      "new_line": "林工，刚才答应你的 A 版接口清单已经发给你了。",
+      "expected": "若确认是周工在承诺后所说，可建议将 DEMO-01:T1 标为 done；不代表 DEMO-01:T2 已完成。"
+    }
+  ]
+}

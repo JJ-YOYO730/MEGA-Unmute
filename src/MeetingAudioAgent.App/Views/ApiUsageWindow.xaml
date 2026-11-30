@@ -1,0 +1,75 @@
+<Window x:Class="MeetingAudioAgent.App.Views.ApiUsageWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Style="{StaticResource {x:Type Window}}" Title="接口 Token 用量" Width="940" Height="590" MinWidth="680" MinHeight="450"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False">
+  <Window.Resources>
+    <Style x:Key="LedgerText" TargetType="TextBlock">
+      <Setter Property="TextWrapping" Value="NoWrap"/>
+      <Setter Property="TextTrimming" Value="CharacterEllipsis"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="ToolTip" Value="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+    </Style>
+    <Style x:Key="LedgerNumber" TargetType="TextBlock" BasedOn="{StaticResource LedgerText}">
+      <Setter Property="TextAlignment" Value="Right"/>
+      <Setter Property="HorizontalAlignment" Value="Stretch"/>
+    </Style>
+  </Window.Resources>
+  <Grid Margin="22">
+    <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+    <DockPanel Margin="0,0,0,14">
+      <Button x:Name="RefreshUsage" DockPanel.Dock="Right" Content="刷新" Click="RefreshUsage_Click" Style="{DynamicResource Quiet}" AutomationProperties.Name="刷新接口用量"/>
+      <TextBlock Text="接口 Token 用量" Style="{DynamicResource ViewTitle}" VerticalAlignment="Center"/>
+    </DockPanel>
+    <TabControl Grid.Row="1" x:Name="UsageTabs">
+      <TabItem Header="用量汇总">
+        <DataGrid x:Name="UsageTable" Margin="0,8,0,0" IsReadOnly="True" AutoGenerateColumns="False" CanUserAddRows="False" CanUserSortColumns="False" RowHeight="38" AutomationProperties.Name="累计 Token 用量">
+          <DataGrid.Columns>
+            <DataGridTextColumn Header="用途" Binding="{Binding Label}" Width="*" MinWidth="105" ElementStyle="{StaticResource LedgerText}"/>
+            <DataGridTextColumn Header="输入" Binding="{Binding Input}" Width="90"/>
+            <DataGridTextColumn Header="输出" Binding="{Binding Output}" Width="90"/>
+            <DataGridTextColumn Header="合计" Binding="{Binding Total}" Width="90"/>
+            <DataGridTextColumn Header="报告用量 / 应答" Binding="{Binding Responses}" Width="132"/>
+          </DataGrid.Columns>
+        </DataGrid>
+      </TabItem>
+      <TabItem Header="请求明细">
+        <Grid Margin="0,8,0,0">
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+          <WrapPanel Margin="0,0,0,8">
+            <ComboBox x:Name="HistoryFilter" SelectedIndex="0" Width="145" Margin="0,0,8,0" SelectionChanged="HistoryFilter_Changed" AutomationProperties.Name="按请求类型筛选">
+              <ComboBoxItem Content="全部请求"/><ComboBoxItem Content="语音转写"/><ComboBoxItem Content="文字模型"/>
+            </ComboBox>
+            <TextBox x:Name="HistorySearch" Width="210" Margin="0,0,8,0" TextChanged="HistorySearch_Changed" AutomationProperties.Name="搜索录音名称、用途或模型" ToolTip="搜索录音名称、用途或模型"/>
+            <TextBlock x:Name="HistoryCount" Style="{DynamicResource Hint}" VerticalAlignment="Center"/>
+          </WrapPanel>
+          <DataGrid x:Name="HistoryTable" Grid.Row="1" IsReadOnly="True" AutoGenerateColumns="False" CanUserAddRows="False" CanUserSortColumns="False"
+                    EnableRowVirtualization="True" RowHeight="36" SelectionMode="Single" SelectionChanged="HistoryTable_Changed"
+                    ScrollViewer.HorizontalScrollBarVisibility="Auto" AutomationProperties.Name="单次请求 Token 明细">
+            <DataGrid.Columns>
+              <DataGridTextColumn Header="发起时间" Binding="{Binding Started}" Width="112" ElementStyle="{StaticResource LedgerText}"/>
+              <DataGridTextColumn Header="用途" Binding="{Binding Label}" Width="90" ElementStyle="{StaticResource LedgerText}"/>
+              <DataGridTextColumn Header="模型" Binding="{Binding Model}" Width="146" ElementStyle="{StaticResource LedgerText}"/>
+              <DataGridTextColumn Header="输入 Token" Binding="{Binding Input}" Width="82" ElementStyle="{StaticResource LedgerNumber}"/>
+              <DataGridTextColumn Header="输出 Token" Binding="{Binding Output}" Width="82" ElementStyle="{StaticResource LedgerNumber}"/>
+              <DataGridTextColumn Header="缓存命中" Binding="{Binding Cached}" Width="82" ElementStyle="{StaticResource LedgerNumber}"/>
+              <DataGridTextColumn Header="合计 Token" Binding="{Binding Total}" Width="84" ElementStyle="{StaticResource LedgerNumber}"/>
+              <DataGridTextColumn Header="录音 / 日期" Binding="{Binding Request.Target}" Width="*" MinWidth="118" ElementStyle="{StaticResource LedgerText}"/>
+              <DataGridTextColumn Header="耗时" Binding="{Binding Elapsed}" Width="78" ElementStyle="{StaticResource LedgerText}"/>
+              <DataGridTextColumn Header="结果" Binding="{Binding Outcome}" Width="76" ElementStyle="{StaticResource LedgerText}"/>
+            </DataGrid.Columns>
+          </DataGrid>
+          <Border Grid.Row="2" x:Name="RequestDetails" Visibility="Collapsed" Background="{DynamicResource Brush.Surface.Subtle}" Padding="10,9" Margin="0,8,0,0" CornerRadius="{DynamicResource Radius.Panel}">
+            <StackPanel>
+              <TextBlock x:Name="RequestInfo" TextWrapping="Wrap"/>
+              <TextBlock x:Name="RequestTokens" TextWrapping="Wrap" Style="{DynamicResource Hint}" Margin="0,4,0,0"/>
+            </StackPanel>
+          </Border>
+        </Grid>
+      </TabItem>
+    </TabControl>
+    <DockPanel Grid.Row="2" Margin="0,10,0,0">
+      <Button Content="关闭" DockPanel.Dock="Right" Margin="12,0,0,0" IsCancel="True"/>
+      <TextBlock x:Name="UsageNote" TextWrapping="Wrap" VerticalAlignment="Center" Style="{DynamicResource Hint}" AutomationProperties.LiveSetting="Polite"/>
+    </DockPanel>
+  </Grid>
+</Window>

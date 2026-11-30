@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>全部录音</title>
+<link rel="stylesheet" href="ui.css">
+<link rel="stylesheet" href="recordings.css">
+<script src="bridge.js"></script>
+<script src="recordings.js" defer></script>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 4.5v15l12-7.5z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-pause" viewBox="0 0 24 24"><path d="M7 5h3.5v14H7zM13.5 5H17v14h-3.5z" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-open" viewBox="0 0 24 24"><path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></symbol>
+  <symbol id="i-doc" viewBox="0 0 24 24"><path d="M7 3h7l5 5v12a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M14 3v5h5M9 13h6M9 17h6"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></symbol>
+  <symbol id="i-merge" viewBox="0 0 24 24"><path d="M6 4v5a4 4 0 0 0 4 4h8M14 9l4 4-4 4M6 20v-3"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11a6.5 6.5 0 0 0 13 0M12 17.5V21"/></symbol>
+  <symbol id="i-ok" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="m8 12 3 3 5-6"/></symbol>
+  <symbol id="i-warn" viewBox="0 0 24 24"><path d="m12 3 9 16H3zM12 9v4m0 3v.2"/></symbol>
+  <symbol id="i-run" viewBox="0 0 24 24"><path d="M4 10v4m4-8v12m4-14v16m4-13v10m4-7v4"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-filter" viewBox="0 0 24 24"><path d="M3 5h18l-7 8v6l-4 2v-8z"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none"/></symbol>
+</svg>
+
+<main class="page" id="page" aria-label="全部录音">
+  <header class="head">
+    <h1>全部录音</h1>
+    <div class="grow"></div>
+    <label class="filter"><svg class="i"><use href="#i-search"/></svg><input id="filterInput" placeholder="筛选标题或路径" aria-label="筛选录音"></label>
+  </header>
+
+  <div class="toolbar">
+    <div class="seg rec-segments" role="group" aria-label="按状态筛选">
+      <button class="chip on" data-chip="0" aria-pressed="true">全部</button><button class="chip" data-chip="1" aria-pressed="false">待处理</button><button class="chip" data-chip="2" aria-pressed="false">有问题</button><button class="chip" data-chip="4" aria-pressed="false">进行中</button><button class="chip" data-chip="3" aria-pressed="false">已完成</button>
+      <button class="chip" data-chip="5" aria-pressed="false" title="Unmute 采集的音频过滤满 7 天后会移到 Windows 回收站。">已过滤</button><button class="chip" data-chip="6" aria-pressed="false" title="录音、转写和纪要保留 30 天。">最近删除</button>
+    </div>
+    <div class="grow"></div>
+    <div class="seg rec-segments" id="layoutSeg" role="group" aria-label="排列方式"><button class="on" aria-pressed="true">按周</button><button aria-pressed="false">平铺</button></div><div class="seg rec-segments" id="densitySeg" role="group" aria-label="行高"><button data-density="compact" aria-pressed="true" class="on">紧凑</button><button data-density="comfort" aria-pressed="false">舒适</button></div>
+    <button class="btn text sm" data-call="capture-open" id="captureBtn" hidden><svg class="i"><use href="#i-mic"/></svg>会议录音</button>
+    <button class="btn text sm" data-call="scan" id="scanBtn" title="扫描已配置的录音文件夹"><svg class="i"><use href="#i-refresh"/></svg>扫描更新</button>
+    <button class="switch" id="autoSwitch" role="switch" aria-checked="false"><i></i>自动转写并整理</button>
+  </div>
+
+  <div class="notes" id="notes"></div>
+  <div id="list" data-skeleton="正在读取录音…"></div>
+</main>
+
+<div class="floatbar" id="floatbar" role="toolbar" aria-label="所选录音操作" inert>
+  <span class="count num" id="selCount"></span>
+  <button class="btn primary sm" id="startSel">开始转写</button>
+  <button class="btn plain sm" id="confirmSel">确认录制结束</button>
+  <button class="btn plain sm" id="retrySel" hidden>重试失败片段</button>
+  <button class="btn plain sm" id="mergeSel" hidden><svg class="i" aria-hidden="true"><use href="#i-merge"/></svg>合并录音</button>
+  <button class="btn plain sm" id="openSel">打开</button>
+  <button class="btn danger sm" id="deleteSel" aria-describedby="selDeleteReason">删除</button>
+  <span class="delete-reason" id="selDeleteReason" hidden></span>
+  <button class="icon-btn" id="clearSel" aria-label="取消选择"><svg class="i"><use href="#i-x"/></svg></button>
+</div>
+
+<div class="menu rec-menu" id="recMenu" role="menu" aria-label="更多录音操作" hidden></div>
+<div class="player" id="player" aria-label="试听">
+  <button class="play-btn" id="playToggle" aria-label="播放或暂停"><svg class="i"><use href="#i-pause"/></svg></button>
+  <div class="pt"><span id="playerTitle"></span><small class="num" id="playerTime"></small></div>
+  <div class="track" id="track" role="slider" aria-label="播放进度" tabindex="0"><span id="trackFill"></span></div>
+  <button class="icon-btn" id="playerOpen" aria-label="打开会议"><svg class="i"><use href="#i-open"/></svg></button>
+  <button class="icon-btn" id="playerClose" aria-label="停止试听"><svg class="i"><use href="#i-x"/></svg></button>
+</div>
+</body>
+</html>

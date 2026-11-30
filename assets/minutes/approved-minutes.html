@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>智能纪要</title>
+<style>
+:root{--ink:#1f2329;--gray:#646a73;--blue:#1456f0;--rule:#dee0e3;--bar:#bbbfc4}
+@page{size:A4;margin:27.75pt 31pt 27.75pt 29.25pt}
+*{box-sizing:border-box}html{print-color-adjust:exact;-webkit-print-color-adjust:exact}body{margin:0;background:white;color:var(--ink);font:12pt/19.5pt Arial,"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;overflow-wrap:anywhere}
+@media screen{main{max-width:595.92pt;margin:auto;padding:27.75pt 31pt 27.75pt 29.25pt}}
+h1,h2,h3,h4,h5,p,blockquote,figure,ul,ol{margin:0}b,strong{font-weight:700}
+header{padding-top:32.25pt}h1,h2{position:relative;font-family:"Segoe UI Semibold","Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;font-weight:500}h1{top:3.5pt;font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC",sans-serif;font-size:25.5pt;line-height:41.25pt}
+.meta{position:relative;top:3.75pt;display:flex;align-items:center;gap:3pt;min-height:19.5pt;color:#666;font-size:10.5pt;line-height:19.5pt}.meta svg{width:8.25pt;height:8.25pt}.meta.blank{visibility:hidden}
+nav{display:flex;gap:21pt;align-items:stretch;border-bottom:.75pt solid var(--rule);height:35.25pt;margin-top:23.25pt;line-height:34.5pt;color:var(--gray);font-weight:500}nav span{padding-top:1.5pt}nav span:first-child{color:var(--blue);border-bottom:1.5pt solid var(--blue)}
+section:first-of-type{margin-top:18pt}section+section{margin-top:47.25pt}h2{top:.75pt;font-size:19.5pt;line-height:31.5pt;margin-bottom:7.5pt;break-after:avoid-page}
+.board{border:.75pt solid var(--rule);border-radius:5.5pt;min-height:380.25pt;padding:18pt 19pt 15pt;margin:11.25pt 0 12pt;display:flex;flex-direction:column;break-inside:avoid-page;color:#171d29;font-size:7.1pt;line-height:11.5pt}
+.board.compact{min-height:0}.board h3{font-size:10.5pt;line-height:15.75pt;margin-bottom:5.5pt}.board h4{font-size:8.8pt;line-height:13.5pt;margin:15pt 0 6.25pt}
+.digest{display:flex;align-items:flex-start;gap:6pt;min-height:49.5pt;background:#f7f9f8;border-radius:3pt;padding:4.5pt 6pt}.digest>b{white-space:nowrap}.glyph{display:inline-block;width:7.5pt;height:7.5pt;margin-right:2.5pt;vertical-align:-1.2pt}.sprite{position:absolute;width:0;height:0;overflow:hidden}
+.mini{padding-left:10.5pt;list-style:disc}.mini li{margin:0 0 2pt}.mini li:last-child{margin-bottom:0}
+.cards{display:flex;gap:7pt;align-items:stretch}.card{flex:1;min-width:0;min-height:120pt;background:#f5f5fd;color:#3c43bb;padding:3pt;border-radius:3pt;display:flex;flex-direction:column}.card:nth-child(2){background:#ebf8fe;color:#0081a6}.card:nth-child(3){background:#f4f8df;color:#6a8200}.card h5{font-size:7.4pt;line-height:12pt;padding:3pt 4pt 5pt}.card .inside{flex:1;border-radius:2.5pt;background:#fff;color:#1c2027;padding:7pt 4.5pt}
+.board table{border-collapse:collapse;width:100%;table-layout:fixed;color:#202329;font-size:7pt;line-height:11pt;text-align:left}.board th,.board td{border:.5pt solid #dfe1e5;padding:5.1pt 4pt;vertical-align:top}.board th{background:#f4f5f7}
+.stamp{margin-top:auto;padding-top:6pt;font-size:5.7pt;line-height:8pt;color:#90969f;text-align:right}
+.tree,.alpha{list-style:none;padding:0}.tree>li,.alpha>li{position:relative;margin:0 0 6pt 18.75pt}.tree>li:last-child,.alpha>li:last-child{margin-bottom:0}.tree .tree,.tree .alpha{margin-top:6pt}.t1>li:before,.t2>li:before,.t3>li:before{content:"";position:absolute;left:-15.5pt;top:8pt;width:4.1pt;height:4.1pt;border-radius:50%;background:var(--blue)}.t2>li:before{border:.6pt solid var(--blue);background:white;width:3.2pt;height:3.2pt;top:8.4pt}.t3>li:before{border-radius:0;width:3.7pt;height:3.7pt;top:8.2pt}
+.t1>li{margin-left:17.625pt}.cap,.ch-head{break-after:avoid-page}.lead{margin:0 0 6pt}.tree p,blockquote,.why,.spoken{orphans:2;widows:2}
+.flow{margin:9pt 0 0 18.75pt;break-inside:avoid-page}.flowchart{min-height:135.75pt;padding:24pt 2pt 0;display:flex;flex-direction:column;color:#1b2924;font-size:6.55pt;line-height:9.3pt}.steps{position:relative;display:flex;gap:11pt}.steps:before{content:"";position:absolute;top:5pt;left:12pt;right:12pt;height:.75pt;background:#e2e7e4}.step{flex:1;min-width:0;text-align:center}.num{position:relative;display:inline-grid;place-items:center;border-radius:50%;width:10pt;height:10pt;background:#e0f8ed;font-size:6pt}.step:nth-child(3) .num{background:#c4f3df}.stage{margin:10pt 3pt 0;padding:6pt;border-radius:5pt;background:#f5fcf8;text-align:left}.step:nth-child(2) .stage{background:#effbf5}.step:nth-child(3) .stage{background:#e7f9f1}.stage>b{display:block;text-align:center;font-size:7.3pt;margin-bottom:3pt}.flow-note{text-align:center;color:var(--gray);font-size:5.75pt;margin:10pt 0 0}.flow figcaption{text-align:center;color:var(--gray);font-size:10.5pt;line-height:18pt;margin-top:2pt}
+.feedback{margin-top:12pt;line-height:19.5pt;break-inside:avoid-page}.feedback svg{width:12pt;height:12pt;vertical-align:-2pt;margin-right:3pt}.feedback span,.empty{color:var(--gray)}
+.chapter+.chapter{margin-top:6pt}.time{margin-right:5pt}.chapter blockquote{color:var(--gray);border-left:1.5pt solid var(--bar);padding:0 0 0 8.25pt;margin-top:6pt}
+.alpha{counter-reset:act}.alpha>li{counter-increment:act}.alpha>li:before{position:absolute;left:-17pt;color:var(--blue);content:counter(act,lower-alpha) "."}.subactions{border-top:.75pt solid var(--rule);padding-top:11pt;margin-top:11pt}
+.quote{break-inside:avoid-page}.quote+.quote{margin-top:30pt}.why{margin-top:6pt}.foot{font-size:10.5pt;color:var(--gray);margin-top:8.25pt}
+</style></head><body><svg xmlns="http://www.w3.org/2000/svg" class="sprite" aria-hidden="true"><defs>
+<symbol id="ico-bulb" viewBox="0 0 16 16"><path fill="#ffdf62" stroke="#eab323" stroke-width=".7" d="M3.2 6a4.8 4.8 0 0 1 9.6 0c0 2.2-1.7 3.1-2.2 5.4H5.5C5 9.1 3.2 8.3 3.2 6z"/><path fill="#a2abb7" d="M5.8 11.8h4.5v1.3H5.8zm.6 1.7h3.3c-.2 1.8-3 1.8-3.3 0z"/></symbol>
+<symbol id="ico-diamond" viewBox="0 0 16 16"><path fill="currentColor" d="m8 .9 7.1 7.1L8 15.1.9 8z"/></symbol>
+<symbol id="ico-checklist" viewBox="0 0 16 16"><path d="m1 4 1.3 1.3L4.7 2.8M1 9.2l1.3 1.3L4.7 8m2-3.8H15M6.7 9.4H15M6.7 13.6H12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+<symbol id="ico-compare" viewBox="0 0 16 16"><g stroke="currentColor" stroke-width="1.5" fill="none"><path d="M3.5 12V7a3 3 0 0 1 3-3H12m.5 0v5a3 3 0 0 1-3 3H4"/><circle cx="3.5" cy="12" r="1.7" fill="#f4f8df"/><circle cx="12.5" cy="4" r="1.7" fill="#f4f8df"/></g></symbol>
+</defs></svg><main>
+<header><h1 id="title"></h1><div class="meta"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><circle cx="8" cy="8" r="6.5"/><path d="M8 4v4h3.5"/></svg><span id="meta"></span></div></header>
+<nav aria-label="记录视图"><span>纪要</span><span>原始记录</span></nav>
+<section id="summary"><h2>总结</h2></section><section id="chapters"><h2>智能章节</h2></section><section id="decisions"><h2>关键决策</h2></section><section id="quotes"><h2>金句时刻</h2></section>
+<p class="foot">（注：部分内容可能由 AI 生成）</p>
+</main><template id="feedback"><p class="feedback"><svg aria-hidden="true" viewBox="0 0 18 18" fill="none" stroke="#eeb000" stroke-width="1.25" stroke-linejoin="round"><path d="M2.3 8h2.8v7.5H2.3zM5.4 8.2C7.7 6.5 8.4 4.7 8.9 2.4c.3-1 1.9-.8 2.2.7.2 1-.1 2.6-.5 4h4.3c1.2 0 1.7.8 1.5 1.9l-.9 5.1c-.2 1-.8 1.5-1.7 1.5H8.3l-2.9-.8z"/></svg>智能纪要反馈收集 <span>[该内容不支持导出查看]</span></p></template>
+<script type="application/json" id="minutes-data">__MINUTES_DATA__</script>
+<script>
+(() => {
+  "use strict";
+  const get = id => document.getElementById(id);
+  const data = JSON.parse(get("minutes-data").textContent);
+
+  function add(parent, tag, className = "", text = "") {
+    const element = document.createElement(tag);
+    if (className) element.className = className;
+    if (text) element.textContent = text;
+    parent.append(element);
+    return element;
+  }
+
+  function icon(parent, name) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    const use = document.createElementNS(ns, "use");
+    svg.setAttribute("class", "glyph");
+    svg.setAttribute("aria-hidden", "true");
+    use.setAttribute("href", "#ico-" + name);
+    svg.append(use);
+    parent.append(svg);
+  }
+
+  function rich(parent, value) {
+    const parts = String(value).split(/(\*\*[^*\n]{1,24}\*\*)/);
+    for (const part of parts) {
+      if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+        add(parent, "strong", "", part.slice(2, -2));
+      } else {
+        parent.append(document.createTextNode(part));
+      }
+    }
+  }
+
+  function mini(parent, items, allowBold = false) {
+    const list = add(parent, "ul", "mini");
+    for (const text of items) {
+      const item = add(list, "li");
+      if (allowBold) rich(item, text);
+      else item.textContent = text;
+    }
+  }
+
+  function feedback(section) {
+    section.append(get("feedback").content.cloneNode(true));
+  }
+
+  function tree(parent, level) {
+    return add(parent, "ul", "tree t" + level);
+  }
+
+  function term(parent, label, text = "") {
+    const item = add(parent, "li");
+    const line = add(item, "p", text ? "" : "cap");
+    add(line, "strong", "", label);
+    if (text) line.append(document.createTextNode(text));
+    return item;
+  }
+
+  function board(parent, value) {
+    if (!value || !(value.summary.length || value.cards.length || value.rows.length)) return;
+    const compact = value.cards.length < 2 && !value.rows.length;
+    const panel = add(parent, "div", compact ? "board compact" : "board");
+    add(panel, "h3", "", value.title || data.title);
+
+    if (value.summary.length) {
+      const digest = add(panel, "div", "digest");
+      const label = add(digest, "b");
+      icon(label, "bulb");
+      label.append("核心结论：");
+      mini(digest, value.summary.slice(0, 3), true);
+    }
+    if (value.cards.length) {
+      if (value.cardsTitle) add(panel, "h4", "", value.cardsTitle);
+      const cards = add(panel, "div", "cards");
+      const icons = ["diamond", "checklist", "compare"];
+      for (const [index, card] of value.cards.slice(0, 3).entries()) {
+        const box = add(cards, "div", "card");
+        const heading = add(box, "h5");
+        icon(heading, icons[index] || "diamond");
+        heading.append(card.title);
+        mini(add(box, "div", "inside"), card.items.slice(0, 4), true);
+      }
+    }
+    if (value.columns.length && value.rows.length) {
+      if (value.tableTitle) add(panel, "h4", "", value.tableTitle);
+      const table = add(panel, "table");
+      const heading = add(add(table, "thead"), "tr");
+      const columns = value.columns.slice(0, 4);
+      for (const name of columns) add(heading, "th", "", name);
+      const tbody = add(table, "tbody");
+      for (const cells of value.rows.slice(0, 3)) {
+        const row = add(tbody, "tr");
+        for (let i = 0; i < columns.length; i++) {
+          rich(add(row, "td"), cells[i] ?? "");
+        }
+      }
+    }
+    add(panel, "div", "stamp", "AI 生成");
+  }
+
+  function flow(parent, value) {
+    if (!value || value.steps.length < 2) return;
+    const figure = add(parent, "figure", "flow");
+    const chart = add(figure, "div", "flowchart");
+    const steps = add(chart, "div", "steps");
+    for (const [index, step] of value.steps.slice(0, 4).entries()) {
+      const node = add(steps, "div", "step");
+      add(node, "span", "num", String(index + 1));
+      const box = add(node, "div", "stage");
+      add(box, "b", "", step.title);
+      mini(box, step.items);
+    }
+    if (value.note) add(chart, "div", "flow-note", value.note);
+    add(chart, "div", "stamp", "AI 生成");
+    add(figure, "figcaption", "", value.caption);
+  }
+
+  const title = "智能纪要：" + data.title + (data.date ? " " + data.date : "");
+  get("title").textContent = title;
+  document.title = title;
+  get("meta").textContent = data.meta;
+  if (!data.meta) get("meta").parentElement.classList.add("blank");
+
+  const summary = get("summary");
+  board(summary, data.board);
+  if (data.lead) add(summary, "p", "lead", data.lead);
+  if (data.topics.length) {
+    const topics = tree(summary, 1);
+    for (const topic of data.topics) {
+      const groups = tree(term(topics, topic.title), 2);
+      for (const group of topic.groups) {
+        const items = tree(term(groups, group.title), 3);
+        for (const item of group.items) {
+          add(items, "li", "", (item.label ? item.label + "：" : "") + item.text);
+        }
+      }
+    }
+  }
+  if (!data.lead && !data.topics.length && !summary.querySelector(".board")) {
+    add(summary, "p", "empty", "未记录可归纳的讨论内容。");
+  }
+  flow(summary, data.flow);
+  feedback(summary);
+
+  const chapters = get("chapters");
+  for (const chapter of data.chapters) {
+    const block = add(chapters, "div", "chapter");
+    const heading = add(block, "p", "ch-head");
+    if (chapter.at) add(heading, "span", "time", chapter.at);
+    add(heading, "strong", "", chapter.title);
+    add(block, "blockquote", "", chapter.text);
+  }
+  if (!data.chapters.length) add(chapters, "p", "empty", "未记录可单列的讨论章节。");
+  feedback(chapters);
+
+  const decisions = get("decisions");
+  if (data.decisions.length) {
+    const list = tree(decisions, 1);
+    for (const decision of data.decisions) {
+      const item = term(list, "关键决策：", decision.outcome);
+      if (!decision.problem && !decision.options.length && !decision.basis) continue;
+      const details = tree(item, 2);
+      if (decision.problem) term(details, "问题：", decision.problem);
+      if (decision.options.length) {
+        const options = tree(term(details, "讨论方案："), 3);
+        for (const option of decision.options) add(options, "li", "", option);
+      }
+      if (decision.basis) term(details, "决策依据：", decision.basis);
+    }
+  } else {
+    add(decisions, "p", "empty", "未记录明确决策。");
+  }
+  if (data.actions.length) {
+    const wrap = add(decisions, "div", data.decisions.length ? "subactions" : "");
+    const heading = term(tree(wrap, 1), "其他决策：");
+    const list = add(heading, "ol", "alpha");
+    for (const action of data.actions) {
+      const owner = action.owner ? "由" + action.owner + " " : "";
+      const due = action.due ? "（期限：" + action.due + "）" : "";
+      add(list, "li", "", owner + action.task + due);
+    }
+  }
+  feedback(decisions);
+
+  const quotes = get("quotes");
+  for (const quote of data.quotes) {
+    const item = add(quotes, "div", "quote");
+    add(item, "p", "spoken", "「" + quote.text + "」");
+    const speaker = quote.speaker ? quote.speaker + "：" : "";
+    add(item, "p", "why", "—— " + speaker + quote.why);
+  }
+  if (!data.quotes.length) add(quotes, "p", "empty", "未提取到可核对的原话。");
+  feedback(quotes);
+})();
+</script></body></html>

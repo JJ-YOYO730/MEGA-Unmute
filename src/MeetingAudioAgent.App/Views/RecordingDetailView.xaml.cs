@@ -1,0 +1,731 @@
+using System.Windows;
+using System.Windows.Automation;
+using System.Windows.Controls;
+using System.Windows.Data;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Threading;
+using System.Globalization;
+using MeetingAudioAgent.App.ViewModels;
+using MeetingAudioAgent.App.Presentation;
+using MeetingAudioAgent.Core;
+using MeetingAudioAgent.Core.Domain;
+using MeetingAudioAgent.Core.Meetings;
+
+namespace MeetingAudioAgent.App.Views;
+
+public partial class RecordingDetailView : System.Windows.Controls.UserControl
+{
+    private MainViewModel _vm = null!;
+    private Func<Func<Task>, Task> _run = null!;
+    private Func<Guid?> _readSelfPersonId = () => null;
+    private TranscriptDocument? _document;
+    private readonly AudioPreviewPlayer _preview = new();
+    internal AudioPreviewPlayer PreviewForChecks => _preview;
+    private bool _populating;
+    private bool _refreshingSnapshot;
+    private bool _refreshPending;
+    private long _editingRevision;
+    private long _navigationRevision;
+    private long _playbackRevision;
+    private readonly Dictionary<Guid, TextDraft> _drafts = new();
+    private readonly Dictionary<Guid, string> _savedTexts = new();
+    private readonly Dictionary<Guid, Guid> _lastSelections = new();
+    private readonly Dictionary<Guid, double> _readingOffsets = new();
+    private readonly Dictionary<Guid, long> _textEditVersions = new();
+    private readonly HashSet<Guid> _saving = new();
+    private Guid? _editingUtterance;
+    private bool _savingAll;
+    private bool _assigningPerson;
+    private string? _assignmentValidationWarning;
+    private bool _changingExclusion;
+    private const string AssignmentHint = "确认人物归属后，软件会从符合条件的已确认发言中提取本机声音样本。";
+    private sealed record TextDraft(string Text, Guid? PersonId, int Scope, bool Locked, bool Enroll, string ClipStart, string ClipEnd);
+    public bool HasUnsavedTextEdits => _drafts.Any(x => _savedTexts.TryGetValue(x.Key, out var saved) && x.Value.Text != saved);
+    public RecordingDetailView()
+    {
+        InitializeComponent();
+        _preview.Changed += UpdatePlaybackStatus;
+        Editor.TextChanged += (_, _) =>
+        {
+            if (_populating) return;
+            if (_editingUtterance is { } id) _textEditVersions[id] = _textEditVersions.GetValueOrDefault(id) + 1;
+            MarkEditingChanged();
+        };
+        PersonChoice.SelectionChanged += (_, _) => MarkEditingChanged();
+        ScopeChoice.SelectionChanged += (_, _) => MarkEditingChanged();
+        EnrollVoice.Checked += (_, _) => MarkEditingChanged();
+        EnrollVoice.Unchecked += (_, _) => MarkEditingChanged();
+        ClipStart.TextChanged += (_, _) => MarkEditingChanged();
+        ClipEnd.TextChanged += (_, _) => MarkEditingChanged();
+        LockIdentity.Checked += (_, _) => MarkEditingChanged();
+        LockIdentity.Unchecked += (_, _) => MarkEditingChanged();
+        Unloaded += (_, _) => StopPlayback();
+        IsVisibleChanged += async (_, _) =>
+        {
+            if (!IsVisible) StopPlayback();
+            else if (_refreshPending) await RefreshVisibleSnapshotAsync();
+        };
+        ErrorRecovery.Expanded += (_, _) => UpdateLayoutMode();
+        ErrorRecovery.Collapsed += (_, _) => UpdateLayoutMode();
+        Chunks.SelectionChanged += (_, _) => UpdateRecoveryActions();
+    }
+    private void MarkEditingChanged()
+    {
+        if (_populating) return;
+        _editingRevision++;
+        CaptureDraft();
+        UpdateEditorStatus();
+    }
+    private void CaptureDraft()
+    {
+        if (!_editingUtterance.HasValue) return;
+        _drafts[_editingUtterance.Value] = new TextDraft(Editor.Text,
+            (PersonChoice.SelectedItem as PersonOption)?.Id, ScopeChoice.SelectedIndex, LockIdentity.IsChecked == true,
+            EnrollVoice.IsChecked == true, ClipStart.Text, ClipEnd.Text);
+    }
+    private void UpdateEditorStatus()
+    {
+        if (SaveTextButton is null) return;
+        var selected = Sentences.SelectedItem as UtteranceRow;
+        RestoreMicrophoneButton.Visibility = _reviewingMicrophone && !_vm.IsReviewOnly
+            && selected?.MicrophoneState == MicrophoneReviewState.Hidden ? Visibility.Visible : Visibility.Collapsed;
+        var isSaving = selected is not null && _saving.Contains(selected.Model.Id);
+        var dirty = selected is not null && _savedTexts.TryGetValue(selected.Model.Id, out var saved) && Editor.Text != saved;
+        CompareEchoButton.Visibility = !_vm.IsReviewOnly && _document?.Recording.MicrophoneSelfOnlyRequested != false
+            && selected is { MicrophoneState: not MicrophoneReviewState.Hidden, Model: { PossibleStereoEchoOfUtteranceId: not null,
+                IsLocked: false, ExplicitlyClearedIdentity: false, ManualPersonId: null, EditedText: null } }
+            ? Visibility.Visible : Visibility.Collapsed;
+        CompareEchoButton.IsEnabled = !dirty && !isSaving;
+        SaveTextButton.IsEnabled = selected is not null && dirty && !isSaving && !_savingAll;
+        SaveTextButton.Content = isSaving ? "正在保存…" : "保存正文";
+        AutomationProperties.SetItemStatus(Editor, dirty ? "有未保存的修改" : "");
+        RestoreTextButton.IsEnabled = selected is not null && !isSaving && !_savingAll;
+        PlaySentenceButton.IsEnabled = selected is not null;
+        PlayRecordingButton.IsEnabled = _document is not null;
+        ExportButton.IsEnabled = _document is not null && _document.Utterances.Count > 0;
+        RematchButton.IsEnabled = _document is not null && _document.Utterances.Count > 0;
+        var count = _drafts.Count(x => _savedTexts.TryGetValue(x.Key, out var text) && x.Value.Text != text);
+        SaveAllTextButton.IsEnabled = count > 0 && !_savingAll && _saving.Count == 0;
+        SaveAllTextButton.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        SaveAllTextButton.Content = _savingAll ? "正在保存…" : "保存全部修订";
+        var pendingEdits = count > 0 ? $"{count} 句有未保存的修订" : "";
+        SaveAllTextButton.ToolTip = count > 0 ? pendingEdits : null;
+        AutomationProperties.SetHelpText(SaveAllTextButton, pendingEdits);
+        CopySentenceButton.IsEnabled = selected is not null;
+        UpdateAssignmentStatus(selected?.Model);
+        UpdateIdentityReview(selected);
+    }
+
+    private void UpdateAssignmentStatus(Utterance? selected)
+    {
+        if (AssignButton is null || AssignmentFeedback is null) return;
+        var person = PersonChoice.SelectedItem as PersonOption;
+        UpdateAssignmentSuggestion(selected, person?.Id);
+        var warning = ValidateAssignmentEditor(selected, person, out _);
+        AssignButton.IsEnabled = !_assigningPerson && warning is null;
+        if (_assigningPerson) return;
+        // The normal hint doubles as the empty-selection state.
+        var inlineWarning = selected is null ? null : warning;
+        if (_assignmentValidationWarning == inlineWarning) return;
+        _assignmentValidationWarning = inlineWarning;
+        if (inlineWarning is not null) UiFeedback.Show(AssignmentFeedback, inlineWarning, StatusTone.Warning);
+        else ShowAssignmentHint();
+    }
+
+    private void ShowAssignmentHint()
+    {
+        _assignmentValidationWarning = null;
+        UiFeedback.Show(AssignmentFeedback, _vm?.IsReviewOnly == true ? "确认后将归属保存到离线核对副本。" : AssignmentHint);
+    }
+
+    private string? ValidateAssignmentEditor(Utterance? line, PersonOption? person, out Core.Contracts.TimeRange? clip)
+    {
+        var sameSpeaker = ScopeChoice.SelectedIndex == 1;
+        var singleTarget = Sentences.SelectedItems.Count == 1;
+        if (singleTarget && sameSpeaker && line is { IsOverlapping: true } &&
+            (ClipStart.Text.Length != 0 || ClipEnd.Text.Length != 0))
+            singleTarget = SameSpeakerLines(line).Take(2).ToArray() is [var target] && target.Id == line.Id;
+        return TranscriptAssignment.Validate(line, person is not null, sameSpeaker, singleTarget, ClipStart.Text, ClipEnd.Text, out clip);
+    }
+
+    private IEnumerable<Utterance> SameSpeakerLines(Utterance line) => _document?.Utterances
+        .Where(item => item.ChunkId == line.ChunkId && item.RawSpeakerId == line.RawSpeakerId) ?? [];
+
+    private Guid[] AssignmentTargets(Utterance line) => ScopeChoice.SelectedIndex == 1
+        ? SameSpeakerLines(line).Select(item => item.Id).ToArray()
+        : Sentences.SelectedItems.Cast<UtteranceRow>().Select(item => item.Model.Id).ToArray();
+    private void RememberSavedText(TranscriptDocument document)
+    {
+        foreach (var row in document.Utterances) _savedTexts[row.Id] = row.DisplayText;
+    }
+    public void Connect(MainViewModel vm, Func<Func<Task>, Task> run, Func<Guid?>? readSelfPersonId = null)
+    {
+        if (readSelfPersonId is not null) _readSelfPersonId = readSelfPersonId;
+        _vm = vm; _run = run; UpdateRecoveryActions();
+        vm.Refreshed += async (_, _) =>
+        {
+            _refreshPending = true;
+            if (IsVisible) await RefreshVisibleSnapshotAsync();
+        };
+    }
+
+    private async Task RefreshVisibleSnapshotAsync()
+    {
+        if (_refreshingSnapshot) return;
+        _refreshingSnapshot = true;
+        try
+        {
+            while (IsVisible && _refreshPending)
+            {
+                _refreshPending = false;
+                if (_document is null) { RefreshNames(); continue; }
+                var id = _document.Recording.Id;
+                var navigation = _navigationRevision;
+                var snapshot = await _vm.Engine.GetTranscriptAsync(id);
+                if (!IsVisible) { _refreshPending = true; break; }
+                if (_document?.Recording.Id != id || navigation != _navigationRevision) continue;
+                RefreshSnapshot(snapshot);
+                ShowRecordingTitle(snapshot);
+            }
+        }
+        catch (Exception ex)
+        {
+            if (IsVisible) UiFeedback.Show(Notice, "刷新详情未完成：" + ex.Message, StatusTone.Error);
+            else _refreshPending = true;
+        }
+        finally { _refreshingSnapshot = false; }
+    }
+    public async Task LoadAsync(Guid recordingId)
+    {
+        var navigation = ++_navigationRevision;
+        _refreshPending = false;
+        CaptureDraft();
+        if (_document is not null)
+        {
+            if (Sentences.SelectedItem is UtteranceRow previous) _lastSelections[_document.Recording.Id] = previous.Model.Id;
+            _readingOffsets[_document.Recording.Id] = FindScroll(Sentences)?.VerticalOffset ?? 0;
+        }
+        StopPlayback();
+        var document = await _vm.Engine.GetTranscriptAsync(recordingId);
+        if (navigation != _navigationRevision) return;
+        if (_document?.Recording.Id != recordingId)
+        {
+            SpeakerExclusionsPane.IsExpanded = false;
+            SpeakerExclusionChoice.SelectedItem = null;
+        }
+        _document = document;
+        UpdateSpeechOptions(document);
+        RememberSavedText(document);
+        _populating = true;
+        Sentences.SelectedItem = null;
+        _editingUtterance = null; Editor.Clear();
+        _populating = false;
+        ShowRecordingTitle(document);
+        RefreshNames(); Chunks.ItemsSource = _document.Chunks.Select(x => new ChunkRow(x));
+        if (_lastSelections.TryGetValue(recordingId, out var last) && document.Utterances.Any(x => x.Id == last)) SelectUtterance(last);
+        if (_readingOffsets.TryGetValue(recordingId, out var offset)) RestoreScroll(recordingId, offset);
+        UpdateEditorStatus();
+        var error = document.Recording.Error;
+        UiFeedback.Show(Notice, error ?? "", error is null ? StatusTone.Info : StatusTone.Error, announce: error is not null);
+    }
+
+    internal void FocusProcessingIssue(Guid recordingId)
+    {
+        if (_document?.Recording.Id != recordingId) return;
+        ErrorRecovery.IsExpanded = true;
+        ErrorRecovery.BringIntoView();
+        if (Chunks.Items.OfType<ChunkRow>().FirstOrDefault(row => row.Model.State is
+                ChunkState.Failed or ChunkState.ConfigurationError or ChunkState.SourceChanged
+                || row.Model.State == ChunkState.Uncertain && !row.Model.UncertainResultKept) is not { } chunk)
+        {
+            ErrorRecovery.Focus();
+            return;
+        }
+        Chunks.SelectedItem = chunk;
+        Chunks.ScrollIntoView(chunk);
+        Chunks.Focus();
+    }
+    private void RefreshNames()
+    {
+        if (_document is null) { RefreshChoices(); return; }
+        var document = _document;
+        RefreshExclusionChoices(document);
+        var firstClock = MeetingTime.AtOffset(document.MeetingStartUtc, 0, document.MeetingTimeZoneId);
+        var self = _readSelfPersonId();
+        var lines = _reviewingMicrophone ? document.AllUtterances.Where(line => document.MicrophoneReview.ContainsKey(line.Id)) : document.Utterances;
+        var foldedTargets = document.AllUtterances.Where(line => line.FoldedEchoReference.HasValue
+            && document.MicrophoneReview.GetValueOrDefault(line.Id) == MicrophoneReviewState.Hidden)
+            .Select(line => line.FoldedEchoReference).ToHashSet();
+        var rows = lines.Select(line =>
+        {
+            var name = TranscriptSpeakerName(document, line, self);
+            var clock = line.TimingWarning is null && line.EndMs > line.StartMs
+                ? MeetingTime.AtOffset(document.MeetingStartUtc, line.StartMs, document.MeetingTimeZoneId) : null;
+            var label = clock is { } actual
+                ? actual.ToString(actual.Date == firstClock?.Date ? "HH:mm:ss" : "MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
+                : firstClock.HasValue && line.StartMs >= 0 ? "+" + MainViewModel.FormatTime(line.StartMs) : null;
+            var candidate = line.PersonId is null && line.AdvisoryPersonId is { } possible ? document.PersonNames.GetValueOrDefault(possible) : null;
+            return new UtteranceRow(line, name, label, candidate, document.MicrophoneReview.GetValueOrDefault(line.Id), foldedTargets.Contains(line.Id));
+        }).ToList();
+        if (Sentences.Items.Cast<UtteranceRow>().SequenceEqual(rows)) { RefreshChoices(); UpdateEditorStatus(); return; }
+        var selected = Sentences.SelectedItems.Cast<UtteranceRow>().Select(x => x.Model.Id).ToHashSet();
+        var editor = Editor.Text;
+        var offset = FindScroll(Sentences)?.VerticalOffset ?? 0;
+        _populating = true;
+        Sentences.ItemsSource = rows;
+        foreach (var row in Sentences.Items.Cast<UtteranceRow>().Where(x => selected.Contains(x.Model.Id))) Sentences.SelectedItems.Add(row);
+        if (_editingUtterance is { } active && rows.All(row => row.Model.Id != active))
+        {
+            _editingUtterance = null;
+            _editingRevision++;
+            Editor.Clear();
+        }
+        else Editor.Text = editor;
+        RefreshChoices(); _populating = false;
+        RestoreScroll(_document.Recording.Id, offset);
+        UpdateEditorStatus();
+    }
+
+    private void ShowRecordingTitle(TranscriptDocument document)
+    {
+        var start = MeetingTime.AtOffset(document.MeetingStartUtc, 0, document.MeetingTimeZoneId);
+        Title.Text = document.Recording.Name + " · " + MainViewModel.StateText(document.Recording.State)
+            + (start is { } time ? " · 开始 " + time.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture) : "");
+    }
+    private static ScrollViewer? FindScroll(DependencyObject parent)
+    {
+        for (var i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is ScrollViewer scroll) return scroll;
+            if (FindScroll(child) is { } found) return found;
+        }
+        return null;
+    }
+    private void RestoreScroll(Guid recordingId, double offset)
+    {
+        var navigation = _navigationRevision;
+        Dispatcher.BeginInvoke(() => { if (_document?.Recording.Id == recordingId && navigation == _navigationRevision) FindScroll(Sentences)?.ScrollToVerticalOffset(offset); }, DispatcherPriority.Loaded);
+    }
+    private void RefreshChoices()
+    {
+        var personId = (PersonChoice.SelectedItem as PersonOption)?.Id;
+        var options = new[] { new PersonOption(null, "未归属 / 清除人物归属") }.Concat(_vm.Persons.Select(x => new PersonOption(x.Id, x.Name))).ToList();
+        if (PersonChoice.Items.Cast<PersonOption>().SequenceEqual(options)) return;
+        var populating = _populating; _populating = true;
+        PersonChoice.ItemsSource = options;
+        PersonChoice.SelectedItem = PersonChoice.Items.Cast<PersonOption>().FirstOrDefault(x => x.Id == personId) ?? PersonChoice.Items[0];
+        _populating = populating;
+    }
+    private Utterance Selected() => (Sentences.SelectedItem as UtteranceRow)?.Model ?? throw new InvalidOperationException("请先选中一句转写文字。");
+    private void Sentences_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_populating) return;
+        CaptureDraft();
+        _editingRevision++;
+        if (Sentences.SelectedItem is not UtteranceRow row) { _editingUtterance = null; UpdateEditorStatus(); return; }
+        _editingUtterance = row.Model.Id;
+        _lastSelections[row.Model.RecordingId] = row.Model.Id;
+        _savedTexts.TryAdd(row.Model.Id, row.Model.DisplayText);
+        _populating = true;
+        EnrollVoice.IsEnabled = !_vm.IsReviewOnly;
+        EnrollVoice.IsChecked = !_vm.IsReviewOnly && !row.Model.VoiceEnrollmentSuppressed && !row.Model.ExcludesGroupInheritedAudio;
+        ClipEditor.Visibility = row.Model.IsOverlapping && !_vm.IsReviewOnly ? Visibility.Visible : Visibility.Collapsed;
+        ClipStart.Text = (row.Model.VoiceEnrollmentStartMs - row.Model.LocalStartMs)?.ToString() ?? "";
+        ClipEnd.Text = (row.Model.VoiceEnrollmentEndMs - row.Model.LocalStartMs)?.ToString() ?? "";
+        Editor.Text = row.Model.DisplayText; LockIdentity.IsChecked = row.Model.IsLocked || row.Model.IdentitySource != IdentitySource.Manual;
+        PersonChoice.SelectedItem = PersonChoice.Items.Cast<PersonOption>().FirstOrDefault(x => x.Id == row.Model.PersonId) ?? PersonChoice.Items[0];
+        ScopeChoice.SelectedIndex = _reviewingMicrophone || row.Model.IsOverlapping || string.IsNullOrWhiteSpace(row.Model.RawSpeakerId) ? 0 : 1;
+        if (_drafts.TryGetValue(row.Model.Id, out var draft))
+        {
+            Editor.Text = draft.Text;
+            PersonChoice.SelectedItem = PersonChoice.Items.Cast<PersonOption>().FirstOrDefault(x => x.Id == draft.PersonId) ?? PersonChoice.Items[0];
+            ScopeChoice.SelectedIndex = draft.Scope; LockIdentity.IsChecked = draft.Locked;
+            EnrollVoice.IsChecked = !_vm.IsReviewOnly && draft.Enroll; ClipStart.Text = draft.ClipStart; ClipEnd.Text = draft.ClipEnd;
+        }
+        _populating = false;
+        CaptureDraft();
+        if (!_assigningPerson) ShowAssignmentHint();
+        UpdateEditorStatus();
+        StopPlayback();
+    }
+    private async void Refresh_Click(object sender, RoutedEventArgs e) => await _run(async () => { if (_document is not null) await LoadAsync(_document.Recording.Id); });
+    private async void SaveText_Click(object sender, RoutedEventArgs e) => await _run(SaveEditorAsync);
+    public Task SaveEditorAsync() => WriteEditorAsync(Editor.Text, false);
+    private async void SaveAllText_Click(object sender, RoutedEventArgs e) => await _run(SaveAllTextAsync);
+    public async Task SaveAllTextAsync()
+    {
+        if (_savingAll || _saving.Count > 0) return;
+        CaptureDraft();
+        var pending = _drafts.Where(x => _savedTexts.TryGetValue(x.Key, out var saved) && x.Value.Text != saved)
+            .Select(x => (Id: x.Key, x.Value.Text, Previous: _savedTexts[x.Key])).ToArray();
+        if (pending.Length == 0) return;
+        var navigation = _navigationRevision;
+        _savingAll = true; UpdateEditorStatus();
+        try
+        {
+            var edits = pending.Select(edit => (edit.Id, (string?)edit.Text)).ToArray();
+            try { await Task.Run(() => _vm.Engine.UpdateTextsAsync(edits)); }
+            catch (Core.Storage.MissingTranscriptLinesException ex)
+            {
+                // Keep the draft text in the session, but exclude vanished rows from the next batch.
+                foreach (var id in ex.MissingIds) _savedTexts.Remove(id);
+                if (navigation == _navigationRevision)
+                    UiFeedback.Show(Notice, $"{ex.MissingIds.Count} 句原文已移除，本次修订未写入。其余草稿可再次保存。", StatusTone.Warning);
+                return;
+            }
+            foreach (var edit in pending) _savedTexts[edit.Id] = edit.Text;
+            LearnTerms(pending.Select(edit => ((string?)edit.Previous, (string?)edit.Text)));
+            if (navigation != _navigationRevision) return;
+            if (_document is not null) await RefreshTranscriptAsync(_document.Recording.Id);
+            if (navigation == _navigationRevision)
+                UiFeedback.Show(Notice, $"已保存 {pending.Length} 句修订。", StatusTone.Success);
+        }
+        finally { _savingAll = false; UpdateEditorStatus(); }
+    }
+    private int _learnedTerms;
+    private void LearnTerms(IEnumerable<(string? Before, string? After)> edits)
+    {
+        try
+        {
+            var added = HotwordLearning.Learn(_vm.SettingsService, _vm.Settings, edits);
+            if (added > 0) { _learnedTerms += added; UiFeedback.Show(Notice, $"已把修改的专有名词加入转写热词（共 {_learnedTerms} 个），下次转写会更准。", StatusTone.Success); }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+    private void CopySentence_Click(object sender, RoutedEventArgs e)
+    {
+        if (Sentences.SelectedItem is not UtteranceRow) return;
+        System.Windows.Clipboard.SetText(Editor.Text);
+        UiFeedback.Show(Notice, "已复制当前句。", StatusTone.Success);
+    }
+    private sealed record EditorContext(Guid RecordingId, Guid UtteranceId, long NavigationRevision, long EditingRevision, long TextEditVersion);
+    private bool IsCurrent(EditorContext context) => _document?.Recording.Id == context.RecordingId && _navigationRevision == context.NavigationRevision && _editingRevision == context.EditingRevision && (Sentences.SelectedItem as UtteranceRow)?.Model.Id == context.UtteranceId;
+    private async Task WriteEditorAsync(string? text, bool restoreOriginal)
+    {
+        var selected = Selected();
+        if (_savingAll) return;
+        if (!_saving.Add(selected.Id)) return;
+        CaptureDraft(); UpdateEditorStatus();
+        var context = new EditorContext(selected.RecordingId, selected.Id, _navigationRevision, _editingRevision, _textEditVersions.GetValueOrDefault(selected.Id));
+        try
+        {
+            var previous = _savedTexts.GetValueOrDefault(context.UtteranceId);
+            await _vm.Engine.UpdateTextAsync(context.UtteranceId, text);
+            if (!restoreOriginal) LearnTerms([(previous, text)]);
+            var snapshot = await _vm.Engine.GetTranscriptAsync(context.RecordingId);
+            RememberSavedText(snapshot);
+            // Restore changes the durable text even if the user has navigated away. Synchronize
+            // that sentence's session cache, but never replace text entered after the request.
+            if (restoreOriginal && _textEditVersions.GetValueOrDefault(context.UtteranceId) == context.TextEditVersion)
+            {
+                var restored = snapshot.Utterances.First(x => x.Id == context.UtteranceId).DisplayText;
+                if (_drafts.TryGetValue(context.UtteranceId, out var draft)) _drafts[context.UtteranceId] = draft with { Text = restored };
+                if (_document?.Recording.Id == context.RecordingId && _editingUtterance == context.UtteranceId)
+                {
+                    _populating = true; Editor.Text = restored; _populating = false;
+                    CaptureDraft();
+                }
+            }
+            // A completed save belongs to its original editor session, not whichever row is now open.
+            if (!IsCurrent(context)) return;
+            _document = snapshot; RefreshNames();
+            CaptureDraft();
+            UiFeedback.Show(Notice, restoreOriginal ? "已恢复原始文字。" : "正文修订已保存在本机。", StatusTone.Success);
+        }
+        finally { _saving.Remove(selected.Id); UpdateEditorStatus(); }
+    }
+    public void SelectUtterance(Guid id) { Sentences.SelectedItem = Sentences.Items.Cast<UtteranceRow>().FirstOrDefault(x => x.Model.Id == id); if (Sentences.SelectedItem is not null) Sentences.ScrollIntoView(Sentences.SelectedItem); }
+    public string EditedText { get => Editor.Text; set => Editor.Text = value; }
+    public Task RestoreOriginalAsync() => WriteEditorAsync(null, true);
+    private async void RestoreText_Click(object sender, RoutedEventArgs e) => await _run(RestoreOriginalAsync);
+    private async Task RefreshTranscriptAsync(Guid recordingId)
+    {
+        var navigation = _navigationRevision;
+        if (_document?.Recording.Id != recordingId) return;
+        _refreshPending = false;
+        var snapshot = await _vm.Engine.GetTranscriptAsync(recordingId);
+        if (_document?.Recording.Id != recordingId || navigation != _navigationRevision) return;
+        RefreshSnapshot(snapshot);
+    }
+
+    private void RefreshSnapshot(TranscriptDocument snapshot)
+    {
+        if (_document is not null && !_document.AudioSkips.SequenceEqual(snapshot.AudioSkips)) StopPlayback();
+        _document = snapshot;
+        UpdateSpeechOptions(snapshot);
+        RememberSavedText(snapshot);
+        RefreshNames();
+        Chunks.ItemsSource = snapshot.Chunks.Select(chunk => new ChunkRow(chunk));
+    }
+
+    private sealed record SpeakerExclusionOption(TranscriptSpeaker Speaker)
+    {
+        public string Label => $"{Speaker.Name} · {Speaker.UtteranceCount} 句" + (Speaker.IsExcluded ? " · 已移除" : "");
+    }
+
+    private void RefreshExclusionChoices(TranscriptDocument document)
+    {
+        var previous = (SpeakerExclusionChoice.SelectedItem as SpeakerExclusionOption)?.Speaker.Key;
+        var options = document.Speakers.Select(speaker => new SpeakerExclusionOption(speaker)).ToArray();
+        if (!SpeakerExclusionChoice.Items.Cast<SpeakerExclusionOption>().SequenceEqual(options))
+        {
+            SpeakerExclusionChoice.ItemsSource = options;
+            SpeakerExclusionChoice.SelectedItem = options.FirstOrDefault(option => option.Speaker.Key == previous) ?? options.FirstOrDefault();
+        }
+        SpeakerExclusionsPane.IsEnabled = options.Length > 0;
+        EmptyTranscript.Text = document.Speakers.Any(speaker => speaker.IsExcluded)
+            ? "没有保留的发言。可在「移除该人员发言」中恢复。"
+            : "当前录音还没有转写文字。";
+        UpdateExclusionActions();
+    }
+
+    private void SpeakerExclusionChoice_Changed(object sender, SelectionChangedEventArgs e) => UpdateExclusionActions();
+
+    private void UpdateExclusionActions()
+    {
+        if (ExcludeSpeakerButton is null || RestoreSpeakerButton is null) return;
+        var selected = (SpeakerExclusionChoice.SelectedItem as SpeakerExclusionOption)?.Speaker;
+        ExcludeSpeakerButton.IsEnabled = !_changingExclusion && selected is { IsExcluded: false };
+        RestoreSpeakerButton.IsEnabled = !_changingExclusion && selected is { IsExcluded: true };
+    }
+
+    private async void ExcludeSpeaker_Click(object sender, RoutedEventArgs e) => await _run(() => ApplySpeakerExclusionAsync(true));
+    private async void RestoreSpeaker_Click(object sender, RoutedEventArgs e) => await _run(() => ApplySpeakerExclusionAsync(false));
+
+    internal async Task ApplySpeakerExclusionAsync(bool excluded)
+    {
+        if (_changingExclusion || _document is not { } document || SpeakerExclusionChoice.SelectedItem is not SpeakerExclusionOption choice
+            || choice.Speaker.IsExcluded == excluded) return;
+        var recordingId = document.Recording.Id;
+        var navigation = _navigationRevision;
+        CaptureDraft();
+        StopPlayback();
+        _changingExclusion = true;
+        UpdateExclusionActions();
+        try
+        {
+            await Task.Run(() => _vm.Engine.SetSpeakerExclusionAsync(recordingId, choice.Speaker.Key, excluded));
+            await RefreshTranscriptAsync(recordingId);
+            if (_navigationRevision == navigation && _document?.Recording.Id == recordingId)
+                UiFeedback.Show(Notice, excluded
+                    ? $"已移除「{choice.Speaker.Name}」的发言。今后生成的纪要使用保留的转写。"
+                    : $"已恢复「{choice.Speaker.Name}」的发言。", StatusTone.Success);
+        }
+        finally
+        {
+            _changingExclusion = false;
+            UpdateExclusionActions();
+        }
+    }
+    private async void Assign_Click(object sender, RoutedEventArgs e) => await _run(async () =>
+    {
+        if (_assigningPerson) return;
+        var selected = (Sentences.SelectedItem as UtteranceRow)?.Model;
+        var person = PersonChoice.SelectedItem as PersonOption;
+        var warning = ValidateAssignmentEditor(selected, person, out var clip);
+        if (selected is null || person is null || warning is not null)
+        {
+            UiFeedback.Show(AssignmentFeedback, warning ?? "请先选中一句转写文字并选择人物。", StatusTone.Warning);
+            return;
+        }
+        var ids = AssignmentTargets(selected);
+        if (ids.Length == 0)
+        {
+            UiFeedback.Show(AssignmentFeedback, "所选转写已变化，请重新选择。", StatusTone.Warning);
+            return;
+        }
+        var scope = ScopeChoice.SelectedIndex == 1 ? "本片同一说话人的全部" : "当前选中的";
+        var locked = LockIdentity.IsChecked == true;
+        var enroll = person.Id.HasValue && !_vm.IsReviewOnly && EnrollVoice.IsChecked == true;
+        UpdateAssignmentSuggestion(selected, person.Id);
+        var suggestion = _selectedSuggestion;
+        var sampleNotice = enroll ? "\n软件会从该人物已确认的单人发言中提取本机声音样本。" : "";
+        var navigation = _navigationRevision;
+        var editing = _editingRevision;
+        _assigningPerson = true;
+        UpdateEditorStatus();
+        try
+        {
+            if (!await DangerConfirmationDialog.ConfirmAsync(this, "确认人物与作用范围",
+                $"将{scope} {ids.Length} 句归属为“{person.Name}”，{(locked ? "并锁定" : "不锁定")}。{sampleNotice}\n确认应用？", "应用", danger: false)) return;
+            if (navigation != _navigationRevision || _document?.Recording.Id != selected.RecordingId) return;
+            var current = (Sentences.SelectedItem as UtteranceRow)?.Model;
+            var currentPerson = PersonChoice.SelectedItem as PersonOption;
+            warning = ValidateAssignmentEditor(current, currentPerson, out var currentClip);
+            if (warning is not null || current is null || current.Id != selected.Id || currentPerson != person ||
+                editing != _editingRevision || currentClip != clip || _selectedSuggestion != suggestion ||
+                !ids.ToHashSet().SetEquals(AssignmentTargets(current)))
+            {
+                UiFeedback.Show(AssignmentFeedback, warning ?? "所选转写已变化，请重新确认人物归属。", StatusTone.Warning);
+                return;
+            }
+
+            UiFeedback.Show(AssignmentFeedback, "正在保存人物归属…");
+            var result = await _vm.Engine.ConfirmPersonAssignmentAsync(selected.RecordingId, ids, person.Id, locked, learnVoice: enroll,
+                onlyUnidentified: suggestion.HasValue, confirmedClip: enroll ? clip : null, reconcileSources: !_vm.IsReviewOnly);
+            if (_selectedSuggestion == suggestion) _selectedSuggestion = null;
+            await RefreshTranscriptAsync(selected.RecordingId);
+            if (navigation != _navigationRevision || _document?.Recording.Id != selected.RecordingId) return;
+            var sampleStatus = enroll ? $"新增 {result.SampleCount} 份声音样本，复用 {result.ReusedCount} 份。" : "";
+            UiFeedback.Show(AssignmentFeedback, $"已保存 {result.AssignedCount} 句人物归属。{sampleStatus}{result.VoiceWarning}",
+                result.VoiceWarning is null ? StatusTone.Success : StatusTone.Warning);
+        }
+        catch (InvalidOperationException error) when (AgentEngine.IsPersonAssignmentValidationError(error))
+        {
+            if (navigation == _navigationRevision)
+                UiFeedback.Show(AssignmentFeedback, error.Message, StatusTone.Warning);
+        }
+        finally
+        {
+            _assigningPerson = false;
+            UpdateEditorStatus();
+        }
+    });
+    private async void CreatePerson_Click(object sender, RoutedEventArgs e) => await _run(async () => { var name = NewPersonName.Text.Trim(); if (name.Length == 0) throw new InvalidOperationException("请填写新人物姓名。"); var created = await _vm.Voice.CreatePersonAsync(name); await _vm.RefreshAsync(); PersonChoice.SelectedItem = PersonChoice.Items.Cast<PersonOption>().First(x => x.Id == created.Id); NewPersonName.Clear(); });
+    private async void Rematch_Click(object sender, RoutedEventArgs e) => await _run(RematchCurrentAsync);
+    public async Task RematchCurrentAsync()
+    {
+        if (_document is null) return;
+        var recordingId = _document.Recording.Id;
+        await _vm.Engine.RematchAsync(recordingId);
+        await RefreshTranscriptAsync(recordingId);
+        if (_document?.Recording.Id == recordingId) UiFeedback.Show(Notice, "本地重新匹配完成；锁定的人物判断已保留。", StatusTone.Success);
+    }
+    private void Play_Click(object sender, RoutedEventArgs e) => PlaySelected();
+    private void Sentences_DoubleClick(object sender, MouseButtonEventArgs e) => PlaySelected();
+    private async void PlaySelected() => await _run(PlayUtteranceAsync);
+    internal Task PlayUtteranceAsync() => PlayUtteranceAsync(_reviewingMicrophone);
+    private async Task PlayUtteranceAsync(bool isolatedChannel)
+    {
+        var selected = Selected();
+        if (selected.StartMs is not { } start || selected.EndMs is not { } end || end <= start)
+            throw new InvalidOperationException("这句缺少可靠的时间戳，可选择「试听整场」。");
+        var document = _document!;
+        StopPlayback();
+        var playback = _playbackRevision;
+        var tracks = await AudioPreviewPlayer.ExcerptTracksAsync(_vm.Engine, document, selected, isolatedChannel);
+        if (CanPlay(document.Recording.Id, playback)) _preview.Play(tracks, _vm.Engine.DecodePlaybackFileAsync, _document!.AudioSkips, start, end);
+    }
+
+    private async void PlayRecording_Click(object sender, RoutedEventArgs e) => await _run(async () =>
+    {
+        if (_document is not { } document) return;
+        StopPlayback();
+        var playback = _playbackRevision;
+        var tracks = await Task.Run(() => _vm.Engine.GetTranscriptPlaybackTracks(document.Recording.Id));
+        if (CanPlay(document.Recording.Id, playback)) _preview.Play(tracks, _vm.Engine.DecodePlaybackFileAsync, _document!.AudioSkips);
+    });
+
+    private bool CanPlay(Guid recordingId, long revision) => IsVisible && _playbackRevision == revision && _document?.Recording.Id == recordingId;
+
+    private void UpdatePlaybackStatus()
+    {
+        StopAudioButton.IsEnabled = _preview.IsActive;
+        if (_preview.Error is { } error) PlaybackStatus.Text = error;
+        else if (_preview.IsOpening) PlaybackStatus.Text = "正在准备试听…";
+        else if (_preview.IsActive)
+        {
+            var position = MainViewModel.FormatTime(_preview.PositionMs);
+            PlaybackStatus.Text = "正在试听 · " + position + (_preview.EndMs is { } end ? " / " + MainViewModel.FormatTime(end) : "");
+        }
+        else PlaybackStatus.Text = "";
+        PlaybackStatus.Visibility = PlaybackStatus.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    public void StopPlayback()
+    {
+        _playbackRevision++;
+        _preview.Stop();
+    }
+    private void View_SizeChanged(object sender, SizeChangedEventArgs e) => UpdateLayoutMode();
+    private void UpdateLayoutMode()
+    {
+        if (ReadingColumn is null) return;
+        var compact = ActualWidth < 1040;
+        ReadingColumn.Width = compact ? new GridLength(1, GridUnitType.Star) : new GridLength(5, GridUnitType.Star);
+        EditorGap.Width = compact ? new GridLength(0) : new GridLength(24);
+        EditorColumn.Width = compact ? new GridLength(0) : new GridLength(3, GridUnitType.Star);
+        Grid.SetColumn(EditorPane, compact ? 0 : 2); Grid.SetRow(EditorPane, compact ? 1 : 0);
+        EditorPane.Margin = compact ? new Thickness(0, 20, 0, 0) : new Thickness(0);
+        // In a narrow window the editor belongs to the page's single scrolling surface.
+        // Keep only the transcript list bounded, so long rows stay virtualized and editor
+        // actions are measured into the outer scroll extent instead of being clipped.
+        EditorPane.MaxHeight = double.PositiveInfinity;
+        EditorPane.VerticalScrollBarVisibility = compact ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Auto;
+        TranscriptReadingPane.Height = compact ? Math.Clamp(ActualHeight * 0.48, 220, 340) : double.NaN;
+        TranscriptLayout.RowDefinitions[0].Height = compact ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+        TranscriptLayout.RowDefinitions[1].Height = compact ? GridLength.Auto : new GridLength(0);
+        DetailRoot.RowDefinitions[2].Height = compact ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+        if (compact)
+        {
+            DetailRoot.ClearValue(HeightProperty);
+            DetailRoot.MinHeight = 0;
+        }
+        else
+        {
+            if (!BindingOperations.IsDataBound(DetailRoot, HeightProperty)) DetailRoot.SetBinding(HeightProperty, new System.Windows.Data.Binding(nameof(ScrollViewer.ViewportHeight)) { Source = DetailScroll });
+            DetailRoot.MinHeight = 500 + (ErrorRecovery.IsExpanded ? 220 : 0);
+        }
+    }
+    private void Stop_Click(object sender, RoutedEventArgs e) => StopPlayback();
+    private async void Export_Click(object sender, RoutedEventArgs e) => await _run(async () =>
+    {
+        if (_document is null) throw new InvalidOperationException("请先打开一条录音。");
+        var formats = new[] { MeetingAudioAgent.Core.Domain.ExportFormat.Markdown, MeetingAudioAgent.Core.Domain.ExportFormat.Txt, MeetingAudioAgent.Core.Domain.ExportFormat.Srt, MeetingAudioAgent.Core.Domain.ExportFormat.Json };
+        var extensions = new[] { ".md", ".txt", ".srt", ".json" }; var ext = extensions[ExportFormat.SelectedIndex];
+        var dialog = new Microsoft.Win32.SaveFileDialog { Title = "导出转写", FileName = Path.GetFileNameWithoutExtension(_document.Recording.Name) + ext, DefaultExt = ext, Filter = $"转写文件 (*{ext})|*{ext}", InitialDirectory = Directory.Exists(_vm.Settings.OutputDirectory) ? _vm.Settings.OutputDirectory : null };
+        if (dialog.ShowDialog() != true) return;
+        await ExportToAsync(formats[ExportFormat.SelectedIndex], dialog.FileName);
+    });
+    public async Task<ExportResult> ExportToAsync(MeetingAudioAgent.Core.Domain.ExportFormat format, string destination)
+    {
+        if (_document is null) throw new InvalidOperationException("请先打开一条录音。");
+        var result = await _vm.Engine.ExportAsync(_document.Recording.Id, format, destination); UiFeedback.Show(Notice, "已导出：" + result.Path + (result.Warnings.Count > 0 ? "\n" + string.Join("\n", result.Warnings) : ""), result.Warnings.Count > 0 ? StatusTone.Warning : StatusTone.Success); return result;
+    }
+    private ChunkSummary SelectedChunk() => (Chunks.SelectedItem as ChunkRow)?.Model ?? throw new InvalidOperationException("请先在片段状态表中选中一片。");
+    private void UpdateRecoveryActions()
+    {
+        if (RetryChunkButton is null) return;
+        var state = (Chunks.SelectedItem as ChunkRow)?.Model.State;
+        var canProcess = _vm is not null && !_vm.IsReviewOnly;
+        RetryChunkButton.IsEnabled = canProcess && state is ChunkState.Failed or ChunkState.ConfigurationError;
+        KeepChunkButton.IsEnabled = canProcess && Chunks.SelectedItem is ChunkRow
+            { Model: { State: ChunkState.Uncertain, UncertainResultKept: false } };
+        ResendChunkButton.IsEnabled = canProcess && state == ChunkState.Uncertain;
+        if (_vm?.IsReviewOnly == true)
+        {
+            RetryChunkButton.ToolTip = KeepChunkButton.ToolTip = ResendChunkButton.ToolTip = "离线预览中不修改处理队列";
+        }
+    }
+    private async void Retry_Click(object sender, RoutedEventArgs e) => await _run(async () =>
+    {
+        if (_vm.IsReviewOnly) return;
+        var chunk = SelectedChunk();
+        var recordingId = _document!.Recording.Id;
+        if (chunk.State is not (ChunkState.Failed or ChunkState.ConfigurationError)) throw new InvalidOperationException("仅失败或设置错误的片段可以在此重试。不确定结果请使用专用操作。");
+        if (!await DangerConfirmationDialog.ConfirmAsync(this, "重试失败片段", "重新发送此片段会新增一次服务请求，可能产生费用。确认重试？", "重试", danger: false)) return;
+        await _vm.Engine.RetryChunkAsync(chunk.Id);
+        await RefreshTranscriptAsync(recordingId);
+    });
+    private async void Keep_Click(object sender, RoutedEventArgs e) => await ResolveAsync(false);
+    private async void Resend_Click(object sender, RoutedEventArgs e) => await ResolveAsync(true);
+    private async Task ResolveAsync(bool resend) => await _run(async () =>
+    {
+        if (_vm.IsReviewOnly) return;
+        var chunk = SelectedChunk();
+        var recordingId = _document!.Recording.Id;
+        if (chunk.State != ChunkState.Uncertain) throw new InvalidOperationException("请选择结果不确定的片段。");
+        if (resend && !await DangerConfirmationDialog.ConfirmAsync(this, "结果不确定",
+            "前一次请求可能已成功并产生费用，但本机没有完整结果。重新发送可能重复计费。确认仅重新发送此片段？", "重新发送", danger: false)) return;
+        await _vm.Engine.ResolveUncertainAsync(chunk.Id, resend);
+        await RefreshTranscriptAsync(recordingId);
+        if (!resend)
+        {
+            await _vm.RefreshAsync();
+            UiFeedback.Show(Notice, "已保留现有转写。", StatusTone.Success);
+        }
+    });
+    private sealed record PersonOption(Guid? Id, string Name);
+}

@@ -1,0 +1,9 @@
+<UserControl x:Class="MeetingAudioAgent.App.Views.EstimatedProgressView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Focusable="False">
+    <StackPanel>
+        <TextBlock x:Name="EstimateLabel" Text="预计" FontSize="{DynamicResource FontSize.Caption}" Foreground="{DynamicResource Brush.Text.Secondary}"/>
+        <ProgressBar x:Name="EstimateBar" Minimum="0" Maximum="100" Height="5" Margin="0,3,0,0"
+                     AutomationProperties.Name="处理进度预估"/>
+    </StackPanel>
+</UserControl>

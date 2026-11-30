@@ -1,0 +1,182 @@
+<Window x:Class="MeetingAudioAgent.App.Views.CommandPaletteWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:views="clr-namespace:MeetingAudioAgent.App.Views"
+        Title="快捷面板" WindowStyle="None" ResizeMode="NoResize" ShowInTaskbar="False"
+        WindowStartupLocation="Manual" AllowsTransparency="True" Background="Transparent"
+        SizeToContent="Height" FontFamily="{DynamicResource FontFamily.Shell}" FontSize="14"
+        UseLayoutRounding="True" PreviewKeyDown="Palette_PreviewKeyDown">
+    <Window.Resources>
+        <Style x:Key="PaletteSecondaryText" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Foreground" Value="{DynamicResource Brush.Shell.Secondary}"/>
+        </Style>
+        <Style x:Key="PaletteIcon" TargetType="Path">
+            <Setter Property="Stroke" Value="{DynamicResource Brush.Shell.Secondary}"/>
+            <Setter Property="StrokeThickness" Value="1.5"/>
+            <Setter Property="StrokeLineJoin" Value="Round"/>
+            <Setter Property="StrokeStartLineCap" Value="Round"/>
+            <Setter Property="StrokeEndLineCap" Value="Round"/>
+            <Setter Property="Width" Value="20"/>
+            <Setter Property="Height" Value="20"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+        </Style>
+        <Style x:Key="PaletteSource" TargetType="Button" BasedOn="{StaticResource Quiet}">
+            <Setter Property="Foreground" Value="{DynamicResource Brush.Shell.Secondary}"/>
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Foreground" Value="{DynamicResource Brush.Shell.Accent}"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="PaletteRow" TargetType="ListBoxItem">
+            <Setter Property="Height" Value="36"/>
+            <Setter Property="Foreground" Value="{DynamicResource Brush.Text.Primary}"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="VerticalContentAlignment" Value="Center"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="AutomationProperties.Name" Value="{Binding Title}"/>
+            <Setter Property="AutomationProperties.HelpText" Value="{Binding Description}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBoxItem">
+                        <Border x:Name="RowSurface" Background="Transparent" Padding="37,0,12,0" CornerRadius="8">
+                            <ContentPresenter VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="RowSurface" Property="Background" Value="{DynamicResource Brush.Shell.Hover}"/>
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="RowSurface" Property="Background" Value="{DynamicResource Brush.Shell.Selection}"/>
+                                <Setter Property="Foreground" Value="{DynamicResource Brush.Shell.SelectionText}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+    <Border x:Name="PaletteSurface" RenderTransformOrigin="0.5,0" Margin="24,12,24,32" CornerRadius="{StaticResource Radius.Shell.Panel}"
+            BorderThickness="1" BorderBrush="{DynamicResource Brush.Shell.Separator}"
+            Background="{DynamicResource Brush.Shell.Panel}" KeyboardNavigation.TabNavigation="Cycle">
+        <Border.RenderTransform><ScaleTransform x:Name="PaletteScale"/></Border.RenderTransform>
+        <Border.Effect>
+            <DropShadowEffect Color="{DynamicResource Overlay.Shadow.Color}" BlurRadius="24" ShadowDepth="8" Opacity="0.48" Direction="270"/>
+        </Border.Effect>
+        <Grid>
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <RowDefinition Height="*"/>
+                <RowDefinition Height="Auto"/>
+            </Grid.RowDefinitions>
+            <Border Padding="16,8" BorderThickness="0,0,0,1" BorderBrush="{DynamicResource Brush.Shell.Separator}">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="28"/>
+                        <ColumnDefinition Width="*"/>
+                        <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <Path Style="{StaticResource PaletteIcon}" Data="M15,8 A6,6 0 1 1 3,8 A6,6 0 1 1 15,8 M12.5,12.5 L17,17"
+                          Stroke="{DynamicResource Brush.Shell.Accent}"/>
+                    <TextBox x:Name="Query" Grid.Column="1" FontSize="16" BorderThickness="0" Background="Transparent"
+                             MinHeight="34" Padding="3,5,5,5" FocusVisualStyle="{x:Null}" TextChanged="Query_TextChanged"
+                             AutomationProperties.Name="搜索会议、跟进、人物或操作"/>
+                    <TextBlock Grid.Column="1" Margin="3,0,5,0" IsHitTestVisible="False" VerticalAlignment="Center"
+                               Text="搜索会议、跟进、人物或操作" FontSize="16" Foreground="{DynamicResource Brush.Shell.Secondary}">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Visibility" Value="Collapsed"/>
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Text, ElementName=Query}" Value="">
+                                        <Setter Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                    <Button x:Name="DismissButton" Grid.Column="2" Content="Esc" FontSize="13" MinHeight="28" Padding="7,3" Margin="6,0,0,0"
+                            Style="{StaticResource Quiet}" Click="Dismiss_Click" VerticalAlignment="Center"
+                            AutomationProperties.Name="关闭快捷面板（Esc）"/>
+                </Grid>
+            </Border>
+            <ListBox x:Name="Results" Grid.Row="1" Margin="7,3,5,5" BorderThickness="0" Background="Transparent"
+                     ItemContainerStyle="{StaticResource PaletteRow}" IsTabStop="False" Focusable="False"
+                     ScrollViewer.CanContentScroll="True" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
+                     VirtualizingPanel.IsVirtualizingWhenGrouping="True" VirtualizingPanel.ScrollUnit="Pixel"
+                     ScrollViewer.VerticalScrollBarVisibility="Auto" PreviewMouseLeftButtonUp="Results_MouseLeftButtonUp"
+                     AutomationProperties.Name="快捷面板结果">
+                <ListBox.GroupStyle>
+                    <GroupStyle>
+                        <GroupStyle.HeaderTemplate>
+                            <DataTemplate>
+                                <StackPanel Orientation="Horizontal" Margin="12,8,4,2">
+                                    <Path Margin="0,0,5,0">
+                                        <Path.Style>
+                                            <Style TargetType="Path" BasedOn="{StaticResource PaletteIcon}">
+                                                <Setter Property="Data" Value="M10,2 L4,11 H9 L8,18 L16,8 H11 Z"/>
+                                                <Style.Triggers>
+                                                    <DataTrigger Binding="{Binding Name}" Value="最近搜索">
+                                                        <Setter Property="Data" Value="M3,5 A8,8 0 1 1 2,11 M2,2 V6 H6 M10,5 V10 L13,12"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding Name}" Value="会议">
+                                                        <Setter Property="Data" Value="M4,3 H12 L16,7 V17 H4 Z M12,3 V7 H16 M7,10 H13 M7,13 H13"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding Name}" Value="最近打开的会议">
+                                                        <Setter Property="Data" Value="M4,3 H12 L16,7 V17 H4 Z M12,3 V7 H16 M7,10 H13 M7,13 H13"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding Name}" Value="跟进">
+                                                        <Setter Property="Data" Value="M17,10 A7,7 0 1 1 3,10 A7,7 0 1 1 17,10 M7,10 L9,12 L13,8"/>
+                                                    </DataTrigger>
+                                                    <DataTrigger Binding="{Binding Name}" Value="人物">
+                                                        <Setter Property="Data" Value="M13,6 A3,3 0 1 1 7,6 A3,3 0 1 1 13,6 M4,17 V15 A6,4 0 0 1 16,15 V17"/>
+                                                    </DataTrigger>
+                                                </Style.Triggers>
+                                            </Style>
+                                        </Path.Style>
+                                    </Path>
+                                    <TextBlock Text="{Binding Name}" Style="{StaticResource PaletteSecondaryText}" VerticalAlignment="Center"
+                                               FontWeight="SemiBold" AutomationProperties.HeadingLevel="Level2"/>
+                                </StackPanel>
+                            </DataTemplate>
+                        </GroupStyle.HeaderTemplate>
+                    </GroupStyle>
+                </ListBox.GroupStyle>
+                <ListBox.ItemTemplate>
+                    <DataTemplate>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="3*"/>
+                                <ColumnDefinition Width="2*"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock views:CommandPaletteWindow.Highlight="{Binding TitleText}" TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center" ToolTip="{Binding Title}"/>
+                            <TextBlock Grid.Column="1" views:CommandPaletteWindow.Highlight="{Binding DescriptionText}" TextTrimming="CharacterEllipsis"
+                                       VerticalAlignment="Center" Margin="12,0,0,0" ToolTip="{Binding Description}">
+                                <TextBlock.Style>
+                                    <Style TargetType="TextBlock" BasedOn="{StaticResource PaletteSecondaryText}">
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsSelected, RelativeSource={RelativeSource AncestorType=ListBoxItem}}" Value="True">
+                                                <Setter Property="Foreground" Value="{DynamicResource Brush.Shell.SelectionText}"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </TextBlock.Style>
+                            </TextBlock>
+                        </Grid>
+                    </DataTemplate>
+                </ListBox.ItemTemplate>
+            </ListBox>
+            <TextBlock x:Name="NoResults" Grid.Row="1" Style="{StaticResource PaletteSecondaryText}" Visibility="Collapsed"
+                       Text="没有匹配的结果" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="12,18"/>
+            <ScrollViewer x:Name="QuestionPanel" Grid.Row="1" Visibility="Collapsed" VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="问会议结果">
+                <StackPanel x:Name="QuestionContent" Margin="18,12,18,16"/>
+            </ScrollViewer>
+            <Border Grid.Row="2" Padding="16,8" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource Brush.Shell.Separator}">
+                <TextBlock x:Name="KeyboardHints" Text="↑↓ 选择  ·  Enter 打开  ·  Esc 关闭" Style="{StaticResource PaletteSecondaryText}"/>
+            </Border>
+        </Grid>
+    </Border>
+</Window>

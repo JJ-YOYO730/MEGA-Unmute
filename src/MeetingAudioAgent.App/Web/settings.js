@@ -1,0 +1,406 @@
+(() => {
+  const text = (id, label, options = '') =>
+    `<div class="settings-field${/（(秒|HH:mm|\d)/.test(label) ? ' short' : ''}"><label for="${id}">${label}</label><input id="${id}" autocomplete="off" ${options}></div>`;
+  const toggle = (name, label, capture = false, hint = '') =>
+    `<label class="settings-toggle"${hint ? ` title="${hint}"` : ''}><input type="checkbox" role="switch" ${capture ? 'data-capture' : 'id'}="${name}"${hint ? ` aria-description="${hint}"` : ''}><span>${label}</span></label>`;
+  const button = (action, label, style = 'plain', hint = '') =>
+    `<button type="button" class="btn ${style}" data-action="${action}"${hint ? ` title="${hint}"` : ''} disabled>${label}</button>`;
+  const card = (title, contents) => `<section class="card"><h2>${title}</h2>${contents}</section>`;
+  const pair = (left, right) => `<div class="settings-pair">${left}${right}</div>`;
+  const advanced = (contents, label = '高级') => `<details class="card"><summary>${label}</summary><div class="advanced">${contents}</div></details>`;
+  const status = id => `<p id="${id}" role="status"></p>`;
+  const tools = (field, action, label) => `<div class="field-tools">${field}${button(action, label)}</div>`;
+  const model = (id, label, action) => `<div class="settings-field">
+    <label for="${id}">${label}</label>
+    <div class="model-entry"><input id="${id}" autocomplete="off" spellcheck="false" aria-describedby="${id}Status">
+      ${button(action, '获取模型列表')}</div>
+    <p id="${id}Status" class="model-status" role="status"></p>
+    <label class="model-options" hidden>已获取的模型
+      <select id="${id}Options" data-model-for="${id}" disabled></select>
+    </label></div>`;
+  const buttons = (...items) => `<div class="settings-buttons">${items.join('')}</div>`;
+  const service = (title, action, contents) => `<section class="card service-card">
+    <div class="service-head"><h3>${title}</h3>${button(action, '测试连接')}</div>${contents}</section>`;
+  const inputFolders = '<div class="settings-field" id="folderGroup" tabindex="-1" role="group" aria-labelledby="folderTitle">' +
+    '<div class="service-head"><h3 id="folderTitle">录音文件夹</h3>' + button('input-folder', '添加文件夹') + '</div>' +
+    '<ul id="folderList"></ul><p id="folderEmpty">尚未添加录音文件夹。</p><input id="InputDirectories" type="hidden"></div>';
+  const groups = [
+    ['recording', '录音', card('录音与导出位置',
+      inputFolders +
+      tools(text('OutputDirectory', '默认导出文件夹', 'spellcheck="false" title="已采用的完整纪要归档到此处的「会议纪要」文件夹。"'), 'output-folder', '选择…')) +
+      '<section class="capture-settings"><h2 title="更改立即生效并保存。">录音设备</h2>' +
+      toggle('autoRecordMeetings', '自动录制会议', true) +
+      '<label class="settings-field">麦克风<select data-capture="microphoneDeviceId" aria-label="录音麦克风"></select></label>' +
+      toggle('rememberMicrophoneDevice', '记住所选麦克风', true) +
+      toggle('followMeetingMicrophoneMute', '跟随会议客户端静音', true) +
+      toggle('muted', '关闭当前录音的麦克风', true) +
+      '<h3>归档文件夹</h3><p id="captureArchive" class="selectable"></p>' +
+      '<div class="settings-buttons"><button class="btn plain" data-capture-action="archive">选择文件夹…</button><button class="btn text" data-capture-action="open-archive">打开归档</button><button class="btn text" data-capture-action="status">录音状态与恢复…</button></div><p id="captureUnavailable" hidden>当前录音不可用</p></section>' +
+      card('录音过滤', pair(text('RecordingMinimumSeconds', '最短录音（秒）', 'inputmode="decimal" title="填写 0 可关闭录音时长过滤。"'),
+        text('RecordingSpeechMinimumSeconds', '最短有效人声（秒）', 'inputmode="decimal" title="填写 0 可关闭人声时长过滤。"'))) +
+      advanced(toggle('Recursive', '扫描子目录', false, '「文档」、用户主文件夹和磁盘根目录默认只扫描当前层。可在导入时选择扫描子目录。') +
+        text('Extensions', '音频后缀（逗号分隔）') +
+        '<div class="settings-field"><label for="CompletionPolicy">录音完成策略</label><select id="CompletionPolicy"><option value="0">文件稳定</option><option value="1">完成标记</option></select></div>' +
+        pair(text('StableSeconds', '稳定等待（秒）'), text('MarkerSuffix', '完成标记后缀')) +
+        toggle('KeepOnlySelf', '新录音默认启用「麦克风仅保留本人」', false, '适用于已确认声道来源的录音。可在「人物 → 我」核对声纹。'))],
+    ['speech', '转写', service('语音转写服务', 'test-speech', text('ApiBaseUrl', '服务地址（HTTPS）', 'spellcheck="false"') +
+      model('AsrModel', '转写模型', 'list-speech-models') +
+      text('ApiKey', 'API 密钥', 'type="password"') +
+      buttons(button('clear-asr-key', '清除转写密钥', 'text')) +
+      toggle('AutoProcess', '自动转写新录音')) +
+      card('用量明细', buttons(button('speech-usage', '每次转写的 Token 用量…'), button('hotwords', '热词管理…'))) +
+      advanced(text('Workspace', '工作空间（可留空）') +
+        pair(text('Concurrency', '转写在途请求（1–16）'), text('TimeoutSeconds', '请求超时（秒）')) +
+        text('RateRetries', '限流重试（0–3）'))],
+    ['minutes', '纪要', service('文字服务', 'test', text('TextApiBaseUrl', '服务地址（HTTPS）', 'spellcheck="false" title="更改服务地址后需重新填写密钥。"') +
+      model('TextApiModel', '模型名称', 'list-text-models') +
+      text('TextApiKey', 'API 密钥', 'type="password"') +
+      buttons(button('clear-text-key', '清除纪要密钥', 'text')) +
+      toggle('AutoGenerateMinutes', '自动为新录音整理和归档纪要')) +
+      card('用量明细', buttons(button('text-usage', '每次文字请求的 Token 用量…'))) +
+      advanced(pair(text('TextConcurrency', '文字整理初始并发（1–16）', 'title="初始并发默认 8 路。设置 8 路或以上时，程序按耗时和限流情况调整。"'), text('MeetingsTimeZone', '会议时区')) +
+        pair(text('TextTimeout', '请求超时（秒）'), text('TextRetries', '限流重试（0–5）')) +
+        pair(text('TextInputLimit', '单次输入字符上限'), text('TextOutputLimit', '输出 Token 上限')) +
+        text('TextReasoningEffort', '模型思考强度（留空跟随服务）', 'list="reasoning"') +
+        '<datalist id="reasoning"><option value="low"><option value="medium"><option value="high"></datalist>' +
+        toggle('TextUseMaxCompletion', '兼容 max_completion_tokens'))],
+    ['calendar', '日历同步', calendarSettingsContent()],
+    ['assistant', '个人助理', card('提醒',
+      toggle('CompanionWeekdaysOnly', '仅工作日') +
+      toggle('CompanionAfterMeetingEnabled', '会后小结') + text('CompanionAfterMeetingLimit', '小结每日上限（1–10）') +
+      toggle('CompanionQuestionEnabled', '不确定就问') + text('CompanionQuestionLimit', '提问每日上限（1–3）') +
+      toggle('CompanionWrapUpEnabled', '下班收尾') + text('CompanionWrapUpTime', '收尾时间（HH:mm）')) +
+      card('每周回看', toggle('CompanionWeeklyPraiseEnabled', '收尾时显示本周完成情况') +
+        toggle('CompanionWeeklyReviewEnabled', '提醒每周回看') +
+        text('CompanionWeeklyReviewTime', '最后一个工作日的提醒时间（HH:mm）')) +
+      card('勿扰时段', toggle('CompanionQuietEnabled', '启用勿扰') +
+        pair(text('CompanionQuietStart', '开始（HH:mm）'), text('CompanionQuietEnd', '结束（HH:mm）'))) +
+      card('悬浮 Pip', toggle('CompanionFloatingPipEnabled', '显示桌面悬浮 Pip', false, '共享整个桌面时可见。可用 Ctrl+K 开启「Pip 演示模式」收起。')) +
+      card('本机记忆', toggle('CompanionHabitsEnabled', '记住我的习惯') +
+        toggle('CompanionPersonMemoryEnabled', '记住与人物的相处') + buttons(button('clear-memories', '清空记忆…', 'text')))],
+    ['about', '关于', card('Unmute',
+      '<div class="settings-about"><img src="AppIconAbout.png" alt="">' + status('version') + '</div>' +
+      '<div class="service-head"><h3>本机数据目录</h3>' + button('open-data', '打开文件夹') + '</div><p id="dataDirectory" class="selectable"></p>' +
+      buttons(button('licenses', '第三方许可', 'text')) +
+      '<details><summary>更新日志</summary><p>0.22.0 · 悬浮 Pip、录音标记、今日统计与空页面反馈。</p></details>') +
+      advanced(tools(text('FfmpegPath', '自定义音频组件位置（可留空）'), 'ffmpeg-file', '导入…') +
+        buttons(button('install', '下载备用组件（联网）'), button('cancel-install', '取消下载')) +
+        buttons(button('ffmpeg-source', '来源', 'text'), button('ffmpeg-build', '构建来源', 'text'), button('ffmpeg-license', '许可', 'text')) +
+        tools(text('ModelPath', '人物模型位置（可留空）', 'title="导入模型须通过版本校验。"'), 'model-file', '导入…') +
+        pair(text('MatchThreshold', '匹配相似度阈值'), text('MatchMargin', '与第二名的分差')) +
+        '<h3>问题反馈</h3>' +
+        buttons(button('export-issue-log', '导出问题日志…', 'plain', '诊断包包含版本、系统信息、处理状态和错误记录。')) + status('issueExportStatus'), '高级选项')]
+  ];
+
+  const icons = {
+    recording: '<rect x="9" y="3" width="6" height="12" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>',
+    speech: '<path d="M4 10v4m4-8v12m4-14v16m4-13v10m4-7v4"/>',
+    minutes: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6m-6 4h6m-6 4h4"/>',
+    calendar: '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18"/>',
+    assistant: '<path d="M6 16V9a6 6 0 0 1 12 0v7l2 2H4l2-2Zm4 5h4"/>',
+    about: '<circle cx="12" cy="12" r="9"/><path d="M12 11v6m0-10v.2"/>'
+  };
+  $('#groups').innerHTML = groups.map(([id, label]) => `<button type="button" data-group="${id}" aria-controls="group-${id}">
+    <svg class="i" viewBox="0 0 24 24" aria-hidden="true">${icons[id]}</svg>${label}</button>`).join('');
+  $('#panels').innerHTML = groups.map(([id, label, contents]) => `<section id="group-${id}" class="settings-panel" aria-labelledby="heading-${id}" hidden>
+    <header><h2 id="heading-${id}">${label}</h2></header>${contents}</section>`).join('');
+  const calendarPanel = $('#group-calendar');
+  const fields = $$('input,textarea,select', $('#panels'))
+    .filter(field => !calendarPanel.contains(field) && !field.hasAttribute('data-capture') && !field.hasAttribute('data-model-for'));
+  fields.forEach(field => { field.disabled = true; });
+  $$('[data-capture], [data-capture-action]').forEach(field => { field.disabled = true; });
+  const modelPickers = new Map([
+    ['list-speech-models', { key: 'speechModels', field: 'AsrModel', inputs: ['ApiBaseUrl', 'Workspace', 'ApiKey'] }],
+    ['list-text-models', { key: 'textModels', field: 'TextApiModel', inputs: ['TextApiBaseUrl', 'TextApiKey'] }]
+  ]);
+  const connectionServices = [
+    ['speech', 'test-speech', '请先保存转写服务地址、模型和密钥。'],
+    ['text', 'test', '更改服务地址后需重新填写密钥。']
+  ];
+  const pending = new Map();
+  let flags = {};
+  let editRevision = 0;
+  let actionActive = false;
+  let activeGroup = 'recording';
+  const calendar = createCalendarSettings(calendarPanel, renderSaveBar);
+
+  const folders = () => $('#InputDirectories').value.split(/\r?\n/).filter(path => path.trim());
+  function renderFolders() {
+    const paths = folders();
+    $('#folderList').innerHTML = paths.map((path, index) => `<li><span class="selectable">${esc(path)}</span>
+      <button type="button" class="btn text sm" data-remove-folder="${index}" aria-label="移除 ${esc(path)}">移除</button></li>`).join('');
+    $('#folderEmpty').hidden = paths.length > 0;
+  }
+
+  function openGroup(id) {
+    if (!document.getElementById('group-' + id)) return;
+    activeGroup = id;
+    $$('[data-group]').forEach(item => item.setAttribute('aria-current', String(item.dataset.group === id)));
+    $$('.settings-panel').forEach(panel => { panel.hidden = panel.id !== 'group-' + id; });
+    $('#panels').scrollTop = 0;
+    if (id === 'calendar') calendar.open();
+    renderSaveBar();
+  }
+
+  const calendarSaveBar = () => activeGroup === 'calendar' && calendar.dirty;
+
+  function renderSaveBar() {
+    const showCalendar = calendarSaveBar();
+    $('#draftCount').textContent = showCalendar ? '日历设置有未保存的更改' : flags.dirtyCount ? `${flags.dirtyCount} 项修改未保存` : '';
+    $('#saveBar').hidden = !showCalendar && !flags.dirtyCount;
+    $$('[data-action]', $('#saveBar')).forEach(item => {
+      item.disabled = showCalendar ? calendar.busy : actionActive || !flags.editable;
+    });
+  }
+
+  function renderModelPickers(next) {
+    for (const [action, picker] of modelPickers) {
+      const incoming = next?.[picker.key];
+      if (incoming && (!picker.view || incoming.revision > picker.view.revision)) {
+        picker.view = incoming;
+        picker.error = '';
+      }
+
+      const editing = picker.inputs.some(name => pending.has(name));
+      const view = editing ? null : picker.view;
+      const loading = !editing && (!!picker.request || !!view?.loading);
+      const message = document.getElementById(picker.field + 'Status');
+      message.textContent = loading ? '正在获取模型列表…' : editing ? '' : picker.error || view?.message || '';
+      message.dataset.tone = loading || editing ? '' : picker.error ? 'error' : view?.tone || '';
+
+      const select = document.getElementById(picker.field + 'Options');
+      const options = loading ? null : view?.options;
+      if (picker.shownOptions !== options) {
+        select.replaceChildren(new Option('请选择模型', ''));
+        for (const name of options || []) select.add(new Option(name, name));
+        picker.shownOptions = options;
+      }
+      const draft = document.getElementById(picker.field).value;
+      if (select.value !== draft) {
+        select.value = draft;
+        if (select.selectedIndex < 0) select.selectedIndex = 0;
+      }
+      select.closest('.model-options').hidden = !options?.length;
+      select.disabled = actionActive || !flags.editable || !options?.length;
+      $(`[data-action="${action}"]`).disabled = actionActive || !flags.editable || editing || loading || !view;
+    }
+  }
+
+  function updateFlags(next) {
+    if (!next) return;
+    flags = next;
+    fields.forEach(field => {
+      field.disabled = actionActive || !(field.id.startsWith('Companion') ? flags.companionEditable : flags.editable);
+      if (field.id === flags.invalid) field.setAttribute('aria-invalid', 'true');
+      else field.removeAttribute('aria-invalid');
+    });
+    $$('[data-action]').forEach(item => {
+      const action = item.dataset.action;
+      if (modelPickers.has(action)) return;
+      if (action === 'cancel-install') item.disabled = !flags.cancelInstall;
+      else if (action.endsWith('-usage') || action === 'open-data') item.disabled = actionActive;
+      else if (action === 'licenses') item.disabled = actionActive || !flags.licenses;
+      else if (action === 'export-issue-log') item.disabled = actionActive || !flags.exportIssueLog;
+      else if (action === 'test-speech') item.disabled = actionActive || !flags.editable || !flags.testSpeech;
+      else if (action === 'install') item.disabled = actionActive || !flags.editable || !flags.install;
+      else if (action === 'test') item.disabled = actionActive || !flags.editable || !flags.test;
+      else if (action === 'clear-memories') item.disabled = actionActive || !flags.companionEditable;
+      else item.disabled = actionActive || !flags.editable;
+    });
+    $$('[data-remove-folder]').forEach(item => { item.disabled = actionActive || !flags.editable; });
+    $('#folderGroup').setAttribute('aria-invalid', String(flags.invalid === 'InputDirectories'));
+    for (const [id, action, hint] of connectionServices) {
+      const button = $(`[data-action="${action}"]`);
+      const description = [flags[id].label, button.disabled && hint].filter(Boolean).join('。');
+      button.closest('.service-head').title = description;
+      button.setAttribute('aria-description', description);
+    }
+    renderSaveBar();
+    renderModelPickers(flags);
+  }
+
+  function applyState(state) {
+    if (!state) return;
+    for (const field of fields) {
+      if (pending.has(field.id)) continue;
+      const value = state.fields[field.id];
+      if (field.type === 'checkbox') field.checked = value === true;
+      else if (field.type === 'password') { if (!value) field.value = ''; }
+      else if (String(value ?? '') !== field.value) field.value = value ?? '';
+    }
+    for (const key of ['dataDirectory', 'version'])
+      document.getElementById(key).textContent = state[key] ?? '';
+    for (const [id, key] of [['ApiKey', 'keyStatus'], ['TextApiKey', 'textKeyStatus']]) {
+      const field = document.getElementById(id);
+      field.title = state[key]?.startsWith('已保存') ? `${state[key]}。留空保留已保存的密钥。` : state[key] ?? '';
+      field.setAttribute('aria-description', field.title);
+    }
+    const componentDetails = $('#group-about > details > summary');
+    componentDetails.title = state.componentStatus ?? '';
+    componentDetails.setAttribute('aria-description', componentDetails.title);
+    $('#issueExportStatus').textContent = state.issueExportStatus ?? '';
+    $('#issueExportStatus').dataset.tone = state.issueExportTone ?? '';
+    const paths = $('#InputDirectories').value;
+    if ($('#folderList').dataset.paths !== paths) {
+      renderFolders();
+      $('#folderList').dataset.paths = paths;
+    }
+    updateFlags(state.flags);
+  }
+
+  function edit(field) {
+    if (field.disabled) return;
+    const revision = ++editRevision;
+    const value = field.type === 'checkbox' ? field.checked : field.tagName === 'SELECT' ? Number(field.value) : field.value;
+    const request = bridge.call('edit', { name: field.id, value });
+    pending.set(field.id, request);
+    for (const picker of modelPickers.values()) {
+      if (!picker.inputs.includes(field.id)) continue;
+      picker.request = null;
+      picker.error = '';
+    }
+    renderModelPickers();
+    request.then(next => {
+      if (revision === editRevision) updateFlags(next);
+      else renderModelPickers(next);
+    }).catch(error => toast(error.message, null, 'error')).finally(() => {
+      if (pending.get(field.id) === request) pending.delete(field.id);
+      renderModelPickers();
+    });
+  }
+
+  async function fetchModels(action, picker) {
+    if (actionActive || !bridge.available || !flags.editable || picker.request || !picker.view) return;
+    const request = {};
+    picker.request = request;
+    picker.error = '';
+    renderModelPickers();
+    try {
+      await Promise.all(pending.values());
+      if (picker.request !== request || actionActive) return;
+      const state = await bridge.call('action', `${action} ${picker.view.revision}`);
+      if (picker.request === request) renderModelPickers(state?.flags);
+    } catch {
+      if (picker.request === request) picker.error = '暂时无法获取模型列表，可重试或手动输入。';
+    } finally {
+      if (picker.request === request) {
+        picker.request = null;
+        renderModelPickers();
+      }
+    }
+  }
+
+  async function act(action) {
+    const modelPicker = modelPickers.get(action);
+    if (modelPicker) { await fetchModels(action, modelPicker); return; }
+    if (action === 'cancel-install') {
+      try { await bridge.call('action', action); }
+      catch (error) { toast(error.message, null, 'error'); }
+      return;
+    }
+    if (actionActive || !bridge.available) return;
+    actionActive = true;
+    updateFlags(flags);
+    let state;
+    const connection = connectionServices.find(([, testAction]) => testAction === action);
+    const testButton = connection && $(`[data-action="${action}"]`);
+    try {
+      await Promise.all(pending.values());
+      if (testButton) testButton.textContent = '正在测试…';
+      state = await bridge.call('action', action);
+      if (!state) return;
+      if (connection) {
+        const result = state.flags[connection[0]];
+        const validationFailed = action === 'test' && state.flags.invalid;
+        toast(validationFailed ? state.notice : result.detail || result.label.split(' · ')[0],
+          null, validationFailed || result.tone === 'error' ? 'error' : undefined);
+      }
+      if (['save', 'cancel', 'install', 'clear-asr-key'].includes(action) && state.notice)
+        toast(state.notice, null, state.flags.invalid ? 'error' : undefined);
+    } catch (error) {
+      toast(error.message, null, 'error');
+    } finally {
+      if (testButton) testButton.textContent = '测试连接';
+      actionActive = false;
+      if (state) applyState(state);
+      else updateFlags(flags);
+      const invalid = flags.invalid === 'InputDirectories' ? $('#folderGroup') : document.getElementById(flags.invalid);
+      if (invalid) {
+        openGroup(invalid.closest('.settings-panel').id.slice('group-'.length));
+        const details = invalid.closest('details');
+        if (details) details.open = true;
+        invalid.focus();
+      }
+    }
+  }
+
+  $('#groups').addEventListener('click', event => {
+    const item = event.target.closest('[data-group]');
+    if (item) openGroup(item.dataset.group);
+  });
+  let captureBusy = false;
+  bridge.on('capture-settings', state => {
+    const select = $('[data-capture="microphoneDeviceId"]');
+    select.replaceChildren(...state.microphones.map(m => new Option(m.name, m.id)));
+    $$('[data-capture]').forEach(field => {
+      const name = field.dataset.capture, value = name === 'muted' ? state.muted : state.options?.[name];
+      field.disabled = captureBusy || !state.available || state.saving || (name === 'muted' && !state.recording);
+      if (field.type === 'checkbox') field.checked = value === true; else field.value = value ?? '';
+    });
+    $('#captureArchive').textContent = state.options?.archiveRoot ?? '';
+    $('#captureUnavailable').hidden = state.available;
+    $$('[data-capture-action]').forEach(b => b.disabled = captureBusy || !state.available || state.saving || (b.dataset.captureAction === 'archive' && state.recording));
+  });
+  async function captureCall(method, args) {
+    if (captureBusy) return;
+    captureBusy = true;
+    $$('[data-capture], [data-capture-action]').forEach(e => e.disabled = true);
+    try { await bridge.call(method, args); } catch (error) { toast(error.message, null, 'error'); }
+    finally { captureBusy = false; await bridge.call('capture-refresh'); }
+  }
+  $('#panels').addEventListener('input', event => {
+    const field = event.target;
+    if (calendarPanel.contains(field)) return;
+    if (field.hasAttribute('data-capture')) void captureCall('capture-edit', { name: field.dataset.capture, value: field.type === 'checkbox' ? field.checked : field.value });
+    else if (!field.hasAttribute('data-model-for')) edit(field);
+  });
+  $('#panels').addEventListener('change', event => {
+    const field = event.target;
+    if (!field.dataset.modelFor || field.disabled || !field.value) return;
+    const editor = document.getElementById(field.dataset.modelFor);
+    editor.value = field.value;
+    edit(editor);
+  });
+  $('#folderList').addEventListener('click', event => {
+    const remove = event.target.closest('[data-remove-folder]');
+    if (!remove || remove.disabled) return;
+    const index = Number(remove.dataset.removeFolder);
+    const field = $('#InputDirectories');
+    field.value = folders().filter((_, position) => position !== index).join('\n');
+    edit(field);
+    renderFolders();
+    $('#folderList').dataset.paths = field.value;
+    ($$('[data-remove-folder]')[Math.min(index, folders().length - 1)] || $('[data-action="input-folder"]')).focus();
+  });
+  document.addEventListener('click', event => {
+    const capture = event.target.closest('[data-capture-action]');
+    if (capture) void captureCall('capture-action', capture.dataset.captureAction);
+    const item = event.target.closest('[data-action]');
+    if (!item || item.disabled) return;
+    if (calendarSaveBar() && item.closest('#saveBar')) {
+      if (item.dataset.action === 'save') calendar.save();
+      else calendar.cancel();
+    } else void act(item.dataset.action);
+  });
+  document.addEventListener('keydown', event => {
+    if (event.ctrlKey && event.key.toLowerCase() === 's') {
+      event.preventDefault();
+      if (calendarSaveBar()) calendar.save();
+      else if (flags.dirtyCount && flags.editable) void act('save');
+    }
+  });
+  bridge.on('settings', applyState);
+  bridge.on('group', openGroup);
+  openGroup('recording');
+  if (bridge.available) void bridge.ready();
+})();

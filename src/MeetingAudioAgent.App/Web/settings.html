@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>设置</title>
+  <link rel="stylesheet" href="ui.css">
+  <link rel="stylesheet" href="settings.css">
+  <script defer src="bridge.js"></script>
+  <script defer src="settings-calendar.js"></script>
+  <script defer src="settings.js"></script>
+</head>
+<body>
+  <main class="settings" aria-labelledby="settingsTitle">
+    <h1 id="settingsTitle">设置</h1>
+    <div class="settings-layout">
+      <nav class="settings-nav" aria-label="设置分组" id="groups"></nav>
+      <div class="settings-scroll" tabindex="0" id="panels"></div>
+    </div>
+    <footer id="saveBar" class="save-bar" hidden>
+      <span id="draftCount" role="status"></span>
+      <button type="button" class="btn plain" data-action="cancel">取消</button>
+      <button type="button" class="btn primary" data-action="save">保存</button>
+    </footer>
+  </main>
+</body>
+</html>

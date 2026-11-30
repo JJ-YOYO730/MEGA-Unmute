@@ -1,0 +1,92 @@
+.settings { --inset: clamp(16px, 4vw, 48px); height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; padding: 32px var(--inset) 0; }
+#settingsTitle { margin-bottom: 24px; font-size: 28px; line-height: 36px; font-weight: 600; }
+.settings-layout { display: grid; grid-template-columns: clamp(112px, 17vw, 166px) minmax(0, 1fr); gap: 24px; min-height: 0; }
+.settings-nav { display: grid; align-content: start; gap: 4px; }
+.settings-nav button { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 8px 12px; border-radius: var(--r-ctl); color: var(--ink-2); text-align: start; }
+.settings-nav button:hover { background: var(--fill); }
+.settings-nav button[aria-current="true"] { background: var(--accent-selection); color: var(--link); font-weight: 600; }
+.settings-scroll { overflow: auto; padding: 4px 4px 24px; }
+.settings-panel { display: grid; gap: 16px; max-width: 840px; }
+.settings-panel > header { padding-bottom: 8px; }
+.settings-panel > header h2 { margin-bottom: 4px; font-size: 20px; line-height: 28px; }
+.capture-settings { display: grid; gap: 12px; border-top: 1px solid var(--sep); padding-top: 16px; }
+.settings-panel .card { display: grid; gap: 12px; padding: 16px 0; border-top: 1px solid var(--sep); border-radius: 0; outline: none; }
+.settings-panel .service-card { border: 1px solid var(--sep); border-radius: var(--r-card); padding: 16px; }
+.service-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.settings-panel .service-head h3 { margin: 0; font-size: 17px; font-weight: 600; }
+.settings-panel .btn.text { color: var(--link); }
+.settings-panel .btn.text:hover { background: var(--fill); }
+#folderList { list-style: none; }
+#folderList li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--sep); }
+#folderList span { min-width: 0; overflow-wrap: anywhere; }
+#folderGroup[aria-invalid="true"] { outline: 1px solid var(--error-ink); }
+.settings-panel h2 { font-size: 17px; line-height: 24px; }
+.settings-panel h3 { font-size: 14px; margin-bottom: 8px; }
+.settings-panel p { color: var(--ink-2); font-size: 13px; overflow-wrap: anywhere; }
+.settings-panel p:empty { display: none; }
+.settings-panel .model-status[data-tone="ok"] { color: var(--success-ink); }
+.settings-panel .model-status[data-tone="error"], #issueExportStatus[data-tone="error"] { color: var(--error-ink); }
+.settings-panel details summary { cursor: pointer; font-weight: 600; }
+.settings-panel details[open] summary { margin-bottom: 12px; }
+.settings-panel details .advanced { display: grid; gap: 12px; }
+.settings-field { display: grid; gap: 5px; min-width: 0; }
+.settings-field > label { font-size: 13px; font-weight: 600; }
+.settings-field input:not([type=checkbox]):not([type=hidden]), .settings-field select {
+  width: 100%; min-height: 36px; padding: 6px 10px; border: 1px solid var(--control-border);
+  border-radius: var(--r-ctl); color: var(--ink); background: var(--card); font: inherit; user-select: text;
+}
+.settings-field input::placeholder { color: var(--ink-3); opacity: 1; }
+.settings-field input:focus, .settings-field select:focus {
+  border-color: var(--accent-strong); outline: 1px solid var(--accent-strong);
+}
+.settings-field [aria-invalid="true"] { border-color: var(--red); }
+.settings-field input:disabled, .settings-field select:disabled { background: var(--fill); color: var(--ink-2); }
+.settings-toggle { display: flex; align-items: center; gap: 8px; width: fit-content; cursor: pointer; }
+.settings-toggle input { appearance: none; flex: none; width: 36px; height: 20px; margin: 0; padding: 2px;
+  border: 0; border-radius: 12px; background: color-mix(in srgb, var(--ink-4) 45%, transparent); cursor: inherit; transition: background .2s; }
+.settings-toggle input::before { content: ''; display: block; width: 14px; height: 14px;
+  border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: transform .2s var(--ease); }
+.settings-toggle input:checked { border-color: var(--accent-strong); background: var(--accent-strong); }
+.settings-toggle input:checked::before { transform: translateX(16px); background: var(--card); }
+.settings-toggle input:focus-visible { outline: 2px solid var(--accent-strong); outline-offset: 2px; }
+.settings-toggle:has(input:disabled) { opacity: .65; cursor: default; }
+@media (forced-colors: active) {
+  .settings-toggle input { appearance: auto; width: 20px; }
+  .settings-toggle input::before { display: none; }
+}
+.field-tools { display: flex; gap: 8px; align-items: flex-end; }
+.field-tools .settings-field { flex: 1; }
+.field-tools button { flex: none; margin-top: 2px; }
+.model-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+.model-entry input { min-width: 0; }
+.settings-field > .model-options { display: grid; gap: 5px; color: var(--ink-2); font-weight: 400; }
+.settings-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.settings-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.settings-about { display: flex; align-items: center; gap: 12px; }
+.settings-about img { width: 96px; height: 96px; }
+#version { color: var(--ink); font-size: 18px; font-weight: 600; }
+.save-bar {
+  display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px;
+  margin-inline: calc(-1 * var(--inset)); padding: 12px var(--inset); background: var(--card); border-top: 1px solid var(--sep);
+  animation: show-save 200ms var(--ease) both;
+}
+@keyframes show-save { from { opacity: 0; transform: translateY(12px); } }
+.save-bar span { margin-right: auto; color: var(--warning-ink); font-size: 13px; }
+@media (max-width: 560px) {
+  .settings-layout { grid-template-columns: 104px minmax(0, 1fr); gap: 8px; }
+  .settings-nav button { padding-inline: 8px; }
+  .settings-pair { grid-template-columns: 1fr; }
+}
+
+/* Short values (counts, times) use short fields instead of full-width boxes. */
+.settings-field input[type=number], .settings-field input[inputmode=numeric], .settings-field input[type=time] { max-width: 180px; }
+.settings-field.short input { max-width: 180px; }
+.settings-field.short select { max-width: 180px; }
+
+.calendar-settings-header { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+.calendar-account { border-bottom: 1px solid var(--sep); }
+.calendar-account summary { min-height: 36px; padding: 8px 0; }
+.calendar-account summary > span:first-child { margin-left: 6px; }
+.calendar-account-fields { display: grid; gap: 12px; padding-bottom: 12px; }
+.calendar-account-fields > button { justify-self: start; }
+.calendar-target + .calendar-target { border-top: 1px solid var(--sep); padding-top: 12px; }

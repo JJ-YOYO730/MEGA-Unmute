@@ -1,0 +1,135 @@
+using MeetingAudioAgent.Core.Domain;
+
+namespace MeetingAudioAgent.Core.Meetings;
+
+public enum MinutesJobState { NotRequested, Queued, Generating, Completed, Failed, Uncertain }
+public enum MeetingStartTimeSource { Unknown, Filename, Manual, Capture }
+
+public sealed record MeetingSummary(Guid Id, string Title, string RecordingName,
+    DateTimeOffset? StartUtc, DateTimeOffset? EndUtc, long? DurationMs, bool IsComplete,
+    string CoverageMessage, MinutesJobState Status, bool NeedsUpdate, bool HasMinutes,
+    bool IsManuallyEdited, string? Error, Guid? CurrentVersionId, Guid? CandidateVersionId,
+    string? TimeCandidate, RecordingState SourceState = RecordingState.Discovered, string? ProcessingStage = null,
+    string? ShortSummary = null, bool IsPartialMinutes = false, MeetingStartTimeSource StartTimeSource = MeetingStartTimeSource.Unknown,
+    string? ArchiveDirectory = null, string? ArchiveError = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? ArchiveTargetPath { get; init; }
+    public bool RequiresGenerationConfirmation { get; init; }
+    public string? MinutesPresentationVersion { get; init; }
+    public ProcessingEstimate? Progress { get; init; }
+    public bool HasHiddenMinutes { get; init; }
+    public bool IsProvisionalMinutes { get; init; }
+    public TimeSpan? RecordingToMinutesElapsed { get; init; }
+    public string? SourceLabel { get; init; }
+    public bool CanUndoTitleBackfill { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasExplicitTitle { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? ProcessingAttempt { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public DateTimeOffset? MinutesCreatedAtUtc { get; init; }
+}
+
+public sealed record MinutesVersion(Guid Id, Guid MeetingId, DateTimeOffset CreatedAtUtc,
+    string InputVersion, string ConfigurationVersion, string TemplateVersion, MinutesArtifact Artifact,
+    bool IsManualEdit = false, int EditRevision = 0, bool IsPartial = false)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? SourceSpeakerExclusionVersion { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public TimeSpan? RecordingToMinutesElapsed { get; init; }
+}
+
+public sealed record MeetingQuestion(string Id, Guid MeetingId, string Text, IReadOnlyList<string> LineIds,
+    bool Confirmed = false, bool IsCurrent = true);
+
+public sealed record MeetingVoiceCandidate(Guid PersonId, string Name);
+
+public sealed record MeetingDetail(MeetingSummary Meeting, MeetingTranscript Source,
+    MinutesVersion? CurrentVersion, IReadOnlyList<MinutesVersion> Versions,
+    IReadOnlyList<MeetingQuestion> Questions)
+{
+    public MinutesJobState Status => Meeting.Status;
+    public bool NeedsUpdate => Meeting.NeedsUpdate;
+    public IReadOnlyDictionary<Guid, MeetingVoiceCandidate>? VoiceCandidates { get; init; }
+}
+
+public sealed record DayDashboard(DateOnly Day, string TimeZoneId, IReadOnlyList<MeetingSummary> Meetings,
+    IReadOnlyList<MeetingSummary> UnknownTimeMeetings, IReadOnlyList<DayPoint> Highlights,
+    IReadOnlyList<MeetingQuestion> Questions, string Coverage, string? DayError,
+    MinutesJobState Status, bool NeedsUpdate = false)
+{
+    public ProcessingEstimate? Progress { get; init; }
+    public DateTimeOffset? HighlightsUpdatedAt { get; init; }
+    public bool IsUpdatePending { get; init; }
+}
+
+/// <summary>A single SQLite read transaction supplies every ASR row in this snapshot.</summary>
+public sealed record RecordingTranscriptSnapshot(Recording Recording, IReadOnlyList<Chunk> Chunks,
+    IReadOnlyList<Utterance> Utterances, IReadOnlyList<SourceVersion> Sources)
+{
+    public string? SpeakerExclusionVersion { get; init; }
+    public bool HasSpeakerExclusions => SpeakerExclusionVersion is not null;
+}
+
+public sealed record MeetingSourceSnapshot(RecordingTranscriptSnapshot Recording,
+    IReadOnlyDictionary<Guid, string> PersonNames);
+
+internal sealed record StoredMeeting(Guid Id, string RecordingName, string? UserTitle,
+    DateTimeOffset? StartUtc, DateTimeOffset? EndUtc, string? TimeCandidate, MeetingTranscript Source,
+    RecordingState SourceState, bool AutoEligible, Guid? CurrentVersionId = null,
+    Guid? CandidateVersionId = null, MeetingStartTimeSource StartTimeSource = MeetingStartTimeSource.Unknown)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public CaptureMetadata? Capture { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public MeetingTitleBackfill? TitleBackfill { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? ManualMinutesTitle { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyDictionary<Guid, MeetingVoiceCandidate>? VoiceCandidates { get; init; }
+}
+
+internal sealed record MeetingTitleBackfill(string OriginalTitle, string? SuggestedTitle, Guid VersionId,
+    bool Undone = false, string? SourceSpeakerExclusionVersion = null);
+
+internal enum MinutesJobKind { Meeting, Day, MeetingSegment }
+internal sealed record MinutesJob(Guid Id, MinutesJobKind Kind, string Target, string JobKey,
+    MinutesJobState State, string InputVersion, string ConfigurationVersion, string TemplateVersion,
+    string InputJson, string ConfigurationJson, DateTimeOffset CreatedAtUtc,
+    string? Error = null, bool AllowPartial = false, bool ExplicitAdoption = false, string? Stage = null)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? StageStartedAtUtc { get; init; }
+    public int? OwnerProcessId { get; init; }
+    public long? OwnerProcessStartTicks { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? RecordingEndedAtUtc { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? SourceSpeakerExclusionVersion { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int? DayFingerprintVersion { get; init; }
+}
+internal enum CheckpointState { Requesting, ResponseSaved, Failed, Uncertain, Invalid }
+internal sealed record GenerationStep(Guid JobId, string Key, string Fingerprint,
+    CheckpointState State, string? Response = null, string? Error = null);
+internal sealed record MinutesVersionBrief(
+    Guid Id, string InputVersion, string ConfigurationVersion, string TemplateVersion, string Title, string Summary,
+    bool IsManualEdit, bool IsPartial, bool IsProvisional, string? SourceSpeakerExclusionVersion, TimeSpan? RecordingToMinutesElapsed)
+{
+    public DateTimeOffset? CreatedAtUtc { get; init; }
+
+    public static MinutesVersionBrief From(MinutesVersion version) => new(version.Id, version.InputVersion, version.ConfigurationVersion, version.TemplateVersion,
+        version.Artifact.Auxiliary.Title, version.Artifact.Auxiliary.Summary, version.IsManualEdit, version.IsPartial,
+        version.Artifact.IsProvisional || MinutesPresentation.IsHistoricalFallback(version),
+        version.SourceSpeakerExclusionVersion, version.RecordingToMinutesElapsed) { CreatedAtUtc = version.CreatedAtUtc };
+}
+
+internal sealed class ObsoleteMeetingSourceException() : Exception("会议发言排除已修改，请按当前原文重新整理。");
+internal sealed record StoredDay(string Key, DateOnly Day, string TimeZoneId, string InputVersion,
+    DayDigest Digest, DateTimeOffset CreatedAtUtc, string ConfigurationVersion = "", string TemplateVersion = "")
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyDictionary<Guid, string?>? SourceExclusionVersions { get; init; }
+}

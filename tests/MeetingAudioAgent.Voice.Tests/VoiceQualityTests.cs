@@ -1,0 +1,47 @@
+using MeetingAudioAgent.Core.Contracts;
+using Xunit;
+
+namespace MeetingAudioAgent.Voice.Tests;
+public class VoiceQualityTests
+{
+    private static short[] Tone(int seconds) => Enumerable.Range(0,16000*seconds).Select(i => (short)(Math.Sin(i*2*Math.PI*220/16000)*9000)).ToArray();
+    [Fact] public void DisjointRangesAreJoinedExactlyAndMetadataKeepsSourceTime()
+    {
+        var original = Tone(10);
+        var selected = VoiceQuality.Select(original,[new(1000,3000),new(6000,8000)]);
+        Assert.Equal(original.Skip(16000).Take(32000).Concat(original.Skip(96000).Take(32000)),selected.Pcm);
+        Assert.Equal(new TimeRange[] { new(1000,3000),new(6000,8000) },selected.UsedRanges);
+        Assert.InRange(selected.Rms,.19,.20);
+        Assert.Equal(4000,selected.EffectiveVoiceMs);
+    }
+    [Fact] public void ShortFragmentsDoNotAccumulateIntoAClearTurn()
+    {
+        var fragments = Enumerable.Range(0, 30).Select(index => new TimeRange(index * 300, index * 300 + 100)).ToArray();
+        Assert.Throws<VoiceQualityException>(() => VoiceQuality.Select(Tone(10), fragments, minimumDurationMs: 2500));
+    }
+
+    [Fact] public void LongSilentSpanCannotTurnSeparatedBurstsIntoContinuousVoice()
+    {
+        var pcm = Tone(10);
+        for (var frame = 0; frame < pcm.Length; frame++)
+            if (frame % 8000 >= 1600) pcm[frame] = 0;
+        Assert.Throws<VoiceQualityException>(() => VoiceQuality.Select(pcm, [new(0, 10_000)], minimumDurationMs: 2500));
+    }
+
+    [Fact] public void LongSelectionIsCappedAtSixtySecondsAndRangesDescribeOnlyCopiedSamples()
+    {
+        var selected = VoiceQuality.Select(Tone(80),[new(5000,75000)]);
+        Assert.Equal(16000*60,selected.Pcm.Length); Assert.Equal(new TimeRange(5000,65000),selected.UsedRanges.Single());
+    }
+    [Fact] public void WaveRoundTripIsBitExactAndTruncatedFileIsRejected()
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            var pcm = Tone(4); VoiceQuality.WriteWave(path,pcm); Assert.Equal(pcm,VoiceQuality.ReadWave(path));
+            using(var file = File.OpenWrite(path)) file.SetLength(50);
+            Assert.Throws<VoiceQualityException>(() => VoiceQuality.ReadWave(path));
+        }
+        finally { File.Delete(path); }
+    }
+}

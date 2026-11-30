@@ -1,0 +1,13 @@
+{
+  "ApiBaseUrl": "https://dashscope.aliyuncs.com",
+  "Model": "qwen-audio-3.1-asr-flash",
+  "RequestTimeoutSeconds": 180,
+  "TextApiBaseUrl": "https://ark.cn-beijing.volces.com/api/plan/v3",
+  "TextApiModel": "deepseek-v4.1-flash-economy",
+  "TextRequestTimeoutSeconds": 1200,
+  "TextInputCharacterLimit": 64000,
+  "TextOutputTokenLimit": 65536,
+  "TextReasoningEffort": "high",
+  "TextUseMaxCompletionTokens": false,
+  "MeetingsTimeZoneId": "Asia/Shanghai"
+}
