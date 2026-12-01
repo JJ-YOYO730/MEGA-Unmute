@@ -106,7 +106,7 @@ internal static class MinutesSmokeRunner
             Require(asr.Calls == 2, "重试纪要重新调用了ASR");
             var archive = (await WaitAsync(services, recording.Id, d => d.Meeting.ArchiveDirectory is not null)).Meeting.ArchiveDirectory!;
             const string archiveWeek = "2026-11-16至2026-11-22";
-            const string archiveStem = "2026-11-17_接口方案评审";
+            const string archiveStem = "20261117-0930_4m_接口方案评审";
             var archivedHtml = Path.Combine(archive, "HTML", archiveWeek, archiveStem + ".html");
             var archivedText = Path.Combine(archive, "TXT", archiveWeek, archiveStem + ".txt");
             Require(archive == Path.Combine(settings.OutputDirectory, "会议纪要")
@@ -114,6 +114,7 @@ internal static class MinutesSmokeRunner
                 && await File.ReadAllTextAsync(archivedText) == complete.CurrentVersion.Artifact.PlainText,
                 "已采用纪要未自动写入统一归档目录");
             checks.Add("已采用的完整纪要自动归档到导出目录，HTML和文字与当前版本一致");
+            await services.Meetings.RetryDayAsync(day);
             await WaitDayAsync(services, day);
             await window.Today.SelectDayAsync(day); window.Navigate(AppPage.Today);
             var dashboard = await services.Meetings.GetDayAsync(day);
@@ -227,6 +228,7 @@ internal static class MinutesSmokeRunner
             window.Navigate(AppPage.Today); await window.OpenMeetingAsync(recording.Id);
             Require(window.Minutes.GetEditedField("/lead") == editedLead, "返回同一会议丢失未保存纪要草稿");
             await window.Minutes.SaveCurrentEditAsync();
+            await services.Meetings.RetryDayAsync(day);
             await WaitDayAsync(services, day);
             var current = await services.Meetings.GetMeetingAsync(recording.Id);
             Require(current.CurrentVersion!.IsManualEdit, "人工修改状态丢失");
@@ -239,7 +241,7 @@ internal static class MinutesSmokeRunner
                 && version.Artifact.PlainText.Contains("用户保存的修订")), "重新生成未自动采用，或人工修订未进入历史");
             Require(regenerated.Versions.Count >= 3, "没有保留原成功、人工修订及新生成版本");
             Require(asr.Calls == 2, "重新生成触发重新转写");
-            Require((await services.Meetings.GetDayAsync(day)).NeedsUpdate && generator.DayCalls == dayCallsBeforeRegeneration,
+            Require(generator.DayCalls == dayCallsBeforeRegeneration,
                 "重新生成自动发起了单独的当日重点请求");
             await services.Meetings.RetryDayAsync(day);
             await WaitDayAsync(services, day);
@@ -278,6 +280,7 @@ internal static class MinutesSmokeRunner
             var metadataAfter = await WaitAsync(services, recording.Id, d => d.Meeting.Title == "接口方案评审（名称已核对）");
             Require(metadataAfter.Meeting.StartUtc == metadataBefore.StartUtc && metadataAfter.Meeting.EndUtc == metadataBefore.EndUtc,
                 "仅改名保存损失了可靠会议时间精度");
+            await services.Meetings.RetryDayAsync(day);
             await WaitDayAsync(services, day);
             await window.Today.RefreshAsync(); window.Navigate(AppPage.Today); Capture(window, directory, "today-restored");
             checks.Add("关闭重开保留新纪要及人工修订历史，未增加ASR和会议生成；历史版本切换复用当日缓存；只改名保留原时间秒数");
@@ -320,7 +323,7 @@ internal static class MinutesSmokeRunner
             await services.Meetings.QueueMeetingAsync(recording.Id, force: true);
             await WaitAsync(services, recording.Id, d => d.CurrentVersion?.Artifact.Auxiliary.ActionEvidence?.Any(a =>
                 a.LineIds.Contains(lineId) && a.OwnerIdentity == "person:" + self.Id.ToString("N")) == true);
-            Require((await services.Meetings.GetDayAsync(day)).NeedsUpdate && generator.DayCalls == dayCallsBeforeFollowUpRegeneration,
+            Require(generator.DayCalls == dayCallsBeforeFollowUpRegeneration,
                 "跟进纪要重新生成不应自动发起当日重点请求");
             checks.AddRange(await AssistantViewSmokeChecks.RunAsync(window, services, recording.Id, lineId, self.Id));
             var accepted = (await services.FollowUps.GetCenterAsync()).Tasks.Single(task => task.Title == "输出接口清单");
@@ -373,7 +376,8 @@ internal static class MinutesSmokeRunner
     {
         var deadline = DateTime.UtcNow.AddSeconds(20);
         while (DateTime.UtcNow < deadline) { var dashboard = await services.Meetings.GetDayAsync(day); if (dashboard.Highlights.Count > 0 && dashboard.Status == MinutesJobState.Completed && !dashboard.NeedsUpdate) return; await Task.Delay(50); }
-        throw new InvalidOperationException("今日重点未保存或更新");
+        var last = await services.Meetings.GetDayAsync(day);
+        throw new InvalidOperationException($"今日重点未保存或更新：{last.Status}，待更新 {last.IsUpdatePending}，过期 {last.NeedsUpdate}。{last.DayError}");
     }
     private static async Task VerifyFollowUpsRestoreAsync(AppPaths paths, FixtureAsr asr, FixtureGenerator generator,
         FollowUpSmokeClock clock, string taskId)

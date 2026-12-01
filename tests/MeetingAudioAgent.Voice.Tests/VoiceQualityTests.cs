@@ -20,6 +20,18 @@ public class VoiceQualityTests
         Assert.Throws<VoiceQualityException>(() => VoiceQuality.Select(Tone(10), fragments, minimumDurationMs: 2500));
     }
 
+    [Fact]
+    public void Clean_1200ms_is_only_accepted_for_meeting_clustering()
+    {
+        var pcm = Tone(3);
+        Assert.Equal(1200, VoiceQuality.SelectForMeetingCluster(pcm, [new(100, 1300)]).EffectiveVoiceMs);
+        Assert.Throws<VoiceQualityException>(() => VoiceQuality.SelectForMeetingCluster(pcm, [new(100, 1299)]));
+        Assert.Throws<VoiceQualityException>(() => VoiceQuality.SelectForMeetingCluster(pcm, [new(100, 1300, true)]));
+        Assert.Throws<VoiceQualityException>(() => VoiceQuality.SelectForMeetingCluster(pcm, [new(0, 600), new(800, 1400)]));
+        Assert.Throws<VoiceQualityException>(() => VoiceQuality.SelectForMeetingCluster(new short[pcm.Length], [new(0, 1400)]));
+        Assert.Throws<VoiceQualityException>(() => VoiceQuality.Select(pcm, [new(100, 1300)], minimumDurationMs: 2500));
+    }
+
     [Fact] public void LongSilentSpanCannotTurnSeparatedBurstsIntoContinuousVoice()
     {
         var pcm = Tone(10);

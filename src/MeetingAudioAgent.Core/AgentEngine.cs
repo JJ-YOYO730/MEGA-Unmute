@@ -452,8 +452,21 @@ public sealed partial class AgentEngine : IAsyncDisposable
             warning = await RetireCorrectedSamplesAsync(recordingId, selected, personId, coverage, ct);
             if (learnVoice && personId is { } confirmedPerson && warning is null)
                 (sampleCount, reused, warning) = await LearnConfirmedVoiceAsync(recordingId, selected, confirmedPerson, ct);
-            QueueHistoricalVoiceWork();
         }
+        if (personId.HasValue && voice is IMeetingVoiceService)
+        {
+            try
+            {
+                // The assignment gate is already held. Keep the current meeting's work off the UI dispatcher.
+                if (await Task.Run(() => RematchConfirmedMeetingAsync(recordingId, ct), ct))
+                    NotifyVoiceAdvisoriesChanged(recordingId);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                warning ??= "人物归属已保存，本场声音匹配暂未更新。";
+            }
+        }
+        if (learnVoice || reconcileSources || personId.HasValue) QueueHistoricalVoiceWork();
         Changed(recordingId);
         await WriteAutomaticExportsAsync(recordingId, ct);
         return new(selected.Count, sampleCount, warning) { ReusedCount = reused };

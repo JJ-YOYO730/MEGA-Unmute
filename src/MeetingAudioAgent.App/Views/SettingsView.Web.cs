@@ -1,4 +1,3 @@
-using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text.Json;
 using MeetingAudioAgent.Core;
@@ -34,9 +33,10 @@ public partial class SettingsView
     private static readonly string[] SpeechFields = ["ApiBaseUrl", "Workspace", "AsrModel", "ApiKey"];
     private static readonly string[] TextFields = ["TextApiBaseUrl", "TextApiModel", "TextReasoningEffort", "TextUseMaxCompletion"];
     private sealed record ConnectionCheck(string Stamp, bool Connected, DateTimeOffset? LastSuccess);
+    internal sealed record ConnectionTestResult(bool Success, string Message);
     private readonly Dictionary<bool, ConnectionCheck?> _connectionChecks = [];
+    private readonly Dictionary<bool, (string Stamp, ConnectionTestResult Result)> _connectionDetails = [];
     private ConnectionCheck? _draftTextCheck;
-    private string? _textTestStamp;
     private int _draftTextRevision;
     internal event EventHandler? WebFormChanged;
     private static string LicensesPath => Path.Combine(AppContext.BaseDirectory, "THIRD-PARTY-NOTICES.md");
@@ -144,16 +144,54 @@ public partial class SettingsView
         var check = configured ? LastCheck(speech, stamp, draft) : null;
         var label = !configured ? "未配置" : check?.Connected switch { true => "已连接", false => "连接失败", _ => "已配置 · 尚未测试" };
         if (check?.LastSuccess is { } last) label += $" · 上次成功 {last.ToLocalTime():yyyy-MM-dd HH:mm}";
-        return new { label, tone = check?.Connected switch { true => "ok", false => "error", _ => "" },
-            detail = !speech && _textTestStamp == stamp ? TextTestStatus.Text : "" };
+        var detail = _connectionDetails.TryGetValue(speech, out var latest) && latest.Stamp == stamp ? latest.Result : null;
+        return new { label, tone = (detail?.Success ?? check?.Connected) switch { true => "ok", false => "error", _ => "" },
+            detail = detail?.Message };
     }
 
-    private async Task TestSpeechAsync()
+    internal async Task<ConnectionTestResult> TestServiceConnectionAsync(bool speech)
     {
-        if (!CanTestSpeech()) return;
-        var stamp = ConnectionStamp(speech: true);
+        if (_services.IsReviewOnly || !SaveSettings.IsEnabled) return new(false, "当前无法测试服务连接。");
+        var service = speech ? "语音转写服务" : "纪要文字服务";
+        if (speech && !CanTestSpeech()) return new(false, "请先保存语音转写服务地址、模型和密钥，再测试连接。");
+        ClearValidation();
+        var stamp = ConnectionStamp(speech);
+        var draft = !speech && IsTextConnectionDraft();
+        ConnectionTestResult result;
+        var tested = true;
+        if (!speech)
+        {
+            TestTextConnection.IsEnabled = false;
+            UiFeedback.Show(TextTestStatus, "正在测试纪要文字服务连接…");
+        }
+        try { result = speech ? await ProbeSpeechAsync() : await ProbeTextAsync(); }
+        catch (FieldValidationException error)
+        {
+            tested = false;
+            ShowValidation(error);
+            result = new(false, error.Message);
+        }
+        catch (OperationCanceledException) { result = new(false, "请求超时，请稍后重试。"); }
+        catch (Exception error) when (error is not OutOfMemoryException)
+        {
+            AppLog.Write(speech ? "SpeechTest" : "TextTest", error.GetType().Name);
+            result = new(false, "请求未完成，请检查服务地址、密钥和网络后重试。");
+        }
+        finally { if (!speech) TestTextConnection.IsEnabled = true; }
+        if (ConnectionStamp(speech) != stamp) return new(false, $"{service}配置已更改，请重新测试。");
+        if (tested) RememberConnection(speech, stamp, result.Success, draft);
+        var outcome = result.Success ? "连接成功" : "连接失败";
+        var detail = result.Message?.Trim() ?? "";
+        result = result with { Message = detail.StartsWith(outcome, StringComparison.Ordinal)
+            ? service + detail : $"{service}{outcome}。" + detail };
+        _connectionDetails[speech] = (stamp, result);
+        if (!speech) UiFeedback.Show(TextTestStatus, result.Message, result.Success ? StatusTone.Success : StatusTone.Error);
+        return result;
+    }
+
+    private async Task<ConnectionTestResult> ProbeSpeechAsync()
+    {
         var path = Path.Combine(Path.GetTempPath(), $"unmute-connection-{Guid.NewGuid():N}.wav");
-        var connected = false;
         try
         {
             // A one-second soft tone: some speech models reject pure silence as invalid input.
@@ -166,22 +204,27 @@ public partial class SettingsView
             WavePcm.Write(path, new(16000, 1, 16, pcm));
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             var response = await _services.Asr.TranscribeAsync(new(new(Guid.NewGuid(), Guid.Empty, 0, "", path, 0, 16000, 16000, "")), timeout.Token);
-            if (response.StatusCode is >= 200 and < 300)
+            if (AsrResponseParser.IsNoWordsResponse(response))
+                return new(true, "服务已接收测试音频，未识别到人声。");
+            if (response.StatusCode is < 200 or >= 300)
+                return new(false, $"服务返回 HTTP {response.StatusCode}，请核对地址、模型、密钥和账户状态。");
+            using var json = JsonDocument.Parse(response.RawJson);
+            var root = json.RootElement;
+            if (root.ValueKind == JsonValueKind.Object && !root.TryGetProperty("error", out _) && !root.TryGetProperty("code", out _))
             {
-                using var json = JsonDocument.Parse(response.RawJson);
-                connected = json.RootElement.ValueKind == JsonValueKind.Object &&
-                    (json.RootElement.TryGetProperty("output", out var output) && output.ValueKind == JsonValueKind.Object
-                     || json.RootElement.TryGetProperty("choices", out _));
+                var output = root.TryGetProperty("output", out var nested) && nested.ValueKind == JsonValueKind.Object ? nested : root;
+                if (output.TryGetProperty("text", out var text) && text.ValueKind == JsonValueKind.String ||
+                    output.TryGetProperty("sentences", out var sentences) && sentences.ValueKind == JsonValueKind.Array ||
+                    output.TryGetProperty("choices", out var choices) && choices.ValueKind == JsonValueKind.Array &&
+                    choices.GetArrayLength() > 0 && choices[0].ValueKind == JsonValueKind.Object &&
+                    choices[0].TryGetProperty("message", out var message) && message.ValueKind == JsonValueKind.Object &&
+                    message.TryGetProperty("content", out var content) && content.ValueKind is JsonValueKind.Array or JsonValueKind.String)
+                    return new(true, "服务已响应测试音频。");
             }
-            // The service answered with a business error about the test audio: address and key are working.
-            else if (response.StatusCode is >= 400 and < 500 and not (401 or 403 or 404)) connected = true;
-            if (!connected) AppLog.Write("SpeechTest", $"HTTP {response.StatusCode}: {response.RawJson[..Math.Min(400, response.RawJson.Length)]}");
+            return new(false, "服务未返回有效的转写结果，请核对服务地址和模型。");
         }
-        catch (Exception error) when (error is AsrConfigurationException or HttpRequestException or OperationCanceledException
-            or IOException or UnauthorizedAccessException or CryptographicException or JsonException or FormatException or ArgumentException)
-        { AppLog.Write("SpeechTest", error); }
+        catch (JsonException) { return new(false, "服务未返回有效的 JSON 响应，请核对服务地址。"); }
         finally { File.Delete(path); }
-        RememberConnection(true, stamp, connected);
     }
 
     private static bool HasDraftKey(PasswordBox field)
@@ -197,6 +240,9 @@ public partial class SettingsView
             throw new InvalidOperationException("未知设置字段。");
         if (!SaveSettings.IsEnabled || companion && !CompanionOptions.IsEnabled)
             return ReadWebFlags();
+        if (SpeechFields.Contains(name)) _connectionDetails.Remove(true);
+        if (TextFields.Contains(name) || name is "TextApiKey" or "TextTimeout" or "TextRetries" or "TextInputLimit" or "TextOutputLimit")
+            _connectionDetails.Remove(false);
 
         switch (FindName(name))
         {
@@ -249,8 +295,6 @@ public partial class SettingsView
             case "hotwords": await ManageHotwordsAsync(); break;
             case "clear-asr-key": await DeleteKeyAsync(); break;
             case "clear-text-key": await DeleteTextKeyAsync(); break;
-            case "test": await TestTextFromFormAsync(); break;
-            case "test-speech": await TestSpeechAsync(); break;
             case "install": await InstallComponentAsync(); break;
             case "clear-memories":
                 if (ClearCompanionMemories.IsEnabled) await ConfirmClearCompanionAsync();

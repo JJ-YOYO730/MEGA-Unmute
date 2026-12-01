@@ -23,6 +23,8 @@ public sealed record VoiceMatchRequest(Guid RecordingId, Guid ChunkId, string Wa
 {
     public long? OverlapDurationMs { get; init; }
     internal const int MaximumScoredVoiceMs = 60_000;
+    internal const int MinimumClusteringMs = 1200;
+    public bool ClusteringOnly { get; init; }
     public string? ExpectedSourceSha256 { get; init; }
     public Guid? MicrophoneSelfPersonId { get; init; }
 
@@ -69,6 +71,8 @@ public sealed record VoiceScopeEmbedding(string SpeakerScopeKey, Guid ChunkId, f
 {
     public Guid? ConfirmedPersonId { get; init; }
     public bool CanCluster { get; init; } = true;
+    public bool ClusteringOnly { get; init; }
+    public bool IsConfirmedMeetingAnchor { get; init; }
     public Guid? MicrophoneSelfPersonId { get; init; }
 }
 

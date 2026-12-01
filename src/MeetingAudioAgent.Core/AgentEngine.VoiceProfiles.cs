@@ -161,6 +161,15 @@ public sealed partial class AgentEngine
     private IEnumerable<Recording> VoiceCacheRecordings() => store.GetLibraryRecordings()
         .Where(recording => recording.State is RecordingState.Completed or RecordingState.Partial);
 
+    private async Task<bool> RematchConfirmedMeetingAsync(Guid id, CancellationToken ct)
+    {
+        if (store.FindRecording(id) is not { } recording || GetRecordingVisibility(id) != RecordingVisibility.Library)
+            return false;
+        await PrepareRecordingVoiceCacheAsync(id, ct, deferToIdle: false).ConfigureAwait(false);
+        return await MatchRecordingVoicesAsync(recording, store.GetChunks(id), onlyUnassigned: true, ct,
+            preserveSpeakerGroups: true).ConfigureAwait(false);
+    }
+
     private async Task MatchPreviouslyUnknownAsync(CancellationToken ct)
     {
         if (voice is not IMeetingVoiceService meetingVoice) return;
@@ -169,7 +178,7 @@ public sealed partial class AgentEngine
         foreach (var person in (await voice.GetPersonsAsync(ct).ConfigureAwait(false)).Where(person => person.SampleCount > 0))
             profiles.AddRange((await voice.GetSamplesAsync(person.Id, ct).ConfigureAwait(false)).Where(sample => !sample.IsPaused).Select(sample => $"{person.Id:N}/{sample.Id:N}"));
         var revision = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-            $"meeting-voice-v2/{OverlapPaddingMs}|" + meetingVoice.EmbeddingVersion + "|" + string.Join(',', profiles.Order(StringComparer.Ordinal)))));
+            $"meeting-voice-v3/{OverlapPaddingMs}|" + meetingVoice.EmbeddingVersion + "|" + string.Join(',', profiles.Order(StringComparer.Ordinal)))));
         var completed = store.GetVoiceMatchCheckpoints(revision);
         foreach (var recording in VoiceCacheRecordings().Where(recording => recording.CombinedRecordingId is null))
         {
@@ -211,11 +220,12 @@ public sealed partial class AgentEngine
         foreach (var scope in lines.Where(line => !string.IsNullOrWhiteSpace(line.RawSpeakerId)).GroupBy(line => line.RawSpeakerId!))
         {
             var ranges = MatchingRanges(scope, lines, chunk);
-            if (ranges.Sum(range => range.EndMs!.Value - range.StartMs!.Value) < MinimumEnrollmentMs) continue;
-            var version = VoiceMatchRequest.EmbeddingInputVersion(meetingVoice.EmbeddingVersion, chunk.Sha256, ranges);
+            if (ranges.Count == 0) continue;
+            var clusteringOnly = ShortMatchingRanges(ranges);
+            var version = ScopeInputVersion(meetingVoice, chunk, ranges, clusteringOnly);
             if (existing.TryGetValue(scope.Key, out var prior) && prior.InputVersion == version) continue;
             pending.Add(scope.Key, (new(chunk.RecordingId, chunk.Id, chunk.WavPath, scope.Key, ranges)
-                { ExpectedSourceSha256 = chunk.Sha256 }, version));
+                { ExpectedSourceSha256 = chunk.Sha256, ClusteringOnly = clusteringOnly }, version));
         }
         foreach (var line in lines.Where(item => item.IsOverlapping))
         {
@@ -261,9 +271,17 @@ public sealed partial class AgentEngine
             entry.InputVersion == CachePreparationVersion(meetingVoice, chunk));
 
     private string CachePreparationVersion(IMeetingVoiceService voice, Chunk chunk) =>
-        $"{voice.EmbeddingVersion}/{chunk.Sha256.ToUpperInvariant()}/scope-ranges-v2/{OverlapPaddingMs}";
+        $"{voice.EmbeddingVersion}/{chunk.Sha256.ToUpperInvariant()}/scope-ranges-v3/{OverlapPaddingMs}";
 
-    private async Task<bool> MatchRecordingVoicesAsync(Recording recording, IReadOnlyList<Chunk> chunks, bool onlyUnassigned, CancellationToken ct, IReadOnlySet<Guid>? affected = null)
+    private static bool ShortMatchingRanges(IReadOnlyList<TimeRange> ranges) =>
+        ranges.Count != 0 && !ranges.Any(range => range.EndMs - range.StartMs >= MinimumEnrollmentMs);
+
+    private static string ScopeInputVersion(IMeetingVoiceService voice, Chunk chunk, IReadOnlyList<TimeRange> ranges, bool clusteringOnly) =>
+        VoiceMatchRequest.EmbeddingInputVersion(
+            clusteringOnly ? voice.EmbeddingVersion + "/clustering-only-v1" : voice.EmbeddingVersion, chunk.Sha256, ranges);
+
+    private async Task<bool> MatchRecordingVoicesAsync(Recording recording, IReadOnlyList<Chunk> chunks, bool onlyUnassigned,
+        CancellationToken ct, IReadOnlySet<Guid>? affected = null, bool preserveSpeakerGroups = false)
     {
         if (voice is not IMeetingVoiceService meetingVoice) return false;
         var (raw, exclusions) = store.ReadTranscriptSpeech(recording.Id);
@@ -284,10 +302,12 @@ public sealed partial class AgentEngine
         {
             var first = group.First();
             var chunk = byChunk[first.ChunkId];
-            var ranges = MatchingRanges(rawByChunk[chunk.Id].Where(line => line.RawSpeakerId == first.RawSpeakerId), rawByChunk[chunk.Id], chunk);
+            var scope = rawByChunk[chunk.Id].Where(line => line.RawSpeakerId == first.RawSpeakerId).ToArray();
+            var ranges = MatchingRanges(scope, rawByChunk[chunk.Id], chunk);
             rangesByScope.Add(group.Key, ranges);
+            var clusteringOnly = ShortMatchingRanges(ranges);
             var prepared = cache.TryGetValue((chunk.Id, first.RawSpeakerId!), out var entry) && entry.InputVersion ==
-                VoiceMatchRequest.EmbeddingInputVersion(meetingVoice.EmbeddingVersion, chunk.Sha256, ranges);
+                ScopeInputVersion(meetingVoice, chunk, ranges, clusteringOnly);
             if (!prepared && ranges.Count > 0) missingScopeInputs.Add(group.Key);
             var vector = prepared ? entry!.Embedding : null;
             var names = group.Where(line => !line.ExcludesGroupInheritedAudio)
@@ -296,12 +316,19 @@ public sealed partial class AgentEngine
             {
                 ConfirmedPersonId = names.Length == 1 ? names[0] : null,
                 CanCluster = names.Length <= 1,
+                ClusteringOnly = clusteringOnly,
+                IsConfirmedMeetingAnchor = vector is not null && !clusteringOnly && names.Length == 1
+                    && IsMeetingAnchor(names[0], group, scope, ranges),
                 MicrophoneSelfPersonId = chunk.Channel == AudioChannel.Microphone ? chunk.MicrophoneSelfPersonId : null
             };
         }).ToArray();
         var principalMatches = await MatchOverlapSlicesAsync(groups.SelectMany(group => group).Where(line => line.IsOverlapping),
             byChunk, rawByChunk, cache, meetingVoice, ct).ConfigureAwait(false);
-
+        if (preserveSpeakerGroups && principalMatches.Count == 0 && inputs.All(scope => scope.Embedding is null)) return false;
+        var groupsWithoutAudio = groups.Zip(inputs)
+            .Where(pair => pair.Second.Embedding is null)
+            .SelectMany(pair => pair.First.Where(line => line.MeetingSpeakerKey is not null).Select(line => line.MeetingSpeakerKey!))
+            .ToHashSet(StringComparer.Ordinal);
 
         var classifications = await meetingVoice.MatchCachedMeetingAsync(inputs, ct).ConfigureAwait(false);
         if (classifications.Count != groups.Length) throw new InvalidOperationException("本地人物向量的发言人范围不一致。");
@@ -309,12 +336,18 @@ public sealed partial class AgentEngine
             (line.RejectedVoicePersonIds ?? []).Select(person => (pair.Second.ClusterKey, Person: person)))).ToHashSet();
         var decisions = new Dictionary<Guid, MeetingVoiceDecision>();
         var speakers = new Dictionary<string, int>(StringComparer.Ordinal);
+        var usedNumbers = new HashSet<int>();
+        bool KeepGroup(Utterance line) => line.MeetingSpeakerKey is { } key
+            && (preserveSpeakerGroups || groupsWithoutAudio.Contains(key));
+        // Old links lacking audio remain valid. Reserve their numbers before assigning new ones.
+        foreach (var line in groups.SelectMany(group => group).Where(KeepGroup))
+            if (line.MeetingSpeakerNumber is { } existing && !speakers.ContainsKey(line.MeetingSpeakerKey!) && usedNumbers.Add(existing))
+                speakers.Add(line.MeetingSpeakerKey!, existing);
+        var nextNumber = 1;
         foreach (var (group, classification) in groups.Zip(classifications))
         {
             if (!string.Equals(group.Key, classification.SpeakerScopeKey, StringComparison.Ordinal))
                 throw new InvalidOperationException("本地人物向量的发言人范围不一致。");
-            if (!speakers.TryGetValue(classification.ClusterKey, out var number))
-                speakers.Add(classification.ClusterKey, number = speakers.Count + 1);
             var match = classification.Match;
             if ((match.PersonId ?? match.AdvisoryPersonId) is { } candidate && rejected.Contains((classification.ClusterKey, candidate)))
                 match = match with { PersonId = null, AdvisoryPersonId = null };
@@ -324,6 +357,12 @@ public sealed partial class AgentEngine
             if (verified != match.PersonId) verified = null;
             foreach (var line in group)
             {
+                var speakerKey = KeepGroup(line) ? line.MeetingSpeakerKey! : "meeting:" + classification.ClusterKey;
+                if (!speakers.TryGetValue(speakerKey, out var speakerNumber))
+                {
+                    while (!usedNumbers.Add(nextNumber)) nextNumber++;
+                    speakers.Add(speakerKey, speakerNumber = nextNumber++);
+                }
                 if (line.IsOverlapping)
                 {
                     var chunk = byChunk[line.ChunkId];
@@ -334,18 +373,18 @@ public sealed partial class AgentEngine
                     if (identity is not null && (rejected.Contains((classification.ClusterKey, identity.Value))
                         || group.Any(other => other.ManualPersonId is { } known && known != identity)))
                         supported = default;
-                    decisions.Add(line.Id, new("meeting:" + classification.ClusterKey, number, supported.Match?.PersonId,
+                    decisions.Add(line.Id, new(speakerKey, speakerNumber, supported.Match?.PersonId,
                         supported.Match?.AdvisoryPersonId, null) { PrincipalRanges = supported.Ranges, Evidence = supported.Match?.Evidence,
                             MissingInput = missingSlice, MeetingMatchedPersonId = match.PersonId });
                     continue;
                 }
                 if (line.RecognitionWarning is not null || !CoveredByVoiceRanges(line, ranges))
                 {
-                    decisions.Add(line.Id, new("meeting:" + classification.ClusterKey, number, null, null, null));
+                    decisions.Add(line.Id, new(speakerKey, speakerNumber, null, null, null));
                     continue;
                 }
                 var covered = selfScore.HasValue;
-                decisions.Add(line.Id, new("meeting:" + classification.ClusterKey, number, match.PersonId, match.AdvisoryPersonId,
+                decisions.Add(line.Id, new(speakerKey, speakerNumber, match.PersonId, match.AdvisoryPersonId,
                     covered ? verified : null, covered ? selfScore : null) { Evidence = match.Evidence, MissingInput = missingScopeInputs.Contains(group.Key) });
             }
         }
@@ -391,7 +430,23 @@ public sealed partial class AgentEngine
             scored.Add(new(start, start + duration));
             remaining -= duration;
         }
-        return scored.Any(range => range.EndMs - range.StartMs >= MinimumEnrollmentMs) ? scored : [];
+        return scored.Any(range => range.EndMs - range.StartMs >= VoiceMatchRequest.MinimumClusteringMs) ? scored : [];
+    }
+
+    private static bool IsMeetingAnchor(Guid person, IEnumerable<Utterance> visible, IReadOnlyList<Utterance> raw,
+        IReadOnlyList<TimeRange> ranges)
+    {
+        if (!visible.Any(line => line.ManualPersonId == person && !line.IsOverlapping
+            && line.TimingWarning is null && line.RecognitionWarning is null && !IsUnrestoredWeakEcho(line)
+            && line.LocalStartMs is { } start && line.LocalEndMs is { } end
+            && ranges.Any(range => Math.Min(Math.Min(line.VoiceEnrollmentEndMs ?? end, end), range.EndMs!.Value)
+                - Math.Max(Math.Max(line.VoiceEnrollmentStartMs ?? start, start), range.StartMs!.Value) >= MinimumEnrollmentMs))) return false;
+        var confirmedScope = visible.Select(line => line.Id).ToHashSet();
+        // The cached scope may contain other sentences besides the one just confirmed.
+        return !raw.Any(line => !line.IsOverlapping && line.TimingWarning is null
+            && ranges.Any(range => range.StartMs < line.LocalEndMs && line.LocalStartMs < range.EndMs)
+            && (!confirmedScope.Contains(line.Id) || line.RecognitionWarning is not null || IsUnrestoredWeakEcho(line)
+                || line.ExplicitlyClearedIdentity || line.ManualPersonId is { } other && other != person));
     }
 
     private static bool IsSingleVoice(Utterance line, IEnumerable<Utterance> chunkLines, Chunk chunk, bool useManualLabels = true) =>

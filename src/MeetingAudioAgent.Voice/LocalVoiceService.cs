@@ -35,6 +35,7 @@ public sealed partial class LocalVoiceService : IVoiceService, IMeetingVoiceServ
 
     public Task<VoiceMatchResult> MatchAsync(VoiceMatchRequest request,CancellationToken ct = default) => Run(() =>
     {
+        if (request.ClusteringOnly) return new VoiceMatchResult(null, null, null, "短发言仅用于会议内分组。");
         try
         {
             var status = Status(ct);
@@ -81,22 +82,26 @@ public sealed partial class LocalVoiceService : IVoiceService, IMeetingVoiceServ
             float[]? vector = null;
             try
             {
-                var selected = VoiceQuality.Select(pcm, request.Ranges, minimumDurationMs: 2500);
-                if (request.OverlapDurationMs is { } overlapMs)
+                if (request.ClusteringOnly && request.OverlapDurationMs is > 0)
+                    throw new VoiceQualityException("短发言需要无重叠的清晰人声。");
+                var selected = request.ClusteringOnly ? VoiceQuality.SelectForMeetingCluster(pcm, request.Ranges)
+                    : VoiceQuality.Select(pcm, request.Ranges, minimumDurationMs: 2500);
+                if (!request.ClusteringOnly && request.OverlapDurationMs is { } overlapMs)
                 {
                     var voiced = LocalRecordingSpeechDetector.MeasureContinuousSpeech(pcm, selected.UsedRanges.Single(), ct);
                     // Conservative bound: all overlapped time can contain speech. Silence never improves this ratio.
                     if (voiced < 2500 || overlapMs * 4 > voiced)
                         throw new VoiceQualityException("插话后缺少足够连续、清晰的人声。");
                 }
-                var enrolled = repository.FindEnrolledEmbedding(hash, selected.UsedRanges, ModelManifest.Version, PreprocessingVersion);
+                var enrolled = request.ClusteringOnly ? null
+                    : repository.FindEnrolledEmbedding(hash, selected.UsedRanges, ModelManifest.Version, PreprocessingVersion);
                 vector = enrolled ?? extractor!.Extract(selected.Samples);
             }
             catch (VoiceQualityException)
             {
                 // The same audio and ranges will fail the same quality check on later runs.
             }
-            results.Add(new(request.SpeakerScopeKey, request.ChunkId, vector));
+            results.Add(new(request.SpeakerScopeKey, request.ChunkId, vector) { ClusteringOnly = request.ClusteringOnly });
         }
         return results;
     }, ct);

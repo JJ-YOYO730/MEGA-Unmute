@@ -14,6 +14,7 @@ public partial class MainWindow
     private bool _calendarWebOpened;
     private bool _calendarWebDirty;
     private bool _calendarWebSaving;
+    private string? _settingsConnectionActivity;
     internal WebSurface? SettingsSurface => _settingsSurface;
     internal Func<bool>? ConfirmDiscardSettingsForCheck { get; set; }
 
@@ -23,6 +24,7 @@ public partial class MainWindow
         {
             var surface = new WebSurface(SettingsWebHost, System.IO.Path.Combine(_services.Paths.CacheDirectory, "web-ui"), "settings.html", HandleSettingsMessageAsync);
             _settingsSurface = surface;
+            SettingsWebHost.IsVisibleChanged += (_, _) => { if (_settingsConnectionActivity is not null) UpdateStatusVisibility(); };
             surface.PageReady += (_, _) =>
             {
                 _calendarWebOpened = _calendarWebDirty = false;
@@ -99,6 +101,21 @@ public partial class MainWindow
             var action = args.GetString() ?? "";
             await Dispatcher.Yield(DispatcherPriority.Background);
             if (!SettingsWebHost.IsVisible) return null;
+            if (action is "test" or "test-speech")
+            {
+                if (_settingsConnectionActivity is not null) return null;
+                var speech = action == "test-speech";
+                _settingsConnectionActivity = speech ? "正在测试语音转写服务连接…" : "正在测试纪要文字服务连接…";
+                DismissStatus();
+                try
+                {
+                    var result = await Settings.TestServiceConnectionAsync(speech);
+                    if (SettingsWebHost.IsVisible)
+                        SetStatus(result.Message, result.Success ? StatusTone.Success : StatusTone.Error);
+                    return Settings.ReadWebForm();
+                }
+                finally { _settingsConnectionActivity = null; UpdateStatusVisibility(); }
+            }
             await RunAsync(() => Settings.RunWebActionAsync(action));
             return Settings.ReadWebForm();
         }

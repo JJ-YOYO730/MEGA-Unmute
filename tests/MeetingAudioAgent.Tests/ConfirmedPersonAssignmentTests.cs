@@ -11,6 +11,102 @@ namespace MeetingAudioAgent.Tests;
 public sealed partial class ConfirmedPersonAssignmentTests
 {
     [Fact]
+    public async Task Manual_confirmation_propagates_in_this_meeting_before_other_meetings_can_run()
+    {
+        await using var fixture = new Fixture(isVoiceWorkIdle: () => false);
+        var person = Guid.NewGuid();
+        var anchor = fixture.Line(fixture.AddChunk(0, fingerprinted: true), 0, 0, 3000);
+        var strong = fixture.Line(fixture.AddChunk(1, fingerprinted: true), 0, 0, 3000);
+        var medium = fixture.Line(fixture.AddChunk(2, fingerprinted: true), 0, 0, 3000);
+        var otherMeeting = fixture.Line(fixture.AddOtherMeetingChunk(), 0, 0, 3000);
+        fixture.Store.SaveUtterances([anchor, strong, medium, otherMeeting]);
+        var changed = new List<Guid?>();
+        fixture.Engine.VoiceAdvisoriesChanged += (_, args) => changed.Add(args.RecordingId);
+        IReadOnlyList<VoiceScopeEmbedding>? inputs = null;
+        fixture.Voice.MeetingMatch = scopes =>
+        {
+            inputs = scopes;
+            var confirmed = scopes.SingleOrDefault(scope => scope.IsConfirmedMeetingAnchor)?.ConfirmedPersonId;
+            return scopes.Select(scope =>
+            {
+                var match = scope.ChunkId == strong.ChunkId ? new VoiceMatchResult(confirmed, .72f, .42f, "fixture")
+                    : new VoiceMatchResult(null, .59f, .42f, "fixture")
+                        { AdvisoryPersonId = scope.ChunkId == medium.ChunkId ? confirmed : null };
+                return new VoiceClusterMatch(scope.SpeakerScopeKey, scope.SpeakerScopeKey, match);
+            }).ToArray();
+        };
+
+        await fixture.Engine.ConfirmPersonAssignmentAsync(fixture.RecordingId, [anchor.Id], person, true, learnVoice: false);
+
+        Assert.NotNull(inputs);
+        Assert.Equal(person, Assert.Single(inputs, scope => scope.IsConfirmedMeetingAnchor).ConfirmedPersonId);
+        var assigned = fixture.Store.GetUtterances(fixture.RecordingId).ToDictionary(line => line.Id);
+        Assert.Equal(person, assigned[anchor.Id].ManualPersonId);
+        Assert.Equal(person, assigned[strong.Id].SuggestedPersonId);
+        Assert.Equal(person, assigned[medium.Id].AdvisoryPersonId);
+        Assert.Null(assigned[medium.Id].PersonId);
+        Assert.Null(Assert.Single(fixture.Store.GetUtterances(otherMeeting.RecordingId)).PersonId);
+        Assert.Contains(fixture.RecordingId, changed);
+        Assert.Empty(fixture.Voice.Enrollments);
+    }
+
+    [Fact]
+    public async Task Explicitly_cleared_audio_in_the_same_provider_scope_cannot_anchor_a_person()
+    {
+        await using var fixture = new Fixture(isVoiceWorkIdle: () => false);
+        var chunk = fixture.AddChunk(0, fingerprinted: true);
+        var confirmed = fixture.Line(chunk, 0, 0, 3000);
+        var cleared = fixture.Line(chunk, 1, 4000, 7000) with
+        {
+            IdentitySource = IdentitySource.Manual, ExplicitlyClearedIdentity = true
+        };
+        fixture.Store.SaveUtterances([confirmed, cleared]);
+        IReadOnlyList<VoiceScopeEmbedding>? inputs = null;
+        fixture.Voice.MeetingMatch = scopes =>
+        {
+            inputs = scopes;
+            return scopes.Select(scope => new VoiceClusterMatch(scope.SpeakerScopeKey, scope.SpeakerScopeKey,
+                new(null, null, null, "fixture"))).ToArray();
+        };
+
+        await fixture.Engine.ConfirmPersonAssignmentAsync(fixture.RecordingId, [confirmed.Id], Guid.NewGuid(), true, learnVoice: false);
+
+        var vector = Assert.Single(Assert.IsAssignableFrom<IReadOnlyList<VoiceScopeEmbedding>>(inputs));
+        Assert.NotNull(vector.Embedding);
+        Assert.False(vector.IsConfirmedMeetingAnchor);
+    }
+
+    [Fact]
+    public async Task Short_voice_is_a_clustering_input_and_still_cannot_enroll_or_anchor()
+    {
+        await using var fixture = new Fixture(isVoiceWorkIdle: () => false);
+        var person = Guid.NewGuid();
+        var shortLine = fixture.Line(fixture.AddChunk(0, fingerprinted: true), 0, 0, 1200);
+        var tooShort = fixture.Line(fixture.AddChunk(1, fingerprinted: true), 0, 0, 1199);
+        fixture.Store.SaveUtterances([shortLine, tooShort]);
+        IReadOnlyList<VoiceScopeEmbedding>? inputs = null;
+        fixture.Voice.MeetingMatch = scopes =>
+        {
+            inputs = scopes;
+            return scopes.Select(scope => new VoiceClusterMatch(scope.SpeakerScopeKey, scope.SpeakerScopeKey,
+                new(null, null, null, "fixture"))).ToArray();
+        };
+
+        var result = await fixture.Engine.ConfirmPersonAssignmentAsync(fixture.RecordingId, [shortLine.Id], person, true);
+
+        Assert.Equal(0, result.SampleCount);
+        Assert.Empty(fixture.Voice.Enrollments);
+        var request = Assert.Single(fixture.Voice.ExtractionRequests);
+        Assert.Equal(shortLine.ChunkId, request.ChunkId);
+        Assert.True(request.ClusteringOnly);
+        Assert.NotNull(inputs);
+        var usable = Assert.Single(inputs, scope => scope.Embedding is not null);
+        Assert.True(usable.ClusteringOnly);
+        Assert.False(usable.IsConfirmedMeetingAnchor);
+        Assert.Equal(person, fixture.Store.GetUtterances(fixture.RecordingId).Single(line => line.Id == shortLine.Id).ManualPersonId);
+    }
+
+    [Fact]
     public async Task AStaleIdentityRecommendationCannotOverwriteAConfirmationOrAnExplicitClear()
     {
         await using var fixture = new Fixture();
@@ -253,12 +349,19 @@ public sealed partial class ConfirmedPersonAssignmentTests
         var first = fixture.AddChunk(0, fingerprinted: true);
         var lines = Enumerable.Range(0, 6).Select(index =>
             fixture.Line(fixture.AddChunk(index + 1, fingerprinted: true), 0, 1000, 8500)).ToArray();
-        var representative = fixture.Line(first, 0, 0, 7400) with { MeetingSpeakerKey = "fixture-group" };
-        var continued = lines[^1] with { MeetingSpeakerKey = "fixture-group" };
+        var representative = fixture.Line(first, 0, 0, 7400) with { MeetingSpeakerKey = "meeting:fixture-group" };
+        var continued = lines[^1] with { MeetingSpeakerKey = "meeting:fixture-group" };
         var manuallyCleared = fixture.Line(first, 1, 8000, 14000) with { RawSpeakerId = "cleared", ExplicitlyClearedIdentity = true };
         var history = fixture.Line(fixture.AddOtherMeetingChunk(), 0, 1000, 6500);
         fixture.SeedCachedEmbedding(fixture.Store.GetChunks(history.RecordingId).Single(), history);
         fixture.Store.SaveUtterances([representative, continued, manuallyCleared, history, .. lines[..^1]]);
+        fixture.Voice.MeetingMatch = scopes => scopes.Select(scope =>
+        {
+            var group = scope.ChunkId == continued.ChunkId || scope.ChunkId == first.Id && scope.SpeakerScopeKey.EndsWith(":0")
+                ? "fixture-group" : scope.SpeakerScopeKey;
+            return new VoiceClusterMatch(scope.SpeakerScopeKey, group,
+                new(scope.ChunkId == history.ChunkId ? person : null, .95f, .45f, "fixture"));
+        }).ToArray();
 
         var cards = fixture.Engine.GetSpeakerReviewCards(fixture.RecordingId);
         Assert.Equal(5, cards.Count);
@@ -273,7 +376,7 @@ public sealed partial class ConfirmedPersonAssignmentTests
         Assert.True(fixture.Store.GetUtterances(fixture.RecordingId).Single(line => line.Id == continued.Id).VoiceEnrollmentSuppressed);
         await fixture.Engine.HistoricalVoiceWork.WaitAsync(TimeSpan.FromSeconds(10));
         Assert.Equal(person, Assert.Single(fixture.Store.GetUtterances(history.RecordingId)).SuggestedPersonId);
-        Assert.All(fixture.Store.GetUtterances(fixture.RecordingId).Where(line => line.MeetingSpeakerKey == "fixture-group"),
+        Assert.All(fixture.Store.GetUtterances(fixture.RecordingId).Where(line => line.MeetingSpeakerKey == "meeting:fixture-group"),
             line => { Assert.Equal(person, line.ManualPersonId); Assert.True(line.IsLocked); });
         Assert.Null(fixture.Store.GetUtterances(fixture.RecordingId).Single(line => line.Id == manuallyCleared.Id).PersonId);
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -371,7 +474,7 @@ public sealed partial class ConfirmedPersonAssignmentTests
         Volatile.Write(ref idle, 1);
         await fixture.Engine.HistoricalVoiceWork.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Equal(person, Assert.Single(fixture.Store.GetUtterances(targetChunk.RecordingId)).PersonId);
-        Assert.Empty(fixture.Voice.ExtractionChecks);
+        Assert.Equal(known.Id, Assert.Single(fixture.Voice.ExtractionChecks));
         Assert.Empty(fixture.Store.GetAttempts());
     }
 
@@ -606,6 +709,7 @@ public sealed partial class ConfirmedPersonAssignmentTests
         public Guid? FailRemovalOnce { get; set; }
         public bool PersistRegistrations { get; set; }
         public Guid? Advisory { get; set; }
+        public Func<IReadOnlyList<VoiceScopeEmbedding>, IReadOnlyList<VoiceClusterMatch>>? MeetingMatch { get; set; }
         public Dictionary<string, Guid> IndependentMatches { get; } = [];
         public string EmbeddingVersion => "fixture";
 
@@ -663,6 +767,7 @@ public sealed partial class ConfirmedPersonAssignmentTests
         }
         public Task<IReadOnlyList<VoiceClusterMatch>> MatchCachedMeetingAsync(IReadOnlyList<VoiceScopeEmbedding> scopes, CancellationToken ct = default)
         {
+            if (MeetingMatch is { } matchMeeting) return Task.FromResult(matchMeeting(scopes));
             return Task.FromResult<IReadOnlyList<VoiceClusterMatch>>(scopes.Select(scope =>
             {
                 var anchor = scopes[0].SpeakerScopeKey;

@@ -58,7 +58,7 @@ internal static class AssistantViewSmokeChecks
         Require(ContainsText(view.AnswerEvidence, "目前没有决定实施"), "问会议没有返回指向原话的结论证据。");
         var source = Descendants(view.AnswerEvidence).OfType<Button>().First(button => Equals(button.Content, "查看原话"));
         await ClickAsync(source, view);
-        Require(window.Pages.SelectedIndex == (int)AppPage.Transcript && window.NavAssistant.IsChecked == true
+        Require(window.Pages.SelectedIndex == (int)AppPage.Transcript && window.NavRecordings.IsChecked == true
             && window.Detail.Sentences.SelectedItem is UtteranceRow row && row.Model.Id == utterance,
             "点击原话没有定位到该会同一条有效转写。");
         var speaker = "person:" + selfPersonId.ToString("N");

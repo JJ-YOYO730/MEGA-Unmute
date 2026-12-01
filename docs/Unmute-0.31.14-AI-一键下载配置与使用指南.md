@@ -1,6 +1,6 @@
-# Unmute 0.31.13 下载、配置与使用全指南（AI 一步到位版）
+# Unmute 0.31.14 下载、配置与使用全指南（AI 一步到位版）
 
-> **适用对象**：Windows 10 / 11 x64 上的 **Unmute `0.31.13` 标准正式版**（支持安装版与便携版）。  
+> **适用对象**：Windows 10 / 11 x64 上的 **Unmute `0.31.14` 标准正式版**（支持安装版与便携版）。  
 > **用法**：将本文件直接发给具备本机操作能力的 AI（如 Antigravity、Codex、Claude Code、Cursor 等），并附上【直接复制给 AI 的启动指令】；也可以由用户本人按步骤手动完成。
 
 ---
@@ -9,7 +9,7 @@
 
 把下面这段话连同本指南一起发给 AI 即可开始：
 
-> 请完整阅读本指南，在我当前的 Windows 用户下，一步到位完成 **Unmute `0.31.13`** 的下载、校验、安装（或升级）、配置与验收：
+> 请完整阅读本指南，在我当前的 Windows 用户下，一步到位完成 **Unmute `0.31.14`** 的下载、校验、安装（或升级）、配置与验收：
 > 1. 先运行第 3.2 节只读脚本，核对本机是否已有旧版、运行状态、数据目录与待处理队列；确认安全后再按第 3.3 节下载、校验 SHA-256 并安装。
 > 2. 所有非敏感默认项按第 2 节「推荐配置矩阵」直接落地，无需逐项追问；已有可用配置时优先沿用。
 > 3. 涉及网页登录、扫码、短信验证码、实名认证、服务开通、计费确认，以及填写任何 **API Key / CalDAV 授权码** 时，必须暂停并交给我本人操作；只告诉我「在哪个页面 → 点哪个按钮 → 填到哪里 → 看到什么后回复什么」。期间不要截图、不要读取密码框或剪贴板、不要把任何密钥写入命令行/日志/聊天。
@@ -54,20 +54,20 @@ AI 在执行全流程时必须遵守以下 5 条规则：
 
 ## 3. 下载、校验与安装（含 AI 一键脚本）
 
-### 3.1 官方公开下载地址与校验值（`0.31.13`）
+### 3.1 官方公开下载地址与校验值（`0.31.14`）
 
-- **主发布页（推荐）**：https://github.com/JJ-YOYO730/MEGA-Unmute/releases/tag/v0.31.13
-- **备用下载站（同一套包）**：https://github.com/JJ-YOYO730/unmute-downloads/releases/tag/v0.31.13
+- **主发布页（推荐）**：https://github.com/JJ-YOYO730/MEGA-Unmute/releases/tag/v0.31.14
+- **备用下载站（同一套包）**：https://github.com/JJ-YOYO730/unmute-downloads/releases/tag/v0.31.14
 
 | 文件名 | 用途 | 字节数 | SHA-256 |
 | --- | --- | ---: | --- |
-| `Unmute-0.31.13-win-x64-Setup.exe` | Windows 安装版（推荐） | `118727307` | `e403e1c12e3a86934246838c04c3ba03af689225defcce89b99895ab13de9905` |
-| `Unmute-0.31.13-win-x64-portable.zip` | 免安装便携版 | `151056723` | `c3ad12b17e20389ef3150043dda0f096d39e1e2fdab416b3b52517d47b0f8914` |
-| `SHA256SUMS.txt` | 官方哈希清单 | `376` | `2d6a8a386d06a9d07866d99cbff027ae5d1ca62712b9d2154b6c37c7c87f74b7` |
+| `Unmute-0.31.14-win-x64-Setup.exe` | Windows 安装版（推荐） | `118746668` | `de8b4870e48d58f0a2faf4847c1efc7131c2758d50c8bb022866dda4cc6a73b9` |
+| `Unmute-0.31.14-win-x64-portable.zip` | 免安装便携版 | `151092932` | `a1060a9ef2d171701c0554b86c5caf8523133e1682275915f8b2222c9c7e52c6` |
+| `SHA256SUMS.txt` | 官方哈希清单 | `376` | `参见 Release 中 SHA256SUMS.txt` |
 
 直链地址：
-- 安装版：`https://github.com/JJ-YOYO730/MEGA-Unmute/releases/download/v0.31.13/Unmute-0.31.13-win-x64-Setup.exe`
-- 便携版：`https://github.com/JJ-YOYO730/MEGA-Unmute/releases/download/v0.31.13/Unmute-0.31.13-win-x64-portable.zip`
+- 安装版：`https://github.com/JJ-YOYO730/MEGA-Unmute/releases/download/v0.31.14/Unmute-0.31.14-win-x64-Setup.exe`
+- 便携版：`https://github.com/JJ-YOYO730/MEGA-Unmute/releases/download/v0.31.14/Unmute-0.31.14-win-x64-portable.zip`
 
 ### 3.2 第一步：检查本机现有环境（只读）
 
@@ -93,7 +93,7 @@ $dataDir = Join-Path $env:LOCALAPPDATA 'MeetingAudioAgent'
 } | Format-List
 ```
 
-- 若 `ExeFileVersion` 已是 `0.31.13.0`（或 `0.31.13`）：无需重复安装，直接跳到第 4 节。
+- 若 `ExeFileVersion` 已是 `0.31.14.0`（或 `0.31.14`）：无需重复安装，直接跳到第 4 节。
 - 若存在旧版本且正在运行：先请用户从系统托盘右键「退出」Unmute（或确认没有正在录音/转写后再安全退出），**切勿在录音进行中强杀进程**。升级前建议顺手备份 `%LOCALAPPDATA%\MeetingAudioAgent\meeting_audio.db` 与 `settings.json`。
 
 ### 3.3 第二步：下载、校验并安装
@@ -102,13 +102,13 @@ $dataDir = Join-Path $env:LOCALAPPDATA 'MeetingAudioAgent'
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$downloadDir = Join-Path $env:TEMP 'unmute-0.31.13-setup'
+$downloadDir = Join-Path $env:TEMP 'unmute-0.31.14-setup'
 New-Item -ItemType Directory -Path $downloadDir -Force | Out-Null
 
-$url = 'https://github.com/JJ-YOYO730/MEGA-Unmute/releases/download/v0.31.13/Unmute-0.31.13-win-x64-Setup.exe'
-$setupExe = Join-Path $downloadDir 'Unmute-0.31.13-win-x64-Setup.exe'
-$expectedBytes = 118727307
-$expectedSha256 = 'E403E1C12E3A86934246838C04C3BA03AF689225DEFCCE89B99895AB13DE9905'
+$url = 'https://github.com/JJ-YOYO730/MEGA-Unmute/releases/download/v0.31.14/Unmute-0.31.14-win-x64-Setup.exe'
+$setupExe = Join-Path $downloadDir 'Unmute-0.31.14-win-x64-Setup.exe'
+$expectedBytes = 118746668
+$expectedSha256 = 'DE8B4870E48D58F0A2FAF4847C1EFC7131C2758D50C8BB022866DDA4CC6A73B9'
 
 curl.exe -fL --retry 3 --retry-delay 2 -o $setupExe $url
 $file = Get-Item -LiteralPath $setupExe
@@ -135,14 +135,14 @@ $installedExe = Join-Path $env:LOCALAPPDATA 'Programs\MeetingAudioAgent\MeetingA
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$downloadDir = Join-Path $env:TEMP 'unmute-0.31.13-portable'
-$targetDir = Join-Path $env:LOCALAPPDATA 'Programs\Unmute-Portable-0.31.13'
+$downloadDir = Join-Path $env:TEMP 'unmute-0.31.14-portable'
+$targetDir = Join-Path $env:LOCALAPPDATA 'Programs\Unmute-Portable-0.31.14'
 New-Item -ItemType Directory -Path $downloadDir -Force | Out-Null
 
-$url = 'https://github.com/JJ-YOYO730/MEGA-Unmute/releases/download/v0.31.13/Unmute-0.31.13-win-x64-portable.zip'
-$zipPath = Join-Path $downloadDir 'Unmute-0.31.13-win-x64-portable.zip'
-$expectedBytes = 151056723
-$expectedSha256 = 'C3AD12B17E20389EF3150043DDA0F096D39E1E2FDAB416B3B52517D47B0F8914'
+$url = 'https://github.com/JJ-YOYO730/MEGA-Unmute/releases/download/v0.31.14/Unmute-0.31.14-win-x64-portable.zip'
+$zipPath = Join-Path $downloadDir 'Unmute-0.31.14-win-x64-portable.zip'
+$expectedBytes = 151092932
+$expectedSha256 = 'A1060A9EF2D171701C0554B86C5CAF8523133E1682275915F8B2222C9C7E52C6'
 
 curl.exe -fL --retry 3 --retry-delay 2 -o $zipPath $url
 $file = Get-Item -LiteralPath $zipPath
@@ -331,7 +331,7 @@ AI 按以下 3 步引导用户（每次只交代当前一步；用户登录/实�
 2. **整理纪要**：打开该样例对应的会议页面，点击 **「整理会议」**（如使用已有数据目录且里面存有真实人物库，先提醒用户整理请求可能带上人物姓名与别名）。
 3. **核对归档文件**：
    - 在界面中核对「结论与决定」「行动项」「讨论要点」是否与原话一致、原话证据能否定位试听。
-   - 打开归档目录验证文件已生成，且文件名符合 `0.31.13` 规范：`YYYYMMDD-HHmm_<时长>_<标题>.html`（与同名 `.txt`），例如 `20261130-1500_2m_本地配置测试.html`。
+   - 打开归档目录验证文件已生成，且文件名符合 `0.31.14` 规范：`YYYYMMDD-HHmm_<时长>_<标题>.html`（与同名 `.txt`），例如 `20261130-1500_2m_本地配置测试.html`。
      - 内置录音归档路径：`<归档文件夹>\转写与纪要\会议纪要\`
      - 外部导入录音归档路径：`<默认导出文件夹>\会议纪要\`
 4. **清理测试目录 & 按需开启自动化**：
@@ -343,7 +343,7 @@ AI 按以下 3 步引导用户（每次只交代当前一步；用户登录/实�
 
 ---
 
-## 9. 日常使用速查手册（Unmute 0.31.13）
+## 9. 日常使用速查手册（Unmute 0.31.14）
 
 ### 9.1 常用快捷键
 | 快捷键 | 功能 |
@@ -357,7 +357,7 @@ AI 按以下 3 步引导用户（每次只交代当前一步；用户登录/实�
 
 ### 9.2 核心高频功能用法
 - **多段录音手动合并（0.31 新增）**：同一场会议中途断录或分了两段时，在「全部录音」勾选 2 条及以上录音，点击底部合并操作即可按时间排序合并为一场会议，并自动复用已有转写，无需重复花钱重转。
-- **卡住/部分失败的补救（0.31.13 新增）**：
+- **卡住/部分失败的补救（0.31.14 新增）**：
   - 静音/无词收尾分片（`ASR_RESPONSE_HAVE_NO_WORDS`）现已自动容错，不再卡死整场会议。
   - 若个别分片因网络波动失败，在「全部录音」多选栏、单行「⋯」菜单或「今日概览」异常条直接点 **「重试失败片段」**（只补跑失败分片，复用已成功部分）。
   - 若需整场推倒重来，可在「全部录音」单行菜单点 **「重新转写」**。
@@ -389,8 +389,8 @@ AI 按以下 3 步引导用户（每次只交代当前一步；用户登录/实�
 AI 完成全部可独立步骤（或完成验收）后，按如下结构如实回报；**严禁**将「已填地址」「已测试连接」虚报为「样例已跑通」，**严禁**在回报中出现任何完整或部分密钥：
 
 ```text
-【Unmute 0.31.13 配置与验收回报】
-1. 版本与安装：0.31.13 / 安装版（或便携版） / 实际 EXE 路径
+【Unmute 0.31.14 配置与验收回报】
+1. 版本与安装：0.31.14 / 安装版（或便携版） / 实际 EXE 路径
 2. 核心目录：
    - 本机数据目录：
    - 录音归档目录：

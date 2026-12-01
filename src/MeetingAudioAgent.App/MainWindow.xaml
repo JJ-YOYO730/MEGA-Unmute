@@ -345,6 +345,7 @@
                 </TabItem>
             </presentation:NavigationPages></DockPanel>
             <Popup x:Name="StatusPopup" Placement="Custom" PlacementTarget="{Binding ElementName=Pages}" AllowsTransparency="True" StaysOpen="True">
+            <Grid>
             <Border x:Name="StatusPanel" MaxWidth="540" Margin="12,4,12,16" Visibility="Collapsed" IsHitTestVisible="False"
                     BorderBrush="{DynamicResource Brush.Shell.Separator}" BorderThickness="1" CornerRadius="12"
                     Padding="12,8" Background="{DynamicResource Brush.Surface}" TextElement.FontFamily="{StaticResource FontFamily.Shell}">
@@ -371,6 +372,7 @@
                     </StackPanel>
                 </Grid>
             </Border>
+            </Grid>
             </Popup>
         </Grid>
     </Grid>

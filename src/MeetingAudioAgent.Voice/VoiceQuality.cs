@@ -13,6 +13,12 @@ public static class VoiceQuality
     public const int SampleRate = 16000;
     public const int MaximumSeconds = VoiceMatchRequest.MaximumScoredVoiceMs / 1000;
     public static SelectedVoice Select(short[] pcm, IReadOnlyList<TimeRange> ranges, int minimumDurationMs = 3000)
+        => Select(pcm, ranges, minimumDurationMs, minimumContinuousMs: 1500);
+
+    public static SelectedVoice SelectForMeetingCluster(short[] pcm, IReadOnlyList<TimeRange> ranges)
+        => Select(pcm, ranges, VoiceMatchRequest.MinimumClusteringMs, VoiceMatchRequest.MinimumClusteringMs);
+
+    private static SelectedVoice Select(short[] pcm, IReadOnlyList<TimeRange> ranges, int minimumDurationMs, int minimumContinuousMs)
     {
         if (ranges.Count is 0 or > 256) throw new VoiceQualityException("需要选择明确的单人声音区间（最多256段）。");
         var ordered = ranges.OrderBy(x => x.StartMs).ToArray();
@@ -34,7 +40,7 @@ public static class VoiceQuality
             selected.AddRange(pcm.AsSpan(start,count).ToArray());
             used.Add(new(r.StartMs,start * 1000L / SampleRate + count * 1000L / SampleRate));
         }
-        if (selected.Count < SampleRate * minimumDurationMs / 1000 || !used.Any(range => range.EndMs - range.StartMs >= 1500))
+        if (selected.Count < SampleRate * minimumDurationMs / 1000 || !used.Any(range => range.EndMs - range.StartMs >= minimumContinuousMs))
             throw new VoiceQualityException(FormattableString.Invariant($"清晰声音总时长至少需要 {minimumDurationMs / 1000d:0.#} 秒。"));
         var array = selected.ToArray(); var waveform = array.Select(x => x/32768f).ToArray();
         double sum = 0; var clipped = 0; var activeFrames = 0; var crossings = 0;
@@ -69,7 +75,7 @@ public static class VoiceQuality
             cursor = end;
         }
         var rms = Math.Sqrt(sum/waveform.Length);
-        if (rms < .005 || longestActiveMs < 1500) throw new VoiceQualityException("有效有声区间不足或音量过低，请选择清晰的单人发言。");
+        if (rms < .005 || longestActiveMs < minimumContinuousMs) throw new VoiceQualityException("有效有声区间不足或音量过低，请选择清晰的单人发言。");
         if (clipped/(double)array.Length > .05) throw new VoiceQualityException("声音削波过多，请换用未失真的单人发言。");
         if (crossings/(double)array.Length > .48) throw new VoiceQualityException("声音高频噪声过多，请换用清晰的单人发言。");
         return new(array,waveform,used,rms,activeFrames*20,clipped/(double)array.Length);

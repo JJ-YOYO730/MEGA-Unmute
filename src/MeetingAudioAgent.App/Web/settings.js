@@ -20,7 +20,8 @@
     </label></div>`;
   const buttons = (...items) => `<div class="settings-buttons">${items.join('')}</div>`;
   const service = (title, action, contents) => `<section class="card service-card">
-    <div class="service-head"><h3>${title}</h3>${button(action, '测试连接')}</div>${contents}</section>`;
+    <div class="service-head"><h3>${title}</h3>${button(action, '测试连接')}</div>
+    <p class="connection-status" id="${action}-status" role="status"></p>${contents}</section>`;
   const inputFolders = '<div class="settings-field" id="folderGroup" tabindex="-1" role="group" aria-labelledby="folderTitle">' +
     '<div class="service-head"><h3 id="folderTitle">录音文件夹</h3>' + button('input-folder', '添加文件夹') + '</div>' +
     '<ul id="folderList"></ul><p id="folderEmpty">尚未添加录音文件夹。</p><input id="InputDirectories" type="hidden"></div>';
@@ -121,6 +122,7 @@
   let flags = {};
   let editRevision = 0;
   let actionActive = false;
+  let testingAction = null;
   let activeGroup = 'recording';
   const calendar = createCalendarSettings(calendarPanel, renderSaveBar);
 
@@ -211,7 +213,12 @@
     $('#folderGroup').setAttribute('aria-invalid', String(flags.invalid === 'InputDirectories'));
     for (const [id, action, hint] of connectionServices) {
       const button = $(`[data-action="${action}"]`);
-      const description = [flags[id].label, button.disabled && hint].filter(Boolean).join('。');
+      const testing = testingAction === action;
+      const result = flags[id] || {};
+      const message = document.getElementById(action + '-status');
+      message.textContent = testing ? '正在测试连接…' : result.detail || result.label || '';
+      message.dataset.tone = testing ? '' : result.tone || '';
+      const description = [message.textContent, !testing && button.disabled && hint].filter(Boolean).join('。');
       button.closest('.service-head').title = description;
       button.setAttribute('aria-description', description);
     }
@@ -299,28 +306,22 @@
       return;
     }
     if (actionActive || !bridge.available) return;
+    const connection = connectionServices.find(([, testAction]) => testAction === action);
+    const testButton = connection && $(`[data-action="${action}"]`);
+    if (testButton) { testingAction = action; testButton.textContent = '正在测试…'; }
     actionActive = true;
     updateFlags(flags);
     let state;
-    const connection = connectionServices.find(([, testAction]) => testAction === action);
-    const testButton = connection && $(`[data-action="${action}"]`);
     try {
       await Promise.all(pending.values());
-      if (testButton) testButton.textContent = '正在测试…';
       state = await bridge.call('action', action);
       if (!state) return;
-      if (connection) {
-        const result = state.flags[connection[0]];
-        const validationFailed = action === 'test' && state.flags.invalid;
-        toast(validationFailed ? state.notice : result.detail || result.label.split(' · ')[0],
-          null, validationFailed || result.tone === 'error' ? 'error' : undefined);
-      }
       if (['save', 'cancel', 'install', 'clear-asr-key'].includes(action) && state.notice)
         toast(state.notice, null, state.flags.invalid ? 'error' : undefined);
     } catch (error) {
       toast(error.message, null, 'error');
     } finally {
-      if (testButton) testButton.textContent = '测试连接';
+      if (testButton) { testingAction = null; testButton.textContent = '测试连接'; }
       actionActive = false;
       if (state) applyState(state);
       else updateFlags(flags);

@@ -14,6 +14,9 @@
 .settings-panel .service-card { border: 1px solid var(--sep); border-radius: var(--r-card); padding: 16px; }
 .service-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .settings-panel .service-head h3 { margin: 0; font-size: 17px; font-weight: 600; }
+.settings-panel .connection-status { margin: 4px 0 0; color: var(--ink-3); font-size: 13px; overflow-wrap: anywhere; }
+.connection-status[data-tone="ok"] { color: var(--success-ink); }
+.connection-status[data-tone="error"] { color: var(--error-ink); }
 .settings-panel .btn.text { color: var(--link); }
 .settings-panel .btn.text:hover { background: var(--fill); }
 #folderList { list-style: none; }

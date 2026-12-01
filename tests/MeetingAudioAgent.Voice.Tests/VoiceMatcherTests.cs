@@ -125,4 +125,148 @@ public class VoiceMatcherTests
     }
 
     private static float[] AtCosine(float score) => [score, MathF.Sqrt(1 - score * score)];
+
+    private static VoiceScopeEmbedding Turn(string key, double degrees) =>
+        new(key, Guid.NewGuid(), [(float)Math.Cos(degrees * Math.PI / 180), (float)Math.Sin(degrees * Math.PI / 180)]);
+
+    [Theory]
+    [InlineData(-29, 0, 24)] // The far pair is below the old complete-link threshold.
+    [InlineData(-8, 8, 51)] // The singleton only clears the frozen seed's centroid threshold.
+    public void Consistent_drift_groups_deterministically_across_orderings(int a, int b, int c)
+    {
+        var scopes = new[] { Turn("a", a), Turn("b", b), Turn("c", c) };
+        foreach (var order in new[] { scopes, [scopes[2], scopes[0], scopes[1]], scopes.Reverse().ToArray() })
+        {
+            var matches = VoiceMatcher.MatchMeeting(order, [], "m", "p");
+            Assert.Equal(order.Select(scope => scope.SpeakerScopeKey), matches.Select(match => match.SpeakerScopeKey));
+            Assert.Single(matches.Select(match => match.ClusterKey).Distinct());
+            Assert.All(matches, match => Assert.Equal("a", match.ClusterKey));
+        }
+    }
+
+    [Fact]
+    public void Two_full_scopes_still_group_at_the_previous_meeting_threshold()
+    {
+        var first = Turn("a", 0);
+        var second = Turn("b", 0) with { Embedding = AtCosine(.68f) };
+        var results = VoiceMatcher.MatchMeeting([first, second], [], "m", "p");
+        Assert.Equal(results[0].ClusterKey, results[1].ClusterKey);
+        Assert.Equal("b", VoiceMatcher.MatchMeeting([first, second with { Embedding = AtCosine(.64f) }],
+            [], "m", "p")[1].ClusterKey);
+    }
+
+    [Fact]
+    public void Singleton_between_two_strong_groups_stays_separate_and_cannot_bridge_them()
+    {
+        var scopes = new[] { Turn("a", -45), Turn("b", -45), Turn("c", 45), Turn("d", 45), Turn("z", 0) };
+        var result = VoiceMatcher.MatchMeeting(scopes, [], "m", "p");
+        Assert.Equal(new[] { "a", "a", "c", "c", "z" }, result.Select(match => match.ClusterKey));
+    }
+
+    [Fact]
+    public void Confirmed_conflicts_and_blocked_scopes_stay_separate_through_multiway_merges()
+    {
+        var same = Guid.NewGuid();
+        VoiceScopeEmbedding[] scopes = [Turn("a", 0) with { ChunkId = same, ConfirmedPersonId = Guid.NewGuid() },
+            Turn("b", 0), Turn("c", 0) with { ChunkId = same }, Turn("d", 0) with { ConfirmedPersonId = Guid.NewGuid() },
+            Turn("e", 0) with { CanCluster = false }];
+        var result = VoiceMatcher.MatchMeeting(scopes, [], "m", "p");
+        Assert.NotEqual(result[0].ClusterKey, result[2].ClusterKey);
+        Assert.NotEqual(result[0].ClusterKey, result[3].ClusterKey);
+        Assert.Equal("e", result[4].ClusterKey);
+    }
+
+    [Fact]
+    public void Short_turns_only_follow_strong_seeds_without_changing_full_profile_scores()
+    {
+        var person = Guid.NewGuid();
+        var full = new[] { Turn("a", 0), Turn("b", 10) };
+        VoiceVector[] references = [new(person, "m", "p", Turn("sample", 35).Embedding!)];
+        var strict = VoiceMatcher.MatchMeeting(full, references, "m", "p");
+        var shortTurn = Turn("z", -15) with { ClusteringOnly = true, MicrophoneSelfPersonId = person };
+        var matches = VoiceMatcher.MatchMeeting([..full, shortTurn], references, "m", "p");
+        Assert.Equal(matches[0].ClusterKey, matches[2].ClusterKey);
+        Assert.Equal(strict[0].Match.BestScore, matches[0].Match.BestScore);
+        Assert.Null(matches[2].MicrophoneScopeMatch);
+        var standalone = VoiceMatcher.MatchMeeting([full[0], shortTurn], references, "m", "p")[1];
+        Assert.Equal("z", standalone.ClusterKey);
+        Assert.Null(standalone.Match.PersonId);
+        Assert.Null(standalone.Match.AdvisoryPersonId);
+        Assert.Equal("z", VoiceMatcher.MatchMeeting([..full, shortTurn with { Embedding = AtCosine(.66f) }],
+            references, "m", "p")[2].ClusterKey);
+    }
+
+    [Theory]
+    [InlineData(.76f, true, false)]
+    [InlineData(.60f, false, true)]
+    [InlineData(.52f, false, false)]
+    public void Genuine_meeting_anchor_can_name_or_suggest_without_an_enrolled_profile(float cosine, bool automatic, bool advisory)
+    {
+        var person = Guid.NewGuid();
+        var anchor = Turn("a", 0) with { IsConfirmedMeetingAnchor = true, ConfirmedPersonId = person };
+        var target = Turn("b", 0) with { Embedding = AtCosine(cosine) };
+        var match = VoiceMatcher.MatchMeeting([anchor, target], [], "m", "p")[1].Match;
+        Assert.Equal(automatic ? person : (Guid?)null, match.PersonId);
+        Assert.Equal(advisory ? person : (Guid?)null, match.AdvisoryPersonId);
+        Assert.Null(match.Evidence);
+        var unconfirmed = VoiceMatcher.MatchMeeting([anchor with { IsConfirmedMeetingAnchor = false }, target], [], "m", "p")[1].Match;
+        Assert.Null(unconfirmed.PersonId);
+        Assert.Null(unconfirmed.AdvisoryPersonId);
+    }
+
+    [Fact]
+    public void Ambiguous_meeting_anchor_and_enrolled_scores_cannot_override_each_other()
+    {
+        var anchor = Turn("a", 45) with { IsConfirmedMeetingAnchor = true, ConfirmedPersonId = Guid.NewGuid() };
+        var other = Turn("b", -45) with { IsConfirmedMeetingAnchor = true, ConfirmedPersonId = Guid.NewGuid() };
+        var target = Turn("t", 0);
+        var ambiguous = VoiceMatcher.MatchMeeting([anchor, other, target], [], "m", "p")[2].Match;
+        Assert.Null(ambiguous.PersonId);
+        Assert.Null(ambiguous.AdvisoryPersonId);
+        var versusProfile = VoiceMatcher.MatchMeeting([anchor, target], [new(other.ConfirmedPersonId!.Value, "m", "p", other.Embedding!)], "m", "p")[1].Match;
+        Assert.Null(versusProfile.PersonId);
+        Assert.Null(versusProfile.AdvisoryPersonId);
+        var sameChunk = VoiceMatcher.MatchMeeting([anchor, target with { ChunkId = anchor.ChunkId }], [], "m", "p")[1].Match;
+        Assert.Null(sameChunk.PersonId);
+        Assert.Null(sameChunk.AdvisoryPersonId);
+    }
+
+    [Fact]
+    public void Winning_profile_keeps_its_library_evidence_when_the_meeting_adds_a_closer_competitor()
+    {
+        var person = Guid.NewGuid();
+        var otherProfile = Guid.NewGuid();
+        var anchor = Turn("a", 0) with { Embedding = AtCosine(.60f), IsConfirmedMeetingAnchor = true, ConfirmedPersonId = Guid.NewGuid() };
+        var target = Turn("t", 0);
+        VoiceVector[] profiles = [new(person, "m", "p", AtCosine(.90f)), new(otherProfile, "m", "p", AtCosine(.15f))];
+        var match = VoiceMatcher.MatchMeeting([anchor, target], profiles, "m", "p")[1].Match;
+        Assert.Equal(person, match.PersonId);
+        Assert.Equal(.60f, match.SecondScore!.Value, 5);
+        Assert.Equal(otherProfile, match.Evidence!.RunnerUpId);
+        Assert.Equal(.15f, match.Evidence.RunnerUpScore!.Value, 5);
+    }
+
+    [Fact]
+    public void A_short_turn_needs_an_unambiguous_full_anchor_and_cannot_anchor_another_short_turn()
+    {
+        var person = Guid.NewGuid();
+        var anchor = Turn("a", -20) with { IsConfirmedMeetingAnchor = true, ConfirmedPersonId = person };
+        var other = Turn("b", 20) with { IsConfirmedMeetingAnchor = true, ConfirmedPersonId = Guid.NewGuid() };
+        var shortTurn = Turn("s", 0) with { ClusteringOnly = true };
+        var accepted = VoiceMatcher.MatchMeeting([anchor, shortTurn], [], "m", "p")[1];
+        Assert.Equal("a", accepted.ClusterKey);
+        Assert.Equal(person, accepted.Match.PersonId);
+        Assert.Null(accepted.Match.Evidence);
+        Assert.Null(accepted.Match.BestScore);
+        var ambiguous = VoiceMatcher.MatchMeeting([anchor, other, shortTurn], [], "m", "p")[2];
+        Assert.Equal("s", ambiguous.ClusterKey);
+        Assert.Null(ambiguous.Match.PersonId);
+        Assert.Null(ambiguous.Match.AdvisoryPersonId);
+        var shortAnchor = VoiceMatcher.MatchMeeting([anchor with { ClusteringOnly = true }, shortTurn], [], "m", "p")[1];
+        Assert.Equal("s", shortAnchor.ClusterKey);
+        Assert.Null(shortAnchor.Match.PersonId);
+        var tooWeak = VoiceMatcher.MatchMeeting([anchor, shortTurn with { Embedding = Turn("query", 20).Embedding }], [], "m", "p")[1];
+        Assert.Equal("s", tooWeak.ClusterKey);
+        Assert.Null(tooWeak.Match.PersonId);
+    }
 }

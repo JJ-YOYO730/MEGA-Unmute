@@ -31,6 +31,7 @@ public partial class MainWindow : Window
     private System.Windows.Forms.NotifyIcon? _tray;
     private readonly AppServices _services;
     private int _busy;
+    private long _statusRevision;
     private bool _allowClose;
     private bool _updatingNavigation;
     private AppPage? _declinedSidebarNavigation;
@@ -59,6 +60,8 @@ public partial class MainWindow : Window
         ProcessingDetails.CustomPopupPlacementCallback = PlaceProcessingDetails;
         StatusPopup.CustomPopupPlacementCallback = (popup, target, _) =>
             [new(new System.Windows.Point((target.Width - popup.Width) / 2, 10), PopupPrimaryAxis.Horizontal)];
+        Pages.SizeChanged += (_, _) => { if (StatusPopup.IsOpen) PositionStatusPopup(); };
+        StatusPanel.SizeChanged += (_, _) => { if (StatusPopup.IsOpen) PositionStatusPopup(); };
         IsVisibleChanged += (_, _) => UpdateStatusVisibility();
         Today.Visibility = RecordingsClassic.Visibility = App.WebUiEnabled ? Visibility.Collapsed : Visibility.Visible;
         LoadProcessingDismissals();
@@ -95,7 +98,8 @@ public partial class MainWindow : Window
             if (_busy > 0 || !StatusPanel.IsVisible || FindResource("Motion.Enabled") is not true) { DismissStatus(); return; }
             _statusTimer.Stop();
             var fade = new DoubleAnimation(0, TimeSpan.FromMilliseconds(140));
-            fade.Completed += (_, _) => DismissStatus();
+            var revision = _statusRevision;
+            fade.Completed += (_, _) => { if (_statusRevision == revision) DismissStatus(); };
             StatusPanel.BeginAnimation(OpacityProperty, fade);
         };
         ReviewBanner.Visibility = services.IsReviewOnly ? Visibility.Visible : Visibility.Collapsed;
@@ -179,6 +183,8 @@ public partial class MainWindow : Window
         string? secondaryLabel = null, Func<Task>? secondary = null, TaskCompletionSource<bool>? webDecision = null)
     {
         if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(() => SetStatus(text, tone, undo, secondaryLabel, secondary, webDecision)); return; }
+        if (string.IsNullOrWhiteSpace(text)) { webDecision?.TrySetResult(false); return; }
+        _statusRevision++;
         _webToastDecision?.TrySetResult(false);
         _webToastDecision = webDecision;
         var fresh = Status.Visibility != Visibility.Visible;
@@ -215,6 +221,7 @@ public partial class MainWindow : Window
     }
     private void DismissStatus()
     {
+        _statusRevision++;
         _statusTimer.Stop();
         StatusPanel.BeginAnimation(OpacityProperty, null);
         StatusOffset.BeginAnimation(TranslateTransform.YProperty, null);
@@ -225,6 +232,7 @@ public partial class MainWindow : Window
         StatusUndo.Visibility = StatusSecondary.Visibility = Visibility.Collapsed;
         StatusPanel.IsHitTestVisible = false;
         StatusIcon.Visibility = StatusPip.Visibility = Status.Visibility = Visibility.Collapsed;
+        Status.Text = "";
         UpdateStatusVisibility();
     }
     private async void StatusSecondary_Click(object sender, RoutedEventArgs e)
@@ -235,12 +243,31 @@ public partial class MainWindow : Window
     }
     private void UpdateStatusVisibility()
     {
-        var hasToast = Status.Visibility == Visibility.Visible;
-        var hasGenericActivity = _busy > 0 && !IsScanActive;
-        BusyLabel.Visibility = hasGenericActivity && !hasToast ? Visibility.Visible : Visibility.Collapsed;
-        var visible = IsVisible && (hasToast || hasGenericActivity);
-        StatusPanel.Visibility = visible ? Visibility.Visible : Visibility.Collapsed;
-        StatusPopup.IsOpen = visible;
+        var hasToast = Status.Visibility == Visibility.Visible && !string.IsNullOrWhiteSpace(Status.Text);
+        var connectionActivity = SettingsWebHost.IsVisible ? _settingsConnectionActivity : null;
+        var hasBusyLabel = !hasToast && (connectionActivity is not null || _busy > 0 && !IsScanActive);
+        BusyLabel.Text = connectionActivity ?? "处理中…";
+        BusyLabel.Visibility = hasBusyLabel ? Visibility.Visible : Visibility.Collapsed;
+        if (!IsVisible || !Pages.IsVisible || Pages.ActualWidth <= 0 || !(hasToast || hasBusyLabel))
+        {
+            StatusPopup.IsOpen = false;
+            StatusPanel.Visibility = Visibility.Collapsed;
+            return;
+        }
+        StatusPanel.Visibility = Visibility.Visible;
+        PositionStatusPopup();
+        StatusPopup.IsOpen = true;
+    }
+
+    private void PositionStatusPopup()
+    {
+        var width = Pages.ActualWidth;
+        if (width <= 0) return;
+        var margin = StatusPanel.Margin;
+        StatusPanel.MaxWidth = Math.Min(540, Math.Max(0, width - margin.Left - margin.Right));
+        StatusPanel.Measure(new System.Windows.Size(width, double.PositiveInfinity));
+        StatusPopup.Width = StatusPanel.DesiredSize.Width;
+        StatusPopup.PlacementRectangle = new Rect(0, 0, width, Pages.ActualHeight);
     }
 
     public async Task RefreshModelAsync()

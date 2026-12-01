@@ -37,7 +37,10 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
     private Guid? _editingUtterance;
     private bool _savingAll;
     private bool _assigningPerson;
+    private (TranscriptDocument? Document, TranscriptAssignmentScope Scope, Guid? Person, HashSet<Guid> Seeds,
+        TranscriptAssignmentTargets Targets)? _assignmentPlan;
     private string? _assignmentValidationWarning;
+    private TranscriptAssignmentScope? _assignmentHintScope;
     private bool _changingExclusion;
     private const string AssignmentHint = "确认人物归属后，软件会从符合条件的已确认发言中提取本机声音样本。";
     private sealed record TextDraft(string Text, Guid? PersonId, int Scope, bool Locked, bool Enroll, string ClipStart, string ClipEnd);
@@ -127,7 +130,8 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         if (_assigningPerson) return;
         // The normal hint doubles as the empty-selection state.
         var inlineWarning = selected is null ? null : warning;
-        if (_assignmentValidationWarning == inlineWarning) return;
+        if (_assignmentValidationWarning == inlineWarning && _assignmentHintScope == AssignmentScope) return;
+        _assignmentHintScope = AssignmentScope;
         _assignmentValidationWarning = inlineWarning;
         if (inlineWarning is not null) UiFeedback.Show(AssignmentFeedback, inlineWarning, StatusTone.Warning);
         else ShowAssignmentHint();
@@ -136,25 +140,32 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
     private void ShowAssignmentHint()
     {
         _assignmentValidationWarning = null;
-        UiFeedback.Show(AssignmentFeedback, _vm?.IsReviewOnly == true ? "确认后将归属保存到离线核对副本。" : AssignmentHint);
+        _assignmentHintScope = AssignmentScope;
+        UiFeedback.Show(AssignmentFeedback, AssignmentScope == TranscriptAssignmentScope.MeetingSpeaker
+            ? "按住 Ctrl 可多选声音组，一次归属给同一人物。无跨片关联时仅匹配本片。"
+            : _vm?.IsReviewOnly == true ? "确认后将归属保存到离线核对副本。" : AssignmentHint);
     }
 
     private string? ValidateAssignmentEditor(Utterance? line, PersonOption? person, out Core.Contracts.TimeRange? clip)
     {
-        var sameSpeaker = ScopeChoice.SelectedIndex == 1;
-        var singleTarget = Sentences.SelectedItems.Count == 1;
-        if (singleTarget && sameSpeaker && line is { IsOverlapping: true } &&
-            (ClipStart.Text.Length != 0 || ClipEnd.Text.Length != 0))
-            singleTarget = SameSpeakerLines(line).Take(2).ToArray() is [var target] && target.Id == line.Id;
-        return TranscriptAssignment.Validate(line, person is not null, sameSpeaker, singleTarget, ClipStart.Text, ClipEnd.Text, out clip);
+        return TranscriptAssignment.Validate(line, person is not null, AssignmentScope == TranscriptAssignmentScope.ChunkSpeaker,
+            AssignmentScope == TranscriptAssignmentScope.SelectedLines && Sentences.SelectedItems.Count == 1,
+            ClipStart.Text, ClipEnd.Text, out clip) ?? AssignmentPlan(person?.Id).Warning;
     }
 
-    private IEnumerable<Utterance> SameSpeakerLines(Utterance line) => _document?.Utterances
-        .Where(item => item.ChunkId == line.ChunkId && item.RawSpeakerId == line.RawSpeakerId) ?? [];
+    private TranscriptAssignmentScope AssignmentScope => (TranscriptAssignmentScope)ScopeChoice.SelectedIndex;
+    private HashSet<Guid> SelectedLineIds() => Sentences.SelectedItems.Cast<UtteranceRow>().Select(row => row.Model.Id).ToHashSet();
 
-    private Guid[] AssignmentTargets(Utterance line) => ScopeChoice.SelectedIndex == 1
-        ? SameSpeakerLines(line).Select(item => item.Id).ToArray()
-        : Sentences.SelectedItems.Cast<UtteranceRow>().Select(item => item.Model.Id).ToArray();
+    private TranscriptAssignmentTargets AssignmentPlan(Guid? person)
+    {
+        var seeds = SelectedLineIds();
+        var scope = AssignmentScope;
+        if (_assignmentPlan is { } cached && ReferenceEquals(cached.Document, _document) && cached.Scope == scope
+            && cached.Person == person && cached.Seeds.SetEquals(seeds)) return cached.Targets;
+        var targets = TranscriptAssignmentTargets.Resolve(_document?.Utterances ?? [], seeds, scope, person);
+        _assignmentPlan = (_document, scope, person, seeds, targets);
+        return targets;
+    }
     private void RememberSavedText(TranscriptDocument document)
     {
         foreach (var row in document.Utterances) _savedTexts[row.Id] = row.DisplayText;
@@ -336,7 +347,7 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         ClipEnd.Text = (row.Model.VoiceEnrollmentEndMs - row.Model.LocalStartMs)?.ToString() ?? "";
         Editor.Text = row.Model.DisplayText; LockIdentity.IsChecked = row.Model.IsLocked || row.Model.IdentitySource != IdentitySource.Manual;
         PersonChoice.SelectedItem = PersonChoice.Items.Cast<PersonOption>().FirstOrDefault(x => x.Id == row.Model.PersonId) ?? PersonChoice.Items[0];
-        ScopeChoice.SelectedIndex = _reviewingMicrophone || row.Model.IsOverlapping || string.IsNullOrWhiteSpace(row.Model.RawSpeakerId) ? 0 : 1;
+        ScopeChoice.SelectedIndex = (int)TranscriptAssignmentTargets.DefaultScope(row.Model, _document?.Chunks.Count > 1, _reviewingMicrophone);
         if (_drafts.TryGetValue(row.Model.Id, out var draft))
         {
             Editor.Text = draft.Text;
@@ -530,13 +541,21 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
             UiFeedback.Show(AssignmentFeedback, warning ?? "请先选中一句转写文字并选择人物。", StatusTone.Warning);
             return;
         }
-        var ids = AssignmentTargets(selected);
-        if (ids.Length == 0)
+        var plan = AssignmentPlan(person.Id);
+        var ids = plan.Ids.ToHashSet();
+        var seeds = SelectedLineIds();
+        var scope = AssignmentScope;
+        if (ids.Count == 0)
         {
             UiFeedback.Show(AssignmentFeedback, "所选转写已变化，请重新选择。", StatusTone.Warning);
             return;
         }
-        var scope = ScopeChoice.SelectedIndex == 1 ? "本片同一说话人的全部" : "当前选中的";
+        var scopeText = scope switch
+        {
+            TranscriptAssignmentScope.MeetingSpeaker => $"本场所选 {plan.GroupCount} 个声音组中的",
+            TranscriptAssignmentScope.ChunkSpeaker => $"所选片段内 {plan.GroupCount} 个声音组中的",
+            _ => "当前选中的"
+        };
         var locked = LockIdentity.IsChecked == true;
         var enroll = person.Id.HasValue && !_vm.IsReviewOnly && EnrollVoice.IsChecked == true;
         UpdateAssignmentSuggestion(selected, person.Id);
@@ -549,22 +568,25 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         try
         {
             if (!await DangerConfirmationDialog.ConfirmAsync(this, "确认人物与作用范围",
-                $"将{scope} {ids.Length} 句归属为“{person.Name}”，{(locked ? "并锁定" : "不锁定")}。{sampleNotice}\n确认应用？", "应用", danger: false)) return;
+                $"将{scopeText} {ids.Count} 句归属为“{person.Name}”，{(locked ? "并锁定" : "不锁定")}。{sampleNotice}\n确认应用？", "应用", danger: false)) return;
             if (navigation != _navigationRevision || _document?.Recording.Id != selected.RecordingId) return;
             var current = (Sentences.SelectedItem as UtteranceRow)?.Model;
             var currentPerson = PersonChoice.SelectedItem as PersonOption;
             warning = ValidateAssignmentEditor(current, currentPerson, out var currentClip);
             if (warning is not null || current is null || current.Id != selected.Id || currentPerson != person ||
                 editing != _editingRevision || currentClip != clip || _selectedSuggestion != suggestion ||
-                !ids.ToHashSet().SetEquals(AssignmentTargets(current)))
+                AssignmentScope != scope || !seeds.SetEquals(SelectedLineIds()) || !ids.SetEquals(AssignmentPlan(person.Id).Ids))
             {
                 UiFeedback.Show(AssignmentFeedback, warning ?? "所选转写已变化，请重新确认人物归属。", StatusTone.Warning);
                 return;
             }
 
             UiFeedback.Show(AssignmentFeedback, "正在保存人物归属…");
-            var result = await _vm.Engine.ConfirmPersonAssignmentAsync(selected.RecordingId, ids, person.Id, locked, learnVoice: enroll,
-                onlyUnidentified: suggestion.HasValue, confirmedClip: enroll ? clip : null, reconcileSources: !_vm.IsReviewOnly);
+            var result = scope == TranscriptAssignmentScope.SelectedLines && seeds.Count == 1
+                ? await _vm.Engine.ConfirmPersonAssignmentAsync(selected.RecordingId, ids, person.Id, locked, learnVoice: enroll,
+                    onlyUnidentified: suggestion.HasValue, confirmedClip: enroll ? clip : null, reconcileSources: !_vm.IsReviewOnly)
+                : await _vm.Engine.ConfirmTranscriptGroupsAsync(selected.RecordingId, seeds, scope, ids, person.Id, locked,
+                    learnVoice: enroll, reconcileSources: !_vm.IsReviewOnly);
             if (_selectedSuggestion == suggestion) _selectedSuggestion = null;
             await RefreshTranscriptAsync(selected.RecordingId);
             if (navigation != _navigationRevision || _document?.Recording.Id != selected.RecordingId) return;

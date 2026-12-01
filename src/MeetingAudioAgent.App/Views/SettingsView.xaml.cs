@@ -314,31 +314,17 @@ public partial class SettingsView : System.Windows.Controls.UserControl
         ResetModelList(speech: false);
         UiFeedback.Show(TextTestStatus, "已清除文本密钥。", StatusTone.Success);
     }
-    private async void TestText_Click(object sender, RoutedEventArgs e) => await _run(TestTextFromFormAsync);
-    private async Task TestTextFromFormAsync()
+    private async void TestText_Click(object sender, RoutedEventArgs e) => await _run(TestTextConnectionAsync);
+    public Task TestTextConnectionAsync() => TestServiceConnectionAsync(speech: false);
+    private async Task<ConnectionTestResult> ProbeTextAsync()
     {
-        ClearValidation();
-        try { await TestTextConnectionAsync(); }
-        catch (FieldValidationException ex) { ShowValidation(ex); }
-    }
-    public async Task TestTextConnectionAsync()
-    {
-        if (_services.IsReviewOnly) return;
         _ = FieldValue(TextApiBaseUrl, () => TextApiEndpoint.Resolve(TextApiBaseUrl.Text));
         if (string.IsNullOrWhiteSpace(TextApiModel.Text)) throw new FieldValidationException(TextApiModel, "请填写会议纪要的模型名称。");
         var configuration = new TextApiConfiguration(TextApiBaseUrl.Text.Trim(), TextApiModel.Text.Trim(), IntField(TextTimeout, 10, 3600, "文本请求超时秒数"),
             IntField(TextRetries, 0, 5, "文本限流重试次数"), IntField(TextInputLimit, 2000, 1000000, "文本输入字符上限"), IntField(TextOutputLimit, 256, 131072, "文本输出Token上限"), TextUseMaxCompletion.IsChecked == true,
             string.IsNullOrWhiteSpace(TextReasoningEffort.Text) ? null : TextReasoningEffort.Text.Trim());
-        var stamp = _textTestStamp = ConnectionStamp(speech: false);
-        var draft = IsTextConnectionDraft();
-        TestTextConnection.IsEnabled = false; UiFeedback.Show(TextTestStatus, "正在使用当前输入测试文本服务…");
-        try
-        {
-            var result = await _services.TextClient.TestConnectionAsync(configuration, string.IsNullOrWhiteSpace(TextApiKey.Password) ? null : TextApiKey.Password);
-            RememberConnection(false, stamp, result.Success, draft);
-            UiFeedback.Show(TextTestStatus, result.Message, result.Success ? StatusTone.Success : StatusTone.Error);
-        }
-        finally { TestTextConnection.IsEnabled = true; }
+        var result = await _services.TextClient.TestConnectionAsync(configuration, string.IsNullOrWhiteSpace(TextApiKey.Password) ? null : TextApiKey.Password);
+        return new(result.Success, result.Message);
     }
     private async void InstallComponent_Click(object sender, RoutedEventArgs e) => await _run(InstallComponentAsync);
     private async Task InstallComponentAsync()

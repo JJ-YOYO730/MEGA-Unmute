@@ -7,6 +7,31 @@ public sealed record ParsedAsr(IReadOnlyList<Utterance> Utterances, string? Requ
 public static class AsrResponseParser
 {
     public const string Version = "dashscope-v3";
+
+    public static bool IsNoWordsResponse(AsrResponse response) =>
+        TryReadNoWordsResponse(response, out _, out _);
+
+    internal static bool TryReadNoWordsResponse(AsrResponse response, out string? requestId, out string? usage)
+    {
+        const string noWords = "ASR_RESPONSE_HAVE_NO_WORDS";
+        requestId = response.RequestId;
+        usage = response.UsageJson;
+        if (response.StatusCode != 400) return false;
+        try
+        {
+            using var document = JsonDocument.Parse(response.RawJson);
+            var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return false;
+            bool Matches(string key) => root.TryGetProperty(key, out var field) && field.ValueKind == JsonValueKind.String
+                && string.Equals(field.GetString(), noWords, StringComparison.OrdinalIgnoreCase);
+            if (!Matches("message") && !Matches("code")) return false;
+            if (root.TryGetProperty("request_id", out var id) && id.ValueKind == JsonValueKind.String) requestId ??= id.GetString();
+            if (root.TryGetProperty("usage", out var value)) usage ??= value.GetRawText();
+            return true;
+        }
+        catch (JsonException) { return false; }
+    }
+
     public static ParsedAsr Parse(string json, Chunk chunk)
     {
         using var document = JsonDocument.Parse(json);

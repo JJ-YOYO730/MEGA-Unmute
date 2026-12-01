@@ -366,7 +366,7 @@ public sealed partial class AgentEngine
 
     private async Task AcceptResponseAsync(Chunk chunk, Attempt attempt, AsrResponse response, CancellationToken ct)
     {
-        if (response.StatusCode == 400 && await TryCompleteNoWordsAsync(chunk, attempt, response, ct).ConfigureAwait(false)) return;
+        if (await TryCompleteNoWordsAsync(chunk, attempt, response, ct).ConfigureAwait(false)) return;
         if (response.StatusCode is >= 200 and < 300)
         {
             try
@@ -424,21 +424,7 @@ public sealed partial class AgentEngine
 
     private async Task<bool> TryCompleteNoWordsAsync(Chunk chunk, Attempt attempt, AsrResponse response, CancellationToken ct)
     {
-        const string noWords = "ASR_RESPONSE_HAVE_NO_WORDS";
-        string? requestId = response.RequestId;
-        string? usage = response.UsageJson;
-        try
-        {
-            using var document = JsonDocument.Parse(response.RawJson);
-            var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object) return false;
-            bool Matches(string key) => root.TryGetProperty(key, out var field) && field.ValueKind == JsonValueKind.String
-                && string.Equals(field.GetString(), noWords, StringComparison.OrdinalIgnoreCase);
-            if (!Matches("message") && !Matches("code")) return false;
-            if (root.TryGetProperty("request_id", out var id) && id.ValueKind == JsonValueKind.String) requestId ??= id.GetString();
-            if (root.TryGetProperty("usage", out var value)) usage ??= value.GetRawText();
-        }
-        catch (JsonException) { return false; }
+        if (!AsrResponseParser.TryReadNoWordsResponse(response, out var requestId, out var usage)) return false;
 
         await SaveCompletedAsrChunkAsync(chunk, attempt with
         {

@@ -13,6 +13,35 @@ public class VoiceProfileTests : IDisposable
     private readonly string root = Path.Combine(Path.GetTempPath(), "MeetingAudioAgent-VoiceTests", Guid.NewGuid().ToString("N"));
     private AppPaths Paths => AppPaths.CreateDefault(root);
     private AppSettings Settings => new() { VoiceModelPath = Path.Combine(root,"missing.onnx") };
+
+    [RealModelFact]
+    public async Task Short_clustering_embedding_uses_the_local_model_without_enrolling_or_matching_a_profile()
+    {
+        using var service = new LocalVoiceService(Paths, new AppSettings { VoiceModelPath = Environment.GetEnvironmentVariable("MEETING_AUDIO_AGENT_TEST_MODEL")! });
+        var person = await service.CreatePersonAsync("测试人物");
+        var path = Path.Combine(root, "short.wav");
+        var tone = Enumerable.Range(0, VoiceQuality.SampleRate * 2)
+            .Select(i => (short)(9000 * Math.Sin(i * 2 * Math.PI * 220 / VoiceQuality.SampleRate))).ToArray();
+        VoiceQuality.WriteWave(path, tone);
+        var hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
+        var request = new VoiceMatchRequest(Guid.NewGuid(), Guid.NewGuid(), path, "short", [new(0, 1200)])
+            { ExpectedSourceSha256 = hash, ClusteringOnly = true };
+        var vectors = await service.ExtractChunkEmbeddingsAsync([request,
+            request with { SpeakerScopeKey = "strict", ClusteringOnly = false },
+            request with { SpeakerScopeKey = "overlap", OverlapDurationMs = 100 }]);
+        Assert.Equal(3, vectors.Count);
+        Assert.True(vectors[0].ClusteringOnly);
+        Assert.NotEmpty(vectors[0].Embedding!);
+        Assert.Null(vectors[1].Embedding);
+        Assert.Null(vectors[2].Embedding);
+        var match = await service.MatchAsync(request);
+        Assert.Null(match.PersonId);
+        Assert.Null(match.Evidence);
+        await Assert.ThrowsAsync<VoiceQualityException>(() => service.RegisterSampleAsync(
+            new(person.Id, request.RecordingId, request.ChunkId, path, request.Ranges, true)
+                { ExpectedSourceSha256 = hash, FromAssignment = true }));
+        Assert.Empty(await service.GetSamplesAsync(person.Id));
+    }
     [Fact] public async Task Default_aliases_use_only_full_and_given_names()
     {
         using var service = new LocalVoiceService(Paths, Settings);

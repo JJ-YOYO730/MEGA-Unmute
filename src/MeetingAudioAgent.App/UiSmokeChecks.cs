@@ -4,6 +4,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Data;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -44,7 +45,7 @@ internal static class UiSmokeChecks
         Require(!window.StartButton.IsEnabled && !window.ConfirmButton.IsEnabled && !window.DetailButton.IsEnabled, "没有选中录音时，需选择的操作按钮应禁用。");
         Require(window.EmptyTitle.Text == "还没有录音", "未扫描空态说明不正确。");
         await CheckPagesAsync(app, window, directory, "empty", checkReachability: true);
-        checks.Add("WPF空态：960×640、1050×700与1320×880四页截图；设置默认折叠高级项，展开后原命名控件和全部页面按钮可滚动到达（DIP布局检查）");
+        checks.Add("WPF空态：三种窗口目标尺寸下检查四页（受当前屏幕工作区限制）；设置默认折叠高级项，展开后可滚动到达控件与按钮");
         window.Width = 1320; window.Height = 880; window.SelectPage(0);
         await IdleAsync(app, window);
     }
@@ -57,7 +58,7 @@ internal static class UiSmokeChecks
         checks.Add("WPF原生语义：四页切换、每页一对MoveFocus Next/Previous、搜索无结果/清除及状态过滤；Extended多选刷新后按ID保留（非完整键盘遍历或物理按键模拟）");
         checks.Add("录音按开始时间或文件时间倒序；按天分组可收起，切到平铺并切回后保留收起状态");
         await CheckPagesAsync(app, window, directory, "populated", checkReachability: true);
-        checks.Add("WPF有数据：960×640、1050×700与1320×880四页与错误片段展开状态，命名控件/按钮边界和滚动可达性通过");
+        checks.Add("WPF有数据：三种窗口目标尺寸下检查四页与错误片段展开状态，命名控件和按钮边界及滚动可达性通过");
         await VerifyLongFixturesAsync(app, window, directory);
         checks.Add("WPF合成长内容：三种窗口大小下四页操作可达，人物和样本保留紧凑行高，完整版本号在样本详情可读");
         await VerifyLargeListAsync(app, window, directory);
@@ -71,7 +72,7 @@ internal static class UiSmokeChecks
             success = true,
             utc = DateTimeOffset.UtcNow,
             layer = "real WPF process; native layout, focus and selection APIs",
-            windowSizesDip = Sizes.Select(x => new { x.Width, x.Height }),
+            requestedWindowSizesDip = Sizes.Select(x => new { x.Width, x.Height }),
             physicalKeyboard = false,
             focusCoverage = "one native MoveFocus Next/Previous pair from an input on each of four pages; not exhaustive traversal",
             narratorOrExternalUiAutomation = false,
@@ -105,8 +106,11 @@ internal static class UiSmokeChecks
             {
                 window.SelectPage(page);
                 await IdleAsync(app, window);
-                Require(window.WindowState == WindowState.Normal && Math.Abs(window.ActualWidth - size.Width) < 2 && Math.Abs(window.ActualHeight - size.Height) < 2,
-                    $"窗口实际尺寸与目标不符：{state} {size.Width}×{size.Height}，实际{window.ActualWidth}×{window.ActualHeight} / {window.WindowState}。");
+                var scale = VisualTreeHelper.GetDpi(window);
+                var expected = MainWindow.TryGetWindowWorkArea(new WindowInteropHelper(window).Handle, out var workArea)
+                    ? MainWindow.FitWindowMinimum(workArea.Size, scale, size) : size;
+                Require(window.WindowState == WindowState.Normal && Math.Abs(window.ActualWidth - expected.Width) < 2 && Math.Abs(window.ActualHeight - expected.Height) < 2,
+                    $"窗口实际尺寸与工作区可用尺寸不符：{state} {expected.Width}×{expected.Height}，实际{window.ActualWidth}×{window.ActualHeight} / {window.WindowState}。");
                 Observations.Add(new { viewport = true, state, page, requestedWidth = size.Width, requestedHeight = size.Height, actualWidth = window.ActualWidth, actualHeight = window.ActualHeight, dpiScale = VisualTreeHelper.GetDpi(window).DpiScaleX });
                 VerifyPageAutomation(window, page switch { 0 => "PauseButton", 1 => "Editor", 2 => "PersonName", _ => "SaveSettings" });
                 foreach (var scroll in Descendants<ScrollViewer>(PageRoot(window, page))) scroll.ScrollToTop();
@@ -313,11 +317,11 @@ internal static class UiSmokeChecks
                     window.Settings.FfmpegPath.Text == longPath + ".exe" && window.Settings.ModelPath.Text == longPath + ".onnx", "长内容fixture被截断写回或修改。");
             window.SelectPage(2);
             await IdleAsync(app, window);
-            foreach (var table in new[] { window.Persons.PersonList, window.Persons.SampleList })
+            foreach (var (table, columns) in new[] { (window.Persons.PersonList, 1), (window.Persons.SampleList, 2) })
             {
                 table.ScrollIntoView(table.Items[0]);
                 await IdleAsync(app, window);
-                Require(table.Columns.Count == 2 && table.ItemContainerGenerator.ContainerFromIndex(0) is DataGridRow { ActualHeight: <= 45 },
+                Require(table.Columns.Count == columns && table.ItemContainerGenerator.ContainerFromIndex(0) is DataGridRow { ActualHeight: <= 45 },
                     "人物或样本长内容使列表行增高");
             }
             window.Persons.SampleList.SelectedItem = window.Persons.SampleList.Items[0];

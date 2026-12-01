@@ -90,7 +90,12 @@ public partial class App : System.Windows.Application
             _instance = new Mutex(true, "Local\\MeetingAudioAgent-" + identity, out var created);
             if (!created) { System.Windows.MessageBox.Show($"{ProductName} 已在运行，请从任务栏右下角托盘打开。", ProductName); Shutdown(); return; }
             var offlineDiagnostics = actions || tour;
+            MeetingAudioAgent.Core.Asr.IAsrClient? diagnosticAsr = offlineDiagnostics ? new OfflineAsrClient() : null;
+            MeetingAudioAgent.Core.TextProcessing.ITextCompletionClient? diagnosticText = offlineDiagnostics ? new OfflineTextClient() : null;
+            AppSettings? diagnosticSettings = null;
 #if UI_TESTS
+            var connections = actions && e.Args.Contains("--settings-connection-only") ? new SettingsConnectionActionsCheck(paths) : null;
+            if (connections is not null) { diagnosticAsr = connections; diagnosticText = connections; diagnosticSettings = connections.Settings; }
             var companionClock = actions ? new CompanionActionsCheck.Clock() : null;
             var fixtureGenerator = actions ? new CompanionActionsFixture.FixtureMinutesGenerator() : null;
 #else
@@ -98,9 +103,9 @@ public partial class App : System.Windows.Application
             MeetingAudioAgent.Core.Meetings.IMinutesGenerator? fixtureGenerator = null;
 #endif
             var voiceWorkReady = 0;
-            var services = new AppServices(paths, reviewOnly: reviewOnly, enableCapture: !reviewOnly && !actions,
-                allowLegacyCaptureMigration: dataIndex < 0, asr: offlineDiagnostics ? new OfflineAsrClient() : null,
-                textClient: offlineDiagnostics ? new OfflineTextClient() : null, companionClock: companionClock,
+            var services = new AppServices(paths, settings: diagnosticSettings, reviewOnly: reviewOnly, enableCapture: !reviewOnly && !actions,
+                allowLegacyCaptureMigration: dataIndex < 0, asr: diagnosticAsr,
+                textClient: diagnosticText, companionClock: companionClock,
                 minutesGenerator: fixtureGenerator, followUpClock: companionClock,
                 isVoiceWorkReady: () => Volatile.Read(ref voiceWorkReady) != 0,
                 calendarOffline: reviewOnly || offlineDiagnostics || timing,
@@ -154,6 +159,11 @@ public partial class App : System.Windows.Application
             if (actions)
             {
                 var folder = e.Args[actionsIndex + 1];
+                if (connections is not null)
+                {
+                    await ExitApplicationAsync(await connections.RunAsync(window, folder) ? 0 : 1);
+                    return;
+                }
                 if (e.Args.Contains("--window-only"))
                 {
                     await ExitApplicationAsync(await WindowBoundsActionsCheck.RunAsync(window, folder) ? 0 : 1);

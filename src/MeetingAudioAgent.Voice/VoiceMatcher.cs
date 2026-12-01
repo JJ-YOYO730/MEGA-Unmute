@@ -53,76 +53,108 @@ public static class VoiceMatcher
         IReadOnlyList<VoiceVector> samples, string modelVersion, string preprocessingVersion,
         CancellationToken ct = default)
     {
-        var vectors = scopes.Select(scope => scope.Embedding is { } vector ? Normalize(vector) : null).ToArray();
-        var clusters = Enumerable.Range(0, scopes.Count).Select(index => new List<int> { index }).ToArray();
-        var merged = new bool[scopes.Count];
-        var links = new float[scopes.Count][];
-        var candidates = new PriorityQueue<(int Left, int Right), (float NegativeScore, int Left, int Right)>();
-        var comparable = Enumerable.Range(0, scopes.Count).Where(index => scopes[index].CanCluster && vectors[index] is not null).ToArray();
-        for (var position = 0; position < comparable.Length; position++)
+        // Key order (shorter numeric speaker IDs first) also breaks exact score ties, independent of input order.
+        var order = Enumerable.Range(0, scopes.Count).OrderBy(i => scopes[i].SpeakerScopeKey.Length)
+            .ThenBy(i => scopes[i].SpeakerScopeKey, StringComparer.Ordinal).ThenBy(i => scopes[i].ChunkId).ToArray();
+        var ordered = order.Select(i => scopes[i]).ToArray();
+        var vectors = ordered.Select(scope => scope.Embedding is { } vector ? Normalize(vector) : null).ToArray();
+        var groups = MeetingVoiceClusters.Build(ordered, vectors, ct);
+        var anchors = Enumerable.Range(0, ordered.Length).Where(i => ordered[i] is
+            { IsConfirmedMeetingAnchor: true, ClusteringOnly: false, CanCluster: true, ConfirmedPersonId: not null } && vectors[i] is not null).ToArray();
+        var anchorsByChunk = anchors.ToLookup(i => ordered[i].ChunkId);
+        var references = ProfileCenters(samples, modelVersion, preprocessingVersion);
+        var matches = new VoiceClusterMatch[ordered.Length];
+        var unknown = new VoiceMatchResult(null, null, null, "没有可用的本地声音向量。");
+        foreach (var group in groups.Where(group => group.Count != 0))
         {
             ct.ThrowIfCancellationRequested();
-            var right = comparable[position];
-            links[right] = new float[right];
-            for (var prior = 0; prior < position; prior++)
+            var full = group.Where(i => !ordered[i].ClusteringOnly && ordered[i].CanCluster && vectors[i] is not null).ToArray();
+            var profile = full.Length == 0 ? unknown : Rank(Centroid(full.Select(i => vectors[i]!).ToArray()),
+                references, AutomaticThreshold, AutomaticMargin, advisory: true);
+            foreach (var i in group.Where(i => !ordered[i].ClusteringOnly))
             {
-                var left = comparable[prior];
-                var a = scopes[left];
-                var b = scopes[right];
-                var conflict = a.ChunkId == b.ChunkId ||
-                    (a.ConfirmedPersonId is { } known && b.ConfirmedPersonId is { } other && known != other);
-                var score = !conflict && vectors[left] is { } first && vectors[right] is { } second
-                    && first.Length == second.Length ? Cosine(first, second) : float.NegativeInfinity;
-                SetLink(left, right, score);
+                ct.ThrowIfCancellationRequested();
+                var scope = ordered[i];
+                var match = profile;
+                if (!scope.CanCluster || vectors[i] is null) match = unknown;
+                else if (anchors.Length != 0)
+                {
+                    var scores = new Dictionary<Guid, float>();
+                    foreach (var a in anchors)
+                    {
+                        if (!MeetingVoiceClusters.Compatible(scope, ordered[a]) || vectors[i]!.Length != vectors[a]!.Length) continue;
+                        var person = ordered[a].ConfirmedPersonId!.Value;
+                        var score = Cosine(vectors[i]!, vectors[a]!);
+                        if (!scores.TryGetValue(person, out var prior) || score > prior) scores[person] = score;
+                    }
+                    foreach (var a in anchorsByChunk[scope.ChunkId]) scores.Remove(ordered[a].ConfirmedPersonId!.Value);
+                    // Compare the target's own evidence when a named anchor competes with enrolled profiles.
+                    // Including that anchor in the query centroid would artificially favor its identity.
+                    var competingProfile = scores.Count != 0 && full.Length > 1
+                        ? Rank(vectors[i]!, references, AutomaticThreshold, AutomaticMargin, advisory: true) : profile;
+                    match = RankMeetingAnchors(competingProfile, scores);
+                }
+                var candidate = match.PersonId ?? match.AdvisoryPersonId;
+                if (candidate is not null && (scope.ConfirmedPersonId is { } confirmed && confirmed != candidate ||
+                    full.Any(member => ordered[member].ConfirmedPersonId is { } known && known != candidate)))
+                    match = match with { PersonId = null, AdvisoryPersonId = null, Reason = "与已确认的人物归属冲突。" };
+                var local = scope.CanCluster && scope.MicrophoneSelfPersonId is { } self && vectors[i] is { } vector
+                    ? Rank(vector, references, AutomaticThreshold, AutomaticMargin, advisory: false, self) : null;
+                matches[order[i]] = new(scope.SpeakerScopeKey, ordered[group[0]].SpeakerScopeKey, match) { MicrophoneScopeMatch = local };
             }
-        }
-
-        while (candidates.TryDequeue(out var pair, out var priority))
-        {
-            ct.ThrowIfCancellationRequested();
-            var (left, right) = pair;
-            if (merged[left] || merged[right] || links[right][left] != -priority.NegativeScore) continue;
-            clusters[left].AddRange(clusters[right]);
-            merged[right] = true;
-            // Complete-link requires every pair of source vectors to remain compatible.
-            foreach (var other in comparable)
+            var shortMembers = group.Where(i => ordered[i].ClusteringOnly).ToArray();
+            if (shortMembers.Length == 0) continue;
+            // A short turn only inherits an unambiguous name already supported by full turns.
+            // Its vector is never compared to individual identity anchors or profile samples.
+            var supported = full.Select(i => ordered[i].IsConfirmedMeetingAnchor && ordered[i].ConfirmedPersonId is { } person
+                ? person : matches[order[i]].Match.PersonId).OfType<Guid>().Distinct().ToArray();
+            Guid? groupPerson = supported.Length == 1 && full.All(i =>
+                matches[order[i]].Match.AdvisoryPersonId is not { } alternative || alternative == supported[0]) ? supported[0] : null;
+            foreach (var i in shortMembers)
             {
-                if (other == left || merged[other]) continue;
-                SetLink(Math.Min(left, other), Math.Max(left, other), Math.Min(
-                    links[Math.Max(left, other)][Math.Min(left, other)],
-                    links[Math.Max(right, other)][Math.Min(right, other)]));
-            }
-        }
-
-        var profiles = ProfileCenters(samples, modelVersion, preprocessingVersion);
-        var matches = new VoiceClusterMatch[scopes.Count];
-        for (var anchor = 0; anchor < scopes.Count; anchor++)
-        {
-            if (merged[anchor]) continue;
-            ct.ThrowIfCancellationRequested();
-            var cluster = clusters[anchor];
-            var speech = cluster.Select(index => vectors[index]).OfType<float[]>().ToArray();
-            var match = speech.Length > 0 ? Rank(Centroid(speech), profiles, AutomaticThreshold, AutomaticMargin, advisory: true)
-                : new VoiceMatchResult(null, null, null, "没有可用的本地声音向量。");
-            var candidate = match.PersonId ?? match.AdvisoryPersonId;
-            if (candidate is not null && cluster.Any(index => !scopes[index].CanCluster ||
-                    scopes[index].ConfirmedPersonId is { } known && known != candidate))
-                match = match with { PersonId = null, AdvisoryPersonId = null, Reason = "与已确认的人物归属冲突。" };
-            foreach (var index in cluster)
-            {
-                var local = scopes[index].MicrophoneSelfPersonId is { } self && vectors[index] is { } vector
-                    ? Rank(vector, profiles, AutomaticThreshold, AutomaticMargin, advisory: false, self) : null;
-                matches[index] = new(scopes[index].SpeakerScopeKey, scopes[anchor].SpeakerScopeKey, match)
-                    { MicrophoneScopeMatch = local };
+                var scope = ordered[i];
+                var inherit = groupPerson is { } person && (scope.ConfirmedPersonId is null || scope.ConfirmedPersonId == person)
+                    && !anchorsByChunk[scope.ChunkId].Any(a => ordered[a].ConfirmedPersonId == person);
+                var match = new VoiceMatchResult(inherit ? groupPerson : null, null, null,
+                    inherit ? "短发言与本场会议的清晰发言组匹配。" : "短发言缺少已核实的会议内分组依据。");
+                matches[order[i]] = new(scope.SpeakerScopeKey, ordered[group[0]].SpeakerScopeKey, match);
             }
         }
         return matches;
+    }
 
-        void SetLink(int left, int right, float score)
+    private static VoiceMatchResult RankMeetingAnchors(VoiceMatchResult profile, Dictionary<Guid, float> anchors)
+    {
+        if (anchors.Count == 0) return profile;
+        // The same person may have both kinds of evidence. Only another identity is a runner-up.
+        var scores = new Dictionary<Guid, float>(anchors);
+        if (profile.Evidence is { } evidence)
         {
-            if (links[right][left] == score) return;
-            links[right][left] = score;
-            if (score >= MeetingClusterThreshold) candidates.Enqueue((left, right), (-score, left, right));
+            AddProfileScore(evidence.BestPersonId, evidence.BestScore);
+            if (evidence.RunnerUpId is { } runner && evidence.RunnerUpScore is { } score) AddProfileScore(runner, score);
+        }
+        var ranking = scores.OrderByDescending(item => item.Value).ThenBy(item => item.Key).Take(2).ToArray();
+        var (person, best) = ranking[0];
+        float? second = ranking.Length == 2 ? ranking[1].Value : null;
+        var runnerScore = second ?? float.NegativeInfinity;
+        var hasAnchor = anchors.TryGetValue(person, out var anchorScore);
+        if (!hasAnchor && profile.BestScore == best && profile.SecondScore == second) return profile;
+        var anchorAccepts = hasAnchor && anchorScore >= AutomaticThreshold && anchorScore - runnerScore + 1e-7f >= AutomaticMargin;
+        var profileAccepts = profile.PersonId == person && profile.BestScore - runnerScore + 1e-7f >= AutomaticMargin;
+        if (profileAccepts && (!anchorAccepts || profile.BestScore >= anchorScore))
+            return profile with { SecondScore = second, Reason = "本地人物样本匹配，已核对会议内候选。" };
+        if (anchorAccepts) return new(person, best, second, "本场会议已确认的声音相似。");
+        var anchorSuggests = hasAnchor && anchorScore >= AdvisoryThreshold && anchorScore - runnerScore + 1e-7f >= AdvisoryMargin;
+        var profileSuggests = (profile.PersonId ?? profile.AdvisoryPersonId) == person && profile.BestScore - runnerScore + 1e-7f >= AdvisoryMargin;
+        if (profileSuggests && (!anchorSuggests || profile.BestScore >= anchorScore))
+            return profile with { PersonId = null, AdvisoryPersonId = person, SecondScore = second, Reason = "本地人物样本候选，已核对会议内候选。" };
+        if (anchorSuggests)
+            return new(null, best, second, "本场会议人物候选，待人工确认。") { AdvisoryPersonId = person };
+        return new(null, best, second, "会议内候选的相似度或分差不足。");
+
+        void AddProfileScore(Guid id, float score)
+        {
+            if (!scores.TryGetValue(id, out var other) || score > other) scores[id] = score;
         }
     }
 
@@ -184,7 +216,7 @@ public static class VoiceMatcher
         return Result(null, "前两名余弦相似度分差不足，人物未知。");
     }
 
-    private static float Cosine(float[] first, float[] second)
+    internal static float Cosine(float[] first, float[] second)
     {
         double score = 0;
         for (var index = 0; index < first.Length; index++) score += (double)first[index] * second[index];

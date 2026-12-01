@@ -164,7 +164,9 @@
           <ComboBox x:Name="PersonChoice" DisplayMemberPath="Name" AutomationProperties.Name="归属人物" Margin="0,0,0,12"/>
           <TextBlock Text="作用范围" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
           <ComboBox x:Name="ScopeChoice" SelectedIndex="0" AutomationProperties.Name="人物归属作用范围" Margin="0,0,0,10">
-            <ComboBoxItem Content="选中的句子"/><ComboBoxItem Content="本片同一说话人的所有句子"/>
+            <ComboBoxItem Content="选中的句子"/><ComboBoxItem Content="本片同一说话人"/>
+            <ComboBoxItem Content="本场所选声音组（可跨片）"
+                          ToolTip="按住 Ctrl 分别选中各组的一句，可一次归属给同一人物。缺少跨片关联时仅匹配本片。"/>
           </ComboBox>
           <CheckBox x:Name="EnrollVoice" Content="从本次确认的清晰语音补充声纹" IsChecked="True" Margin="0,0,0,8"/>
           <StackPanel x:Name="ClipEditor" Visibility="Collapsed" Margin="0,0,0,8">
