@@ -16,12 +16,24 @@ namespace MeetingAudioAgent.App;
 
 /// <summary>
 /// Diagnostic walkthrough (<c>--ui-tour &lt;folder&gt;</c>) on isolated data.
-/// Visits every page at 900 × 620 DIPs and three scaling levels.
+/// Visits every page at 900 × 620 DIPs and three scaling levels, then at the
+/// 1366 × 768 and 1920 × 1080 (125%) sizes that DESIGN.md also requires.
 /// </summary>
 internal static class UiTourRunner
 {
     private const int TourWidth = 900;
     private const int TourHeight = 620;
+
+    /// <summary>Name, size in DIPs and DPI. 1536 × 864 DIPs at 120 DPI is a 1920 × 1080 screen at 125%;
+    /// on a smaller work area the window is clamped and the report records the size actually used.</summary>
+    private static readonly (string Name, int Width, int Height, int Dpi)[] Scenarios =
+    [
+        ("900x620-100pct", 900, 620, 96),
+        ("900x620-125pct", 900, 620, 120),
+        ("900x620-150pct", 900, 620, 144),
+        ("1366x768-100pct", 1366, 768, 96),
+        ("1920x1080-125pct", 1536, 864, 120),
+    ];
     private const uint WmDpiChanged = 0x02E0;
 
     public static async Task RunAsync(MainWindow window, string outputFolder, TimeSpan startupElapsed)
@@ -57,11 +69,10 @@ internal static class UiTourRunner
         var latest = withMinutes.OrderByDescending(x => x.Meeting?.StartUtc ?? DateTimeOffset.MinValue).FirstOrDefault();
         notes.Add($"recordings={rows.Length} withMinutes={withMinutes.Length} longest={longest?.DisplayTitle} latest={latest?.DisplayTitle}");
 
-        foreach (var dpi in new[] { 96, 120, 144 })
+        foreach (var (name, width, height, dpi) in Scenarios)
         {
-            var name = $"900x620-{dpi * 100 / 96}pct";
             var scale = dpi / 96.0;
-            await ResizeForTourAsync(window, dpi);
+            await ResizeForTourAsync(window, dpi, width, height);
             foreach (var page in new[] { AppPage.Today, AppPage.Recordings, AppPage.Assistant, AppPage.Persons, AppPage.Settings, AppPage.Capture })
             {
                 await Measure($"{name}/navigate/{page}", () => { window.Navigate(page); return Task.CompletedTask; });
@@ -95,7 +106,9 @@ internal static class UiTourRunner
         var report = new
         {
             version = typeof(App).Assembly.GetName().Version?.ToString(),
-            at = DateTimeOffset.Now, monitorDpi, widthDip = TourWidth, heightDip = TourHeight, layouts, timings, notes
+            at = DateTimeOffset.Now, monitorDpi,
+            scenarios = Scenarios.Select(x => new { name = x.Name, widthDip = x.Width, heightDip = x.Height, dpi = x.Dpi }),
+            layouts, timings, notes
         };
         await File.WriteAllTextAsync(Path.Combine(outputFolder, "ui-tour.json"),
             JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping }));
@@ -143,6 +156,20 @@ internal static class UiTourRunner
     }
 
     private static async Task CaptureLayoutAsync(MainWindow window, string outputFolder, string scenario,
+        AppPage page, string name, double scale, List<object> layouts)
+    {
+        try { await CaptureLayoutCoreAsync(window, outputFolder, scenario, page, name, scale, layouts); }
+        catch (Exception error) when (error is ObjectDisposedException or InvalidOperationException { InnerException: COMException })
+        {
+            // When msedgewebview2.exe exits, WebSurface releases the control on a later dispatcher turn,
+            // so the tour first meets a disposed CoreWebView2. Say what happened and where to look.
+            throw new InvalidOperationException(
+                $"走查在 {scenario}/{name} 截图时 WebView2 已不可用，多半是浏览器进程退出（受限沙箱中常见）。"
+                + "请查看数据副本 cache 目录下的 web-ui.log 和 WebView2 用户数据目录下的 EBWebView\\Crashpad。", error);
+        }
+    }
+
+    private static async Task CaptureLayoutCoreAsync(MainWindow window, string outputFolder, string scenario,
         AppPage page, string name, double scale, List<object> layouts)
     {
         // Allow the navigation's WebView2 host and its first DOM state to attach.
@@ -309,21 +336,28 @@ internal static class UiTourRunner
         bitmap.Save(path, ImageFormat.Png);
     }
 
+    /// <summary>
+    /// Renders the window's WPF content into a bitmap the size of the window rectangle.
+    /// PrintWindow returned black for the hardware-rendered WPF shell, so the native
+    /// sidebar, top bar and the transcript and capture pages were missing from screenshots.
+    /// RenderTargetBitmap draws the visual tree directly and does not depend on the window
+    /// being repainted or unobscured. Hosted HWNDs (WebView2) stay empty here; callers paint
+    /// them on top from CapturePreviewAsync.
+    /// </summary>
     private static Bitmap CaptureWindow(Window window, out Rect rect)
     {
         var handle = new WindowInteropHelper(window).Handle;
         if (!GetWindowRect(handle, out rect)) throw new IOException("无法读取截图窗口的尺寸。");
-        var bitmap = new Bitmap(Math.Max(1, rect.Right - rect.Left), Math.Max(1, rect.Bottom - rect.Top), System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-        using var graphics = Graphics.FromImage(bitmap);
-        var dc = graphics.GetHdc();
-        bool captured;
-        try { captured = PrintWindow(handle, dc, 2 /* PW_RENDERFULLCONTENT */); }
-        finally { graphics.ReleaseHdc(dc); }
-        if (!captured)
-        {
-            bitmap.Dispose();
-            throw new IOException("无法获取窗口截图。");
-        }
+        var width = Math.Max(1, rect.Right - rect.Left);
+        var height = Math.Max(1, rect.Bottom - rect.Top);
+        window.UpdateLayout();
+        var dpi = VisualTreeHelper.GetDpi(window);
+        var rendered = new RenderTargetBitmap(width, height, dpi.PixelsPerInchX, dpi.PixelsPerInchY, PixelFormats.Pbgra32);
+        rendered.Render(window);
+        var bitmap = new Bitmap(width, height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+        var data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.WriteOnly, bitmap.PixelFormat);
+        try { rendered.CopyPixels(Int32Rect.Empty, data.Scan0, data.Stride * height, data.Stride); }
+        finally { bitmap.UnlockBits(data); }
         return bitmap;
     }
 
@@ -332,5 +366,4 @@ internal static class UiTourRunner
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hWnd);
     [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hWnd, uint message, IntPtr wParam, ref Rect lParam);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
-    [DllImport("user32.dll")] private static extern bool PrintWindow(IntPtr hWnd, IntPtr hdc, uint flags);
 }

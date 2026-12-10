@@ -287,8 +287,14 @@ public sealed partial class LocalVoiceService : IVoiceService, IMeetingVoiceServ
     public void Dispose()
     {
         if (disposed) return;
-        gate.Wait();
-        try { if(disposed)return; disposed=true; extractor?.Dispose(); repository.Dispose(); }
+        // Refuse new work first so shutdown only waits for the operation already running.
+        disposed=true;
+        if (!gate.Wait(TimeSpan.FromSeconds(5)))
+        {
+            System.Diagnostics.Trace.TraceWarning("LocalVoiceService: native model still busy at shutdown; skipping disposal.");
+            return;
+        }
+        try { extractor?.Dispose(); repository.Dispose(); }
         finally { gate.Release(); }
     }
 }

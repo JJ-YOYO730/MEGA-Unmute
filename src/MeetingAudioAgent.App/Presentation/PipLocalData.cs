@@ -34,6 +34,35 @@ internal sealed class PipLocalData(string profile)
         catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException) { return false; }
     }
 
+    /// <summary>True the first time <paramref name="moment"/> is asked for on <paramref name="day"/> (greeting, wave, page flip).</summary>
+    internal bool TryOnce(string moment, DateOnly day)
+    {
+        var path = Path.Combine(profile, "pip-moments.json");
+        try
+        {
+            var moments = Read<Dictionary<string, DateOnly>>(path) ?? [];
+            if (moments.GetValueOrDefault(moment) == day) return false;
+            moments[moment] = day;
+            Write(path, moments);
+            return true;
+        }
+        catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException) { return false; }
+    }
+
+    /// <summary>The user's birthday (month and day, stored with year 2000), entered on the Me card.</summary>
+    internal DateOnly? ReadBirthday()
+    {
+        try { return Read<DateOnly?>(Path.Combine(profile, "pip-birthday.json")); }
+        catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException) { return null; }
+    }
+
+    internal void SaveBirthday(DateOnly? birthday)
+    {
+        var path = Path.Combine(profile, "pip-birthday.json");
+        if (birthday is null) { if (File.Exists(path)) File.Delete(path); return; }
+        Write(path, new DateOnly(2000, birthday.Value.Month, birthday.Value.Day));
+    }
+
     internal long? Mark(CaptureStatus recording, DateTimeOffset now)
     {
         if (!recording.IsRecording || recording.Report is not { Id: var id, EndedAt: null, StartedAt: var start }
@@ -64,5 +93,36 @@ internal sealed class PipLocalData(string profile)
             File.Move(temporary, path, overwrite: true);
         }
         finally { if (File.Exists(temporary)) File.Delete(temporary); }
+    }
+
+    private string LetterPath => Path.Combine(profile, "pip-letter-read.txt");
+    private string StickerPath => Path.Combine(profile, "pip-stickers.json");
+
+    /// <summary>Whether the weekly letter for the week starting <paramref name="week"/> has been opened.</summary>
+    internal bool LetterRead(DateOnly week)
+    {
+        try { return File.Exists(LetterPath) && File.ReadAllText(LetterPath).Trim() == week.ToString("yyyy-MM-dd"); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return true; }
+    }
+
+    internal void MarkLetterRead(DateOnly week)
+    {
+        Directory.CreateDirectory(profile);
+        File.WriteAllText(LetterPath, week.ToString("yyyy-MM-dd"));
+    }
+
+    /// <summary>Saves the sticker levels and returns the stickers that went up since last time (none on the very first run).</summary>
+    internal IReadOnlyList<string> RaiseStickers(IReadOnlyDictionary<string, int> levels)
+    {
+        Dictionary<string, int>? before;
+        try { before = Read<Dictionary<string, int>>(StickerPath); }
+        catch (Exception error) when (error is IOException or JsonException or UnauthorizedAccessException) { return []; }
+        var raised = before is null ? [] : levels.Where(item => item.Value > before.GetValueOrDefault(item.Key)).Select(item => item.Key).ToArray();
+        if (before is null || raised.Length > 0 || levels.Count != before.Count)
+        {
+            try { Write(StickerPath, levels); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+        return raised;
     }
 }

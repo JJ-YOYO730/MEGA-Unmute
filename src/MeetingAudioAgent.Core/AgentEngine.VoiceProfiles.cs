@@ -133,8 +133,18 @@ public sealed partial class AgentEngine
                 (deferred > 0 ? $" 另有 {deferred} 组暂无法读取音频或提取声音，下次启动会重试。" : ""));
     }
 
+    /// <summary>Quiet speech is now level-matched before analysis; scopes it used to reject are extracted once more.</summary>
+    internal const string QuietSpeechMigration = "quiet-speech-gain-v1";
+
     private async Task PrepareHistoricalVoiceCacheAsync(CancellationToken ct)
     {
+        if (voice is IMeetingVoiceService && store.VoiceMigrationPending(QuietSpeechMigration))
+        {
+            // Only chunks whose processing audio still exists; others keep their markers instead of turning into "missing input".
+            var ready = VoiceCacheRecordings().SelectMany(recording => store.GetChunks(recording.Id))
+                .Where(chunk => chunk.State == ChunkState.Completed && File.Exists(chunk.WavPath)).Select(chunk => chunk.Id).ToArray();
+            store.ResetFailedVoiceInputs(ready, QuietSpeechMigration);
+        }
         // This one-time local migration is independent of re-matching. Modern chunks are cached
         // as part of ordinary transcription, while their verified processing WAV is available.
         foreach (var recording in VoiceCacheRecordings().OrderBy(recording => recording.SegmentRecordingIds is { Count: > 0 }))
@@ -178,7 +188,7 @@ public sealed partial class AgentEngine
         foreach (var person in (await voice.GetPersonsAsync(ct).ConfigureAwait(false)).Where(person => person.SampleCount > 0))
             profiles.AddRange((await voice.GetSamplesAsync(person.Id, ct).ConfigureAwait(false)).Where(sample => !sample.IsPaused).Select(sample => $"{person.Id:N}/{sample.Id:N}"));
         var revision = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-            $"meeting-voice-v3/{OverlapPaddingMs}|" + meetingVoice.EmbeddingVersion + "|" + string.Join(',', profiles.Order(StringComparer.Ordinal)))));
+            $"meeting-voice-v5/{OverlapPaddingMs}|" + meetingVoice.EmbeddingVersion + "|" + string.Join(',', profiles.Order(StringComparer.Ordinal)))));
         var completed = store.GetVoiceMatchCheckpoints(revision);
         foreach (var recording in VoiceCacheRecordings().Where(recording => recording.CombinedRecordingId is null))
         {
@@ -297,6 +307,8 @@ public sealed partial class AgentEngine
                 onlyUnassigned, libraryClock.GetUtcNow(), affected);
         var cache = store.GetSpeakerEmbeddings(recording.Id).ToDictionary(entry => (entry.ChunkId, entry.Speaker));
         var rangesByScope = new Dictionary<string, IReadOnlyList<TimeRange>>(StringComparer.Ordinal);
+        // The vector is computed from at most 60 s of a scope's clean speech, but the name it yields applies to all of it.
+        var coverageByScope = new Dictionary<string, IReadOnlyList<TimeRange>>(StringComparer.Ordinal);
         var missingScopeInputs = new HashSet<string>(StringComparer.Ordinal);
         var inputs = groups.Select(group =>
         {
@@ -305,6 +317,7 @@ public sealed partial class AgentEngine
             var scope = rawByChunk[chunk.Id].Where(line => line.RawSpeakerId == first.RawSpeakerId).ToArray();
             var ranges = MatchingRanges(scope, rawByChunk[chunk.Id], chunk);
             rangesByScope.Add(group.Key, ranges);
+            coverageByScope.Add(group.Key, CoverageRanges(scope, rawByChunk[chunk.Id], chunk));
             var clusteringOnly = ShortMatchingRanges(ranges);
             var prepared = cache.TryGetValue((chunk.Id, first.RawSpeakerId!), out var entry) && entry.InputVersion ==
                 ScopeInputVersion(meetingVoice, chunk, ranges, clusteringOnly);
@@ -378,7 +391,7 @@ public sealed partial class AgentEngine
                             MissingInput = missingSlice, MeetingMatchedPersonId = match.PersonId });
                     continue;
                 }
-                if (line.RecognitionWarning is not null || !CoveredByVoiceRanges(line, ranges))
+                if (line.RecognitionWarning is not null || !CoveredByVoiceRanges(line, coverageByScope[group.Key]))
                 {
                     decisions.Add(line.Id, new(speakerKey, speakerNumber, null, null, null));
                     continue;
@@ -417,9 +430,67 @@ public sealed partial class AgentEngine
         return ConfirmedVoiceRanges(qualified, chunk.DurationMs);
     }
 
+    /// <summary>
+    /// The lines a scope's name applies to, without the 60 s scoring limit of <see cref="MatchingRanges"/>. A sentence that
+    /// only briefly overlaps another voice is still mostly this speaker, so it takes the scope's name as a whole.
+    /// </summary>
+    private static IReadOnlyList<TimeRange> CoverageRanges(IEnumerable<Utterance> group, IEnumerable<Utterance> chunkLines, Chunk chunk) =>
+        MatchingRanges(group, chunkLines, chunk).Count == 0 ? []
+            : ConfirmedVoiceRanges(group.Where(line => IsSingleVoice(line, chunkLines, chunk, useManualLabels: false)
+                || BriefOverlapPieces(line, chunkLines, chunk).Count > 0), chunk.DurationMs);
+
+    private const long BriefOverlapLimitMs = 1500;
+    private const double BriefOverlapShare = 0.3;
+    private const int BriefOverlapPaddingMs = 300;
+
+    /// <summary>
+    /// Clean parts of a sentence that shares at most 1.5 s (and under 30%) with other speech. The shared part and a short
+    /// margin are cut out so the voice vector hears only this speaker. Empty for anything else.
+    /// </summary>
+    internal static IReadOnlyList<Utterance> BriefOverlapPieces(Utterance line, IEnumerable<Utterance> chunkLines, Chunk chunk)
+    {
+        if (!HasReliableVoiceRange(line, chunk.DurationMs) || string.IsNullOrWhiteSpace(line.RawSpeakerId)
+            || chunk.NonSpeechRanges?.Any(range => line.LocalStartMs >= range.StartMs && line.LocalEndMs <= range.EndMs) == true) return [];
+        long start = line.LocalStartMs!.Value, end = line.LocalEndMs!.Value;
+        var shared = new List<(long Start, long End)>();
+        foreach (var other in chunkLines)
+        {
+            if (other.Id == line.Id || !(other.LocalStartMs < end && start < other.LocalEndMs)) continue;
+            if (other.TimingWarning is not null) return [];
+            shared.Add((Math.Max(start, other.LocalStartMs!.Value), Math.Min(end, other.LocalEndMs!.Value)));
+        }
+        if (shared.Count == 0) return [];
+        long sharedMs = 0, cursor = start;
+        foreach (var (from, to) in shared.OrderBy(span => span.Start))
+        {
+            sharedMs += Math.Max(0, to - Math.Max(cursor, from));
+            cursor = Math.Max(cursor, to);
+        }
+        if (sharedMs > BriefOverlapLimitMs || sharedMs > (end - start) * BriefOverlapShare) return [];
+        var cut = shared.Select(span => (Start: span.Start - BriefOverlapPaddingMs, End: span.End + BriefOverlapPaddingMs))
+            .Concat((chunk.NonSpeechRanges ?? []).Select(quiet => (Start: quiet.StartMs, End: quiet.EndMs)))
+            .Where(span => span.End > start && span.Start < end).OrderBy(span => span.Start);
+        var pieces = new List<Utterance>();
+        cursor = start;
+        foreach (var span in cut)
+        {
+            Add(cursor, Math.Min(end, span.Start));
+            cursor = Math.Max(cursor, span.End);
+        }
+        Add(cursor, end);
+        return pieces;
+
+        void Add(long from, long to)
+        {
+            if (to - from >= VoiceMatchRequest.MinimumClusteringMs) pieces.Add(line with { LocalStartMs = from, LocalEndMs = to });
+        }
+    }
+
     private static IReadOnlyList<TimeRange> MatchingRanges(IEnumerable<Utterance> group, IEnumerable<Utterance> chunkLines, Chunk chunk)
     {
-        var ranges = ConfirmedVoiceRanges(group.Where(line => IsSingleVoice(line, chunkLines, chunk, useManualLabels: false)), chunk.DurationMs);
+        var voiced = group.SelectMany(line => IsSingleVoice(line, chunkLines, chunk, useManualLabels: false)
+            ? [line] : BriefOverlapPieces(line, chunkLines, chunk));
+        var ranges = ConfirmedVoiceRanges(voiced, chunk.DurationMs);
         var remaining = (long)VoiceMatchRequest.MaximumScoredVoiceMs;
         var scored = new List<TimeRange>();
         foreach (var range in ranges)

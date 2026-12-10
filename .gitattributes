@@ -1,3 +1,15 @@
+# Store text with LF in the repository; Windows checkouts get CRLF via core.eol.
+# This keeps commits made from Windows, WSL and CI byte-identical.
+* text=auto
+*.ps1 text eol=crlf
+*.nsi text eol=crlf
+*.sln text eol=crlf
+*.png binary
+*.ico binary
+*.bmp binary
+*.ttf binary
+*.onnx binary
+*.mp3 binary
 # Approved prompt/template hashes cover their original bytes, including CRLF.
 assets/minutes/* -text whitespace=cr-at-eol
 # These files must match the corresponding FFmpeg source-kit records byte for byte.

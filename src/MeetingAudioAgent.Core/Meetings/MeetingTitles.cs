@@ -14,7 +14,7 @@ public static partial class MeetingTitles
         string.IsNullOrWhiteSpace(meeting.Capture?.Title) ? Path.GetFileNameWithoutExtension(meeting.RecordingName) : meeting.Capture.Title.Trim();
 
     internal static bool IsDefault(StoredMeeting meeting, string original) =>
-        GenericLabel(original) is not null || meeting.Capture is null ||
+        GenericLabel(original) is not null || meeting.Capture is null || QuickMeeting().IsMatch(original.Trim()) ||
         SameName(original, Path.GetFileNameWithoutExtension(meeting.RecordingName)) || AudioFilename().IsMatch(original);
 
     internal static string ForTranscriptExport(string? savedTitle, string? captureTitle, string recordingName, bool isCombined)
@@ -76,14 +76,12 @@ public static partial class MeetingTitles
 
     internal static string? ExtractTitle(MinutesArtifact artifact, string original, string recordingName)
     {
-        if (UsableTitle(artifact.Auxiliary.Title, original, recordingName) is { } saved) return saved;
-
-        try
-        {
-            if (JsonNode.Parse(artifact.DataJson) is JsonObject data
-                && TitleFromData(data, original, recordingName) is { } title) return title;
-        }
+        JsonObject? data = null;
+        try { data = JsonNode.Parse(artifact.DataJson) as JsonObject; }
         catch (JsonException) { /* A legacy artifact may only have its saved plain-text representation. */ }
+
+        if (UsableTitle(Untruncated(artifact.Auxiliary.Title, data), original, recordingName) is { } saved) return saved;
+        if (data is not null && TitleFromData(data, original, recordingName) is { } title) return title;
 
         using var reader = new StringReader(artifact.PlainText ?? "");
         for (var index = 0; index < 6 && reader.ReadLine() is { } line; index++)
@@ -96,7 +94,7 @@ public static partial class MeetingTitles
 
     internal static string? TitleFromData(JsonObject data, string original, string recordingName)
     {
-        if (UsableTitle(Text(data), original, recordingName) is { } title) return title;
+        if (UsableTitle(Untruncated(Text(data), data), original, recordingName) is { } title) return title;
 
         foreach (var group in new[] { "topics", "chapters" })
         {
@@ -119,8 +117,48 @@ public static partial class MeetingTitles
 
         var boundaries = StringInfo.ParseCombiningCharacters(text);
         if (boundaries.Length < 2) return null;
-        return boundaries.Length <= MaxLength ? text
-            : text[..boundaries[MaxLength]].TrimEnd(' ', '·', '、', '，', ',', '；', ';', '：', ':', '-');
+        return boundaries.Length <= MaxLength ? text : Shorten(text, boundaries[MaxLength]);
+    }
+
+    /// <summary>Cuts a long title without splitting a Latin word or number and without ending on a joining word.</summary>
+    internal static string Shorten(string text, int cut)
+    {
+        static bool Word(char value) => char.IsAsciiLetterOrDigit(value);
+        if (Word(text[cut - 1]) && Word(text[cut]))
+        {
+            var start = cut;
+            while (start > 0 && Word(text[start - 1])) start--;
+            if (start > 0) cut = start;
+        }
+        var shortened = text[..cut];
+        string previous;
+        do
+        {
+            previous = shortened;
+            shortened = shortened.TrimEnd(' ', '·', '、', '，', ',', '；', ';', '：', ':', '-', '/', '（', '(');
+            foreach (var joiner in new[] { "以及", "及", "与", "和", "并", "或" })
+                if (shortened.Length > joiner.Length + 1 && shortened.EndsWith(joiner, StringComparison.Ordinal))
+                { shortened = shortened[..^joiner.Length]; break; }
+        } while (shortened != previous);
+        return shortened.Length == 0 ? text[..cut] : shortened;
+    }
+
+    /// <summary>
+    /// Earlier versions stored a title cut at <see cref="MaxLength"/> characters. When that title is the start of a
+    /// longer section heading, use the heading so it can be shortened at a sensible place.
+    /// </summary>
+    private static string? Untruncated(string? title, JsonObject? data)
+    {
+        if (string.IsNullOrWhiteSpace(title) || data is null) return title;
+        var prefix = title.Trim();
+        foreach (var group in new[] { "topics", "chapters" })
+        {
+            if (data[group] is not JsonArray headings) continue;
+            foreach (var heading in headings.OfType<JsonObject>())
+                if (Text(heading)?.Trim() is { } full && full.Length > prefix.Length
+                    && full.StartsWith(prefix, StringComparison.Ordinal)) return full;
+        }
+        return title;
     }
 
     private static bool SameName(string left, string right) => left.Trim().Equals(right.Trim(), StringComparison.OrdinalIgnoreCase);
@@ -134,7 +172,8 @@ public static partial class MeetingTitles
         "钉钉会议" or "钉钉" or "dingtalk" or "dingtalk会议" or "dingtalkmeeting" => "钉钉会议",
         "飞书会议" or "飞书" or "feishu会议" or "larkmeeting" => "飞书会议",
         "腾讯会议" or "wemeet" or "wemeet会议" or "wemeetapp会议" or "tencentmeeting" => "腾讯会议",
-        "企业微信会议" or "企业微信" or "wecom" or "wecommeeting" or "wwmapp会议" => "企业微信会议",
+        "企业微信会议" or "企业微信" or "wecom" or "wecommeeting" or "wwmapp" or "wwmapp会议" or "wxwork" or "wxwork会议"
+            or "wxworkmeeting" => "企业微信会议",
         "微信会议" or "wechatmeeting" => "微信会议",
         "zoom会议" or "zoommeeting" => "Zoom 会议",
         "teams会议" or "teamsmeeting" or "microsoftteamsmeeting" => "Teams 会议",
@@ -152,6 +191,10 @@ public static partial class MeetingTitles
 
     [GeneratedRegex(@"\s+")]
     private static partial Regex Whitespace();
+
+    /// <summary>Tencent Meeting and WeCom name an unscheduled meeting "&lt;host&gt;的快速会议".</summary>
+    [GeneratedRegex(@"^\S{1,24}的快速会议$")]
+    private static partial Regex QuickMeeting();
 
     [GeneratedRegex(@"[\s\p{Pd}_·]+")]
     private static partial Regex TitleSeparators();

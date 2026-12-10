@@ -308,7 +308,7 @@ internal sealed class WasapiCaptureRecording
         }
         catch (Exception ex)
         {
-            System.Diagnostics.Debug.WriteLine("无法打开录音端点：" + ex.Message);
+            AppLog.Write("Capture", $"无法打开录音端点（{channel}）：{ex}");
             try { endpoint?.Dispose(); }
             catch (Exception) { }
             return null;

@@ -20,6 +20,24 @@
       <button type="button" class="btn text sm" data-quirk-off>不再显示</button></section>`;
   };
 
+  // Pip's letter: a few warm sentences built from the same numbers, no model involved.
+  const letter = r => {
+    if (!r.meetingCount) return '';
+    const lines = [`这周你一共开了 <b>${r.meetingCount}</b> 场会${r.completedCount ? `，办完了 <b>${r.completedCount}</b> 件事` : ''}。`];
+    if (r.topics.length) lines.push(`聊得最多的是「${esc(r.topics[0].text)}」${r.topics[1] ? `，还有「${esc(r.topics[1].text)}」` : ''}。`);
+    if (r.frequentPeople.length) lines.push(`和 ${r.frequentPeople.map(p => esc(p.text)).join('、')} 见得最多。`);
+    if (r.blocked.length) lines.push(`有 ${r.blocked.length} 件事还卡着，下周记得推一推。`);
+    else if (r.completedCount) lines.push('没有卡住的事，干得漂亮。');
+    if (r.quotes?.length) lines.push('顺手帮你记下了本周金句，在下面。');
+    return `<section class="card week-section week-letter"><h2>Pip 的来信</h2><p>${lines.join('')}</p><p class="week-sign">—— 你的 Pip</p></section>`;
+  };
+  const quotes = items => items.length ? `<section class="card week-section"><h2>本周金句</h2><ul>${items.map(q =>
+    `<li><strong>“${esc(q.text)}”</strong><div class="week-sources"><button type="button" class="btn text sm" data-week-meeting="${esc(q.meeting)}">${esc(q.meetingTitle)}</button></div></li>`).join('')}</ul></section>` : '';
+  const timelines = items => items.length ? `<section class="card week-section week-timelines"><h2>项目进展</h2>${items.map(t =>
+    `<details${t === items[0] ? ' open' : ''}><summary><b>${esc(t.label)}</b> <span class="muted">共 ${t.total} 场</span></summary><ol class="timeline">${t.meetings.map(m =>
+      `<li class="${m.thisWeek ? 'now' : ''}"><button type="button" class="btn text sm" data-week-meeting="${esc(m.id)}">${esc(m.day || '')} ${esc(m.title)}</button>${m.decisions.length
+        ? `<ul>${m.decisions.map(d => `<li>${esc(d)}</li>`).join('')}</ul>` : ''}</li>`).join('')}</ol></details>`).join('')}</section>` : '';
+
   async function open(week = null) {
     const token = ++revision;
     $('#page').hidden = true;
@@ -41,7 +59,10 @@
         <span><b class="num">${result.meetingCount}</b> 场会议</span>
         <span><b class="num">${result.completedCount}</b> 项完成</span>
         <span><b class="num">${result.newCount}</b> 项新增</span></section>`
+        + letter(result)
         + section('主要主题', result.topics)
+        + timelines(result.timelines || [])
+        + quotes(result.quotes || [])
         + section('卡住的事', result.blocked)
         + section('常见参会人', result.frequentPeople)
         + catchphrases(result.catchphrases || []);
@@ -87,6 +108,8 @@ ${list(r.blocked)}` : ''].filter(Boolean).join('\n\n');
     event.target.closest('.week-quirk')?.remove();
   });
   content.onclick = event => {
+    const meeting = event.target.closest('[data-week-meeting]');
+    if (meeting) { void bridge.call('weekly-meeting', { id: meeting.dataset.weekMeeting }).catch(error => toast(error.message, null, 'error')); return; }
     const target = event.target.closest('[data-week-source]');
     if (target && sources[Number(target.dataset.weekSource)])
       void bridge.call('weekly-source', sources[Number(target.dataset.weekSource)]).catch(error => toast(error.message, null, 'error'));

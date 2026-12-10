@@ -4,17 +4,18 @@ using System.Windows.Automation;
 using System.Windows.Threading;
 using MeetingAudioAgent.Core.Assistant;
 
+using MeetingAudioAgent.App.Presentation;
 namespace MeetingAudioAgent.App;
 
 public partial class MainWindow
 {
     private readonly DispatcherTimer _followUpTimer = new(DispatcherPriority.Background) { Interval = TimeSpan.FromMinutes(1) };
     private readonly CancellationTokenSource _followUpLifetime = new();
-    private bool _followUpBalloon;
     private Task _reminderCheck = Task.CompletedTask;
     private bool _reminderCheckRequested;
     private bool _followUpReminderProblem;
     private bool _followUpsDue;
+    private int _followUpsDueCount;
 
     private void ConnectFollowUps()
     {
@@ -67,8 +68,13 @@ public partial class MainWindow
                 AssistantBadge.Visibility = dueCount == 0 ? Visibility.Collapsed : Visibility.Visible;
                 AutomationProperties.SetName(NavAssistant, dueCount == 0 ? "我的跟进，Ctrl+3" : $"我的跟进，{dueCount} 项今日或逾期提醒，Ctrl+3");
                 NavAssistant.ToolTip = dueCount == 0 ? "我的跟进（Ctrl+3）" : $"{dueCount} 项今日或逾期提醒（Ctrl+3）";
+                var cleared = _followUpsDueCount > 0 && dueCount == 0;
                 _followUpsDue = dueCount != 0;
+                _followUpsDueCount = dueCount;
                 RefreshTrayIcon();
+                UpdateFloatingPip();
+                RequestPipNotes();
+                if (cleared) _floatingPip?.Acknowledge();
 
                 if (TrayBalloonAvailable && !Assistant.IsWritingReminderSettings)
                     await SendDueTrayNotificationsAsync(cancellation);
@@ -99,8 +105,7 @@ public partial class MainWindow
 
             // The OS controls display after this call. Retrying an attempted delivery can produce a duplicate.
             unsent = claimed.Except(eligible).ToArray();
-            tray.ShowBalloonTip(5500, $"{App.ProductName} · 跟进提醒", $"{eligible.Count} 项跟进已到期。点击查看。", System.Windows.Forms.ToolTipIcon.Info);
-            _followUpBalloon = true;
+            tray.ShowBalloon(TrayBalloonKind.FollowUp, 5500, $"{App.ProductName} · 跟进提醒", $"{eligible.Count} 项跟进已到期。点击查看。", System.Windows.Forms.ToolTipIcon.Info);
         }
         finally
         {
@@ -116,7 +121,6 @@ public partial class MainWindow
 
     private void ShowFollowUpsFromTray()
     {
-        _followUpBalloon = false;
         ShowFromTray();
         Navigate(AppPage.Assistant);
         Assistant.Sections.SelectedItem = Assistant.FollowUpTab;

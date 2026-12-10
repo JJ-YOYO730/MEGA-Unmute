@@ -28,7 +28,7 @@ public sealed class TextCompletionClient : ITextCompletionClient, IDisposable
         this.settings = settings; this.credentials = credentials;
         this.usageStore = usageStore;
         ownsHttp = httpClient is null;
-        http = httpClient ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false })
+        http = httpClient ?? new HttpClient(MeetingAudioAgent.Core.Net.ApiHttp.CreateHandler())
             { Timeout = Timeout.InfiniteTimeSpan };
         limiter = new(settings);
     }

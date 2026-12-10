@@ -28,6 +28,7 @@ public sealed partial class AgentEngine
     private bool recoveringSavedResponses;
     private readonly SemaphoreSlim pumpWake = new(0, 1);
     private static readonly TimeSpan AsrIdleWait = TimeSpan.FromSeconds(1);
+    private static readonly TimeSpan MinInFlightWait = TimeSpan.FromMilliseconds(100);
     private void WakePump() { try { if (pumpWake.CurrentCount == 0) pumpWake.Release(); } catch (SemaphoreFullException) { } }
 
     private async Task RunAsync()
@@ -57,7 +58,7 @@ public sealed partial class AgentEngine
                 }
                 asrInFlight = active.Count != 0 || preparation is not null;
                 // Uncertain results and delayed retries do not require in-flight polling.
-                if (!paused && asrInFlight) await Task.Delay(100, lifetime.Token).ConfigureAwait(false);
+                if (!paused && asrInFlight) await WaitForInFlightProgressAsync(wait).ConfigureAwait(false);
                 else await pumpWake.WaitAsync(wait, lifetime.Token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { break; }
@@ -81,6 +82,19 @@ public sealed partial class AgentEngine
     {
         if (chunk.State != ChunkState.Pending || !CanSend(recording, chunk)) return null;
         return chunk.NextAttemptAtUtc is { } due && due > now ? due - now : TimeSpan.Zero;
+    }
+
+    /// <summary>Waits until an in-flight request or preparation finishes, the pump is woken, or the
+    /// next pacing deadline passes. Capacity only grows when work finishes or a response arrives (which
+    /// wakes the pump), so this replaces re-reading the library every 100 ms during transcription.</summary>
+    private async Task WaitForInFlightProgressAsync(TimeSpan wait)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        var signals = active.Values.Select(work => work.Task).Append(preparation).OfType<Task>()
+            .Append(pumpWake.WaitAsync(wait < MinInFlightWait ? MinInFlightWait : wait, stop.Token)).ToArray();
+        try { await Task.WhenAny(signals).ConfigureAwait(false); }
+        finally { stop.Cancel(); }
+        lifetime.Token.ThrowIfCancellationRequested();
     }
 
     private TimeSpan StageReadyRequests(IReadOnlyList<Recording> recordings)
@@ -203,6 +217,7 @@ public sealed partial class AgentEngine
                 ? await dashScope.TranscribeScheduledAsync(request, Submit, lifetime.Token).ConfigureAwait(false)
                 : await Submit(() => asr.TranscribeAsync(request, lifetime.Token)).ConfigureAwait(false);
             work.AwaitingResponse = false;
+            WakePump(); // frees a preparation slot before this work finishes
             if (response is null || attempt is null) return;
 
             Interlocked.Exchange(ref networkFailures, 0);

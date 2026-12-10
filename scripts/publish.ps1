@@ -1,6 +1,6 @@
 ﻿[CmdletBinding()]
 param(
-    [string]$Version = '0.19.0',
+    [string]$Version = '',
     [string]$DotnetPath,
     [string]$NsisCompiler,
     [string]$FfmpegBinaryPath,
@@ -13,6 +13,10 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'package-common.ps1')
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+if (-not $Version) {
+    $props = [xml](Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\Directory.Build.props') -Raw)
+    $Version = [string]$props.Project.PropertyGroup.Version
+}
 if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { throw 'Version must have three or four numeric parts.' }
 $versionParts = @($Version.Split('.'))
 while ($versionParts.Count -lt 4) { $versionParts += '0' }

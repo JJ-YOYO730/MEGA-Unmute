@@ -1,9 +1,13 @@
 ﻿[CmdletBinding()]
-param([string]$Version = '0.19.0', [switch]$VersionedPublish)
+param([string]$Version = '', [switch]$VersionedPublish)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'package-common.ps1')
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
+if (-not $Version) {
+    $props = [xml](Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\Directory.Build.props') -Raw)
+    $Version = [string]$props.Project.PropertyGroup.Version
+}
 if ($Version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') { throw 'Version must have three or four numeric parts.' }
 $publishRelative = if ($VersionedPublish) { "artifacts/publish/$Version/win-x64" } else { 'artifacts/publish/win-x64' }
 $publish = Assert-SafeArtifactPath (Join-Path $repo $publishRelative) $repo

@@ -8,6 +8,7 @@ namespace MeetingAudioAgent.Core.Export;
 
 public static class ExportService
 {
+    private static readonly JsonSerializerOptions ExportJson = new() { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
     public static ExportResult Export(TranscriptDocument document, ExportFormat format, string path)
         => Export(document, format, path, AtomicFile.WriteAllText);
 
@@ -20,7 +21,7 @@ public static class ExportService
             // can still contain an excluded voice's exact words even on a visible turn.
             if (document.Speakers.Any(speaker => speaker.IsExcluded) || document.AllUtterances.Count > document.Utterances.Count)
                 document = document with { Utterances = document.Utterances.Select(line => line with { OriginalSentenceText = null, OriginalWordsJson = null }).ToArray() };
-            writeText(path, JsonSerializer.Serialize(document, new JsonSerializerOptions { WriteIndented = true, Converters = { new JsonStringEnumConverter() } }));
+            writeText(path, JsonSerializer.Serialize(document, ExportJson));
             return new(path, document.Utterances.Count, warnings);
         }
         if (format == ExportFormat.Markdown) output.AppendLine("# " + document.Recording.Name).AppendLine().AppendLine($"状态：{document.Recording.State}").AppendLine();

@@ -1,3 +1,5 @@
+using Microsoft.Data.Sqlite;
+
 namespace MeetingAudioAgent.Core.Storage;
 
 public sealed partial class SqliteRepository
@@ -27,6 +29,41 @@ public sealed partial class SqliteRepository
             var pending = new HashSet<Guid>();
             while (reader.Read()) pending.Add(Guid.Parse(reader.GetString(0)));
             return pending;
+        }
+    }
+
+    internal bool VoiceMigrationPending(string name)
+    {
+        lock (gate)
+        {
+            using var db = Open();
+            using var command = db.CreateCommand();
+            command.CommandText = "SELECT NOT EXISTS(SELECT 1 FROM voice_migrations WHERE name=$name)";
+            command.Parameters.AddWithValue("$name", name);
+            return Convert.ToInt64(command.ExecuteScalar()) != 0;
+        }
+    }
+
+    /// <summary>
+    /// Forgets failed (empty) voice inputs and the per-chunk "prepared" markers of the given chunks, then records the migration.
+    /// Successful vectors are kept: their input versions still match, so only the failed scopes are extracted again.
+    /// </summary>
+    internal void ResetFailedVoiceInputs(IReadOnlyCollection<Guid> chunkIds, string migration)
+    {
+        lock (gate)
+        {
+            using var db = Open();
+            using var transaction = db.BeginTransaction();
+            using var command = db.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = "DELETE FROM speaker_embeddings WHERE chunk_id=$chunk AND embedding IS NULL";
+            var chunk = command.Parameters.Add("$chunk", SqliteType.Text);
+            foreach (var id in chunkIds) { chunk.Value = id.ToString(); command.ExecuteNonQuery(); }
+            command.Parameters.Clear();
+            command.CommandText = "INSERT OR IGNORE INTO voice_migrations VALUES($name)";
+            command.Parameters.AddWithValue("$name", migration);
+            command.ExecuteNonQuery();
+            transaction.Commit();
         }
     }
 

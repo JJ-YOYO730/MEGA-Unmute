@@ -600,6 +600,30 @@ public sealed partial class ConfirmedPersonAssignmentTests
     }
 
     [Fact]
+    public async Task AMatchedSpeakerIsNamedBeyondTheSixtySecondsUsedForTheVector()
+    {
+        await using var fixture = new Fixture();
+        // A three-minute chunk in which one speaker talks for two minutes without interruption.
+        var path = Path.Combine(Path.GetTempPath(), "MeetingAudioAgent-AssignmentTests", Guid.NewGuid().ToString("N") + ".wav");
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllBytes(path, []);
+        var chunk = new Chunk(Guid.NewGuid(), fixture.RecordingId, 0, "fixture", path, 0, 16000 * 180, 16000, new string('A', 64), ChunkState.Completed);
+        fixture.Store.SaveChunk(chunk);
+        var lines = Enumerable.Range(0, 4).Select(i => fixture.Line(chunk, i, i * 30_000, i * 30_000 + 29_000)).ToArray();
+        fixture.Store.SaveUtterances(lines);
+        var person = Guid.NewGuid();
+        fixture.Voice.IndependentMatches[$"chunk:{chunk.Id:N}:0"] = person;
+        try
+        {
+            await fixture.Engine.RematchAsync(chunk.RecordingId);
+            // The vector request stays capped at 60 s of speech; the name covers every clean line of the scope.
+            Assert.Equal(60_000, fixture.Voice.ExtractionRequests.Single().Ranges.Sum(range => range.EndMs!.Value - range.StartMs!.Value));
+            Assert.All(fixture.Store.GetUtterances(chunk.RecordingId), line => Assert.Equal(person, line.PersonId));
+        }
+        finally { File.Delete(path); }
+    }
+
+    [Fact]
     public async Task ClearPiecesOnOppositeSidesOfAnInterruptionCannotVoteForDifferentPeople()
     {
         await using var fixture = new Fixture();

@@ -109,7 +109,7 @@ public partial class MainWindow
                             if (!string.IsNullOrWhiteSpace(line.Text))
                                 lines.Add(new(summary.Id, detail.Meeting.Title, line.UtteranceId.ToString("N"), line.Speaker, line.Text, line.StartMs));
                     }
-                    catch (Exception ex) when (ex is not OperationCanceledException) { }
+                    catch (Exception ex) when (ex is not OperationCanceledException) { AppLog.Write("CommandPalette", $"跳过无法读取的会议 {summary.Id}：{ex.Message}"); }
                 }
             }
             finally

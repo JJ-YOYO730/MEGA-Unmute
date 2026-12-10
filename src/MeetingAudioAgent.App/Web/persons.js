@@ -105,7 +105,7 @@ bridge.on('people', state => {
   $('#mePromised').textContent = state.promisedCount;
   $('#meWaiting').textContent = state.waitingCount;
   $('#meStats').hidden = !self;
-  renderBadges(state.badges || [], state.outfits || [], state.outfit, state.allUnlocked);
+  renderBadges(state.badges || [], state.outfits || [], state.outfit, state.allUnlocked, state);
   $('#meCard').hidden = false;
   $('#createPerson').hidden = readOnly;
   $('.person-header').hidden = !selected;
@@ -204,8 +204,10 @@ function renderSummary(state) {
   const task = state.fromYou.rows[0] || state.fromThem.rows[0];
   const commitment = task?.evidence.length ? factLink(task, 'data-source="0"', task.text, 'person-summary-link') : esc(task?.text || '暂无已确认的跟进');
   const date = last?.time ? `<span class="person-meta">${esc(last.time)}</span>` : '';
+  const decided = (state.lastDecided || []).length
+    ? `<div><span class="person-meta">上次聊到</span><strong>${state.lastDecided.map(esc).join('；')}</strong></div>` : '';
   summary.innerHTML = `<div><span class="person-meta">最近共同会议</span><strong>${meeting}</strong>${date}</div>
-    <div><span class="person-meta">共同事项</span><strong>${commitment}</strong></div>`;
+    ${decided}<div><span class="person-meta">共同事项</span><strong>${commitment}</strong></div>`;
 }
 
 async function loadMore(group) {
@@ -453,7 +455,8 @@ $('#habitsList').onclick = async event => {
 bridge.ready();
 
 // Milestones and unlockable Pip headset colors, shown quietly under the Me card.
-function renderBadges(badges, outfits, current, allUnlocked) {
+function renderBadges(badges, outfits, current, allUnlocked, extra = {}) {
+  const covers = extra.covers || [], firsts = extra.firsts || [], stickers = extra.stickers || [];
   let box = document.getElementById('meBadges');
   if (!box) {
     box = document.createElement('div'); box.id = 'meBadges'; box.className = 'me-badges';
@@ -461,16 +464,47 @@ function renderBadges(badges, outfits, current, allUnlocked) {
   }
   box.hidden = !badges.length && !outfits.length;
   box.innerHTML = `${badges.length ? `<div class="badge-row">${badges.map(b => `<span class="badge" title="${esc(b.detail)}">${esc(b.title)}</span>`).join('')}</div>` : ''}
-    <div class="outfit-row"><span class="outfit-label">Pip 耳机</span>${outfits.map(o => `<button type="button" class="outfit${o.key === current ? ' on' : ''}" data-outfit="${esc(o.key)}" style="--c:${esc(o.color)}" ${o.unlocked ? '' : 'disabled'} title="${esc(o.unlocked ? o.name : o.hint)}" aria-label="${esc(o.name)}${o.unlocked ? '' : '（未解锁）'}"></button>`).join('')}
-    ${allUnlocked ? '' : `<button type="button" class="unlock-link" data-unlock-open>口令解锁</button><form class="unlock-form" data-unlock-form hidden><input type="password" autocomplete="off" placeholder="管理员口令" aria-label="管理员口令"><button class="btn plain sm">解锁</button></form>`}</div>`;
+    <div class="outfit-row"><span class="outfit-label"${allUnlocked ? '' : ' data-unlock-open'}>Pip 耳机</span>${outfits.map(o => {
+      // An earned color says where it came from; a locked one says how to earn it.
+      const tip = o.unlocked ? (o.source ? `${o.name}：${o.source}` : o.name) : `${o.name}：${o.hint}`;
+      return `<button type="button" class="outfit${o.key === current ? ' on' : ''}" data-outfit="${esc(o.key)}" style="--c:${esc(o.color)}" ${o.unlocked ? '' : 'disabled'} title="${esc(tip)}" aria-label="${esc(o.name)}${o.unlocked ? '' : '（未解锁）'}"></button>`;
+    }).join('')}
+    ${allUnlocked ? '' : `<form class="unlock-form" data-unlock-form hidden><input type="password" autocomplete="off" placeholder="管理员口令" aria-label="管理员口令"><button class="btn plain sm">解锁</button></form>`}</div>
+    ${covers.length ? `<div class="outfit-row"><span class="outfit-label">Pip 笔记本</span>${covers.map(c => {
+      const tip = c.unlocked ? `${c.name}：${c.source}` : `${c.name}：${c.hint}`;
+      return `<button type="button" class="cover${c.key === extra.cover ? ' on' : ''}" data-cover="${esc(c.key)}" data-kind="${esc(c.key)}" style="--c:${esc(c.color)}" ${c.unlocked ? '' : 'disabled'} title="${esc(tip)}" aria-label="${esc(c.name)}${c.unlocked ? '' : '（未解锁）'}"></button>`;
+    }).join('')}</div>` : ''}
+    <form class="birthday-row" data-birthday-form title="填了生日，Pip 会在那天戴上纸帽"><label class="outfit-label" for="pipBirthday">生日</label>
+      <input id="pipBirthday" inputmode="numeric" maxlength="5" placeholder="月-日" value="${esc(extra.birthday || '')}" ${extra.readOnly ? 'disabled' : ''} aria-label="生日（月-日）"></form>
+    ${stickers.length ? `<div class="sticker-row" aria-label="话题贴纸"><span class="outfit-label">话题贴纸</span>${stickers.map(s =>
+      `<span class="sticker lv${s.level}" title="聊过 ${s.meetings} 场${s.level < 3 ? `，${s.level === 1 ? 5 : 10} 场会更亮` : ''}">${esc(s.label)}</span>`).join('')}</div>` : ''}
+    ${firsts.length ? `<div class="firsts-row">${firsts.map(f => `<button type="button" class="first-card" data-first-meeting="${esc(f.meeting)}" title="打开这场会">
+      <span class="first-title">${esc(f.title)}</span><span class="first-date">${esc(f.date)}</span><span class="first-meeting">${esc(f.meetingTitle)}</span></button>`).join('')}</div>` : ''}`;
 }
+document.addEventListener('click', e => {
+  const c = e.target.closest('[data-cover]');
+  if (c && !c.disabled) { void bridge.call('cover', { key: c.dataset.cover }).catch(err => toast(err.message, null, 'error')); return; }
+  const f = e.target.closest('[data-first-meeting]');
+  if (f) void bridge.call('open-meeting', { id: f.dataset.firstMeeting }).catch(err => toast(err.message, null, 'error'));
+});
+// Saved when the field loses focus or on Enter; an empty field clears the birthday.
+function saveBirthday(input) {
+  if (input.disabled || input.value === (input.defaultValue || '')) return;
+  void bridge.call('birthday', { value: input.value.trim() }).catch(err => { input.value = input.defaultValue; toast(err.message, null, 'error'); });
+}
+document.addEventListener('focusout', e => { if (e.target.id === 'pipBirthday') saveBirthday(e.target); });
+document.addEventListener('submit', e => {
+  if (!e.target.closest('[data-birthday-form]')) return;
+  e.preventDefault(); saveBirthday(e.target.querySelector('input'));
+});
 document.addEventListener('click', e => {
   const b = e.target.closest('[data-outfit]');
   if (!b || b.disabled) return;
   void bridge.call('outfit', { key: b.dataset.outfit }).catch(err => toast(err.message, null, 'error'));
 });
 
-document.addEventListener('click', e => {
+// The administrator passcode is for testing; it stays out of sight behind a double-click on the label.
+document.addEventListener('dblclick', e => {
   if (!e.target.closest('[data-unlock-open]')) return;
   const form = document.querySelector('[data-unlock-form]');
   form.hidden = false; form.querySelector('input').focus();

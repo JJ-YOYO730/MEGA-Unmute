@@ -250,17 +250,18 @@ public partial class SettingsView : System.Windows.Controls.UserControl
         UiFeedback.Show(Notice, "已恢复上次保存的设置。", StatusTone.Success);
     }
 
-    private async void ManageHotwords_Click(object sender, RoutedEventArgs e) => await _run(ManageHotwordsAsync);
-    private Task ManageHotwordsAsync()
+    // The word list is edited in a modal window. Do not run it through the busy runner: its
+    // "处理中" indicator would stay on top of the window until the window closes.
+    private void ManageHotwords_Click(object sender, RoutedEventArgs e) => ManageHotwords_Show();
+    internal void ManageHotwords_Show()
     {
-        if (!ManageHotwords.IsEnabled) return Task.CompletedTask;
+        if (!ManageHotwords.IsEnabled) return;
         var dialog = new HotwordsWindow(_vm.Settings.AsrHotwords) { Owner = Window.GetWindow(this) };
-        if (dialog.ShowDialog() != true) return Task.CompletedTask;
+        if (dialog.ShowDialog() != true) return;
         var saved = _vm.SettingsService.Load();
         saved.AsrHotwords = dialog.Terms.ToList();
         _vm.SettingsService.Save(saved);
         _vm.Settings.AsrHotwords = saved.AsrHotwords;
-        return Task.CompletedTask;
     }
     private async void Save_Click(object sender, RoutedEventArgs e) => await _run(SaveCurrentAsync);
     public async Task SaveCurrentAsync()
@@ -339,6 +340,22 @@ public partial class SettingsView : System.Windows.Controls.UserControl
         finally { _installCancellation.Dispose(); _installCancellation = null; InstallComponent.IsEnabled = true; CancelInstall.IsEnabled = false; WebFormChanged?.Invoke(this, EventArgs.Empty); }
     }
     private void CancelInstall_Click(object sender, RoutedEventArgs e) => _installCancellation?.Cancel();
+    /// <summary>Opens the 「会议纪要」 folder under the export folder shown in the form, or the export folder itself.</summary>
+    private void OpenArchiveFolder()
+    {
+        var typed = OutputDirectory.Text.Trim();
+        string? root = null;
+        try { root = typed.Length > 0 ? Path.GetFullPath(typed) : _vm.Settings.OutputDirectory; }
+        catch (Exception error) when (error is ArgumentException or NotSupportedException or PathTooLongException) { }
+        if (string.IsNullOrWhiteSpace(root) || !Directory.Exists(root))
+        {
+            UiFeedback.Show(Notice, "导出文件夹不存在，请先选择或保存导出文件夹。", StatusTone.Warning);
+            return;
+        }
+        var archive = Path.Combine(root, "会议纪要");
+        OpenSettingsLink(Directory.Exists(archive) ? archive : root);
+    }
+
     private static void OpenSettingsLink(string address) => Process.Start(new ProcessStartInfo(address) { UseShellExecute = true });
     private void Link_RequestNavigate(object sender, RequestNavigateEventArgs e)
     {

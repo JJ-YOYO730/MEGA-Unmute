@@ -410,12 +410,9 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
 
     private static string? ArchiveTitleOverride(StoredMeeting meeting)
     {
-        var original = MeetingTitles.Original(meeting);
         var metadataTitle = meeting.UserTitle ?? meeting.ManualMinutesTitle;
         if (metadataTitle is null && meeting.TitleBackfill is { Undone: true } undone)
             metadataTitle = undone.OriginalTitle;
-        if (metadataTitle is null && !MeetingTitles.IsDefault(meeting, original))
-            metadataTitle = original;
         if (metadataTitle is null && meeting.TitleBackfill is { } backfill
             && backfill.SourceSpeakerExclusionVersion == meeting.Source.SpeakerExclusionVersion)
             metadataTitle = backfill.SuggestedTitle;
@@ -898,7 +895,7 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
         catch (Exception ex)
         {
             if (ex is GenerationFailureException { InvalidResponse: true, StepKey: { } step })
-                await PersistFailureAsync(() => checkpoint.InvalidateAsync(step, CancellationToken.None).GetAwaiter().GetResult());
+                await PersistFailureAsync(() => checkpoint.InvalidateAsync(step, CancellationToken.None));
             var uncertain = ex is GenerationFailureException { Uncertain: true }
                 || ex is OperationCanceledException;
             await PersistFailureAsync(() => repository.SetJobState(job.Id, uncertain ? MinutesJobState.Uncertain : MinutesJobState.Failed,
@@ -913,11 +910,12 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
         }
     }
 
-    private async Task PersistFailureAsync(Action save)
+    private Task PersistFailureAsync(Action save) => PersistFailureAsync(() => { save(); return Task.CompletedTask; });
+    private async Task PersistFailureAsync(Func<Task> save)
     {
         for (var retry = 0; retry < 3; retry++)
         {
-            try { save(); return; }
+            try { await save(); return; }
             catch (Exception error)
             {
                 backgroundError = "会议任务状态保存失败：" + error.Message;

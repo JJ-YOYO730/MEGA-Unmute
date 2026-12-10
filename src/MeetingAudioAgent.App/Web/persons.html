@@ -39,6 +39,9 @@
         <strong>还没有其他人物</strong>
         <p class="muted">在原始转写中确认人物归属后，即可在这里查看。</p>
       </div>
+      <button class="voice-tidy-entry" id="voiceTidyOpen" type="button" aria-haspopup="dialog" aria-controls="voiceTidyDialog">
+        <svg class="i" aria-hidden="true"><use href="#i-wave"/></svg><span>声音整理</span><b id="voiceTidyCount"></b>
+      </button>
       <div class="people-actions">
         <button class="btn text sm" data-person-action="refresh">刷新档案</button>
       </div>
@@ -123,6 +126,11 @@
     <ul class="person-memory-list" id="personMoreList"></ul>
   </dialog>
   <script src="bridge.js"></script>
+  <dialog class="card person-more-dialog voice-tidy-dialog" id="voiceTidyDialog" aria-labelledby="voiceTidyTitle">
+    <div class="card-h"><h2 id="voiceTidyTitle">声音整理</h2><span class="grow"></span><button type="button" class="btn text sm" id="voiceTidyClose">关闭</button></div>
+    <div id="voiceTidyBody"></div>
+  </dialog>
   <script src="persons.js"></script>
+  <script src="persons-voices.js"></script>
 </body>
 </html>

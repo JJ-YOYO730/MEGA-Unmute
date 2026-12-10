@@ -9,7 +9,7 @@
   const pair = (left, right) => `<div class="settings-pair">${left}${right}</div>`;
   const advanced = (contents, label = '高级') => `<details class="card"><summary>${label}</summary><div class="advanced">${contents}</div></details>`;
   const status = id => `<p id="${id}" role="status"></p>`;
-  const tools = (field, action, label) => `<div class="field-tools">${field}${button(action, label)}</div>`;
+  const tools = (field, action, label, more = '') => `<div class="field-tools">${field}${button(action, label)}${more}</div>`;
   const model = (id, label, action) => `<div class="settings-field">
     <label for="${id}">${label}</label>
     <div class="model-entry"><input id="${id}" autocomplete="off" spellcheck="false" aria-describedby="${id}Status">
@@ -28,7 +28,7 @@
   const groups = [
     ['recording', '录音', card('录音与导出位置',
       inputFolders +
-      tools(text('OutputDirectory', '默认导出文件夹', 'spellcheck="false" title="已采用的完整纪要归档到此处的「会议纪要」文件夹。"'), 'output-folder', '选择…')) +
+      tools(text('OutputDirectory', '默认导出文件夹', 'spellcheck="false" title="已采用的完整纪要归档到此处的「会议纪要」文件夹。"'), 'output-folder', '选择…', button('open-archive', '打开归档'))) +
       '<section class="capture-settings"><h2 title="更改立即生效并保存。">录音设备</h2>' +
       toggle('autoRecordMeetings', '自动录制会议', true) +
       '<label class="settings-field">麦克风<select data-capture="microphoneDeviceId" aria-label="录音麦克风"></select></label>' +

@@ -23,19 +23,39 @@
         <Ellipse Canvas.Left="50" Canvas.Top="40" Width="156" Height="156" Fill="#3293FF"/>
         <Path Data="M120,150 Q128,155 136,150" Stroke="#1F2329" StrokeThickness="4" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
         <Canvas x:Name="Headset">
-          <Canvas.RenderTransform><TranslateTransform x:Name="HeadsetPosition"/></Canvas.RenderTransform>
+          <Canvas.RenderTransform>
+            <TransformGroup><RotateTransform x:Name="HeadsetTilt" CenterX="128" CenterY="118"/><TranslateTransform x:Name="HeadsetPosition"/></TransformGroup>
+          </Canvas.RenderTransform>
           <Path Data="M45,118 A83,83 0 0 1 211,118" Stroke="#FF7A59" StrokeThickness="11" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
           <Path Data="M49,94 H51 A14,14 0 0 1 65,108 V130 A14,14 0 0 1 51,144 H49 A14,14 0 0 1 35,130 V108 A14,14 0 0 1 49,94 Z
                       M205,94 H207 A14,14 0 0 1 221,108 V130 A14,14 0 0 1 207,144 H205 A14,14 0 0 1 191,130 V108 A14,14 0 0 1 205,94 Z" Fill="#FF7A59"/>
           <Path Data="M52,142 Q64,168 102,168" Stroke="#FF7A59" StrokeThickness="5" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
           <Ellipse Canvas.Left="98" Canvas.Top="162" Width="12" Height="12" Fill="#FF7A59"/>
+          <!-- Recording lamp on the right earcup: large enough to read at the 56px floating size. -->
           <Canvas x:Name="HeadsetLight" Opacity="0">
-            <Ellipse Canvas.Left="198" Canvas.Top="111" Width="16" Height="16" Fill="#80302C"/>
-            <Ellipse Canvas.Left="200" Canvas.Top="113" Width="12" Height="12" Fill="#FFE9E4"/>
+            <Ellipse Canvas.Left="190" Canvas.Top="103" Width="32" Height="32" Fill="#E5484D"/>
+            <Ellipse Canvas.Left="197" Canvas.Top="110" Width="18" Height="18" Fill="#FFE9E4"/>
           </Canvas>
         </Canvas>
         <Path Data="M95,117 Q106,124 117,117 M139,117 Q150,124 161,117" Stroke="#1F2329" StrokeThickness="4"
               StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+        <!-- Inner ends raised: a small concerned look when follow-ups pile up. No text, no face change otherwise. -->
+        <Path x:Name="Brows" Data="M96,93 L116,86 M140,86 L160,93" Stroke="#1F2329" StrokeThickness="5" Opacity="0"
+              StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+        <!-- Birthday party hat; replaces the knit hat on that day. -->
+        <Canvas x:Name="PartyHat" Visibility="Collapsed">
+          <Path Data="M100,58 L128,8 L156,58 Z" Fill="#7A6CFF"/>
+          <Ellipse Canvas.Left="112" Canvas.Top="38" Width="8" Height="8" Fill="#FFF2CC"/>
+          <Ellipse Canvas.Left="131" Canvas.Top="26" Width="7" Height="7" Fill="#FFF2CC"/>
+          <Ellipse Canvas.Left="138" Canvas.Top="44" Width="8" Height="8" Fill="#FFF2CC"/>
+          <Ellipse Canvas.Left="120" Canvas.Top="0" Width="16" Height="16" Fill="#FF7A59"/>
+        </Canvas>
+        <!-- Year-end knit hat, worn over the headset band (Dec 20 – Jan 3). -->
+        <Canvas x:Name="Hat" Visibility="Collapsed">
+          <Path Data="M82,58 Q82,14 128,12 Q174,14 174,58 Z" Fill="#3A4556"/>
+          <Path Data="M84,50 H172 A8,8 0 0 1 180,58 A8,8 0 0 1 172,66 H84 A8,8 0 0 1 76,58 A8,8 0 0 1 84,50 Z" Fill="#4E5969"/>
+          <Ellipse Canvas.Left="116" Canvas.Top="2" Width="24" Height="24" Fill="#F2EDE4"/>
+        </Canvas>
         <Canvas>
           <Canvas.RenderTransform><ScaleTransform x:Name="BlinkScale" CenterY="118"/></Canvas.RenderTransform>
           <Canvas x:Name="Eyes">
@@ -54,10 +74,25 @@
       <Canvas x:Name="Notebook">
         <Canvas.RenderTransform><TranslateTransform x:Name="BookLift"/></Canvas.RenderTransform>
         <Path x:Name="Cover" Data="M58,176 H198 L208,228 A8,8 0 0 1 200,238 H56 A8,8 0 0 1 48,228 Z" Fill="#3A4556"/>
-        <Path Data="M58,176 H198 L201,190 H55 Z" Fill="#4E5969"/>
+        <!-- Unlockable covers: a grid print and leather with stitching, both clipped to the cover. -->
+        <Canvas x:Name="CoverGrid" Visibility="Collapsed" Clip="{Binding Data, ElementName=Cover}">
+          <Path Data="M48,196 H210 M48,212 H210 M48,228 H210 M76,176 V240 M104,176 V240 M132,176 V240 M160,176 V240 M188,176 V240"
+                Stroke="#6B7686" StrokeThickness="2"/>
+        </Canvas>
+        <Path x:Name="CoverStitch" Visibility="Collapsed" Data="M62,194 H194 L201,226 A4,4 0 0 1 197,231 H59 A4,4 0 0 1 55,226 Z"
+              Stroke="#E9C9A3" StrokeThickness="2" StrokeDashArray="3 2"/>
+        <Path x:Name="CoverBand" Data="M58,176 H198 L201,190 H55 Z" Fill="#4E5969"/>
+        <!-- Lines that fill in as a long meeting goes on (one hour and more). -->
+        <Path x:Name="NotebookLines" Data="M62,202 H112 M62,212 H108 M62,222 H100" Stroke="#F2EDE4" StrokeThickness="3"
+              StrokeStartLineCap="Round" StrokeEndLineCap="Round" Opacity="0"/>
         <Path Data="M154,196 H176 A6,6 0 0 1 182,202 V212 A6,6 0 0 1 176,218 H154 A6,6 0 0 1 148,212 V202 A6,6 0 0 1 154,196 Z" Fill="#FF7A59"/>
         <Ellipse Canvas.Left="122" Canvas.Top="204" Width="12" Height="12" Fill="#86909C"/>
         <Path x:Name="BookFlash" Data="{Binding Data, ElementName=Cover}" Fill="White" Opacity="0"/>
+        <!-- Winter scarf (December to February), drawn over the notebook's top edge. -->
+        <Canvas x:Name="Scarf" Visibility="Collapsed">
+          <Path Data="M154,182 L168,182 L174,226 L160,228 Z" Fill="#4F9A92"/>
+          <Path Data="M66,176 Q128,198 190,176" Stroke="#5FA8A0" StrokeThickness="16" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>
+        </Canvas>
         <Canvas x:Name="Badge" Opacity="0">
           <Ellipse Canvas.Left="147" Canvas.Top="188" Width="42" Height="42" Fill="#168052"/>
           <Path Data="M157,208 L164,215 178,200" Stroke="White" StrokeThickness="6" StrokeStartLineCap="Round" StrokeEndLineCap="Round"/>

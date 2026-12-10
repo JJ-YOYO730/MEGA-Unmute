@@ -143,6 +143,17 @@ public partial class MainWindow
                 badges = PersonBadges(center),
                 outfits = Achievements.Outfits(PersonBadges(center), Achievements.AllUnlocked(_services.Paths.DataRoot)),
                 outfit = Achievements.Selected(_services.Paths.DataRoot), allUnlocked = Achievements.AllUnlocked(_services.Paths.DataRoot),
+                covers = Achievements.Covers(MinutesCount(), Achievements.AllUnlocked(_services.Paths.DataRoot)),
+                cover = Achievements.SelectedCover(_services.Paths.DataRoot),
+                firsts = PipMilestones.Firsts(MilestoneMeetings()).Select(first => new
+                {
+                    first.Key, first.Title, date = first.Date.ToString("yyyy年M月d日", CultureInfo.InvariantCulture),
+                    meeting = first.MeetingId, first.MeetingTitle
+                }),
+                stickers = PipNotes.Stickers(MeetingTopics.Find(ViewModel.Recordings.Select(row => row.Meeting)
+                    .OfType<MeetingSummary>().Where(meeting => meeting.HasMinutes && meeting.StartUtc is not null)
+                    .Select(meeting => (meeting.Id, meeting.Title)))).Take(16).Select(sticker => new { sticker.Label, sticker.Meetings, sticker.Level }),
+                birthday = _services.Pip.ReadBirthday() is { } birthday ? $"{birthday.Month:00}-{birthday.Day:00}" : null,
                 aliases = person is null ? [] : PersonAliases.ForProfile(person, _webSelfId),
                 readOnly = _services.IsReviewOnly
             });
@@ -170,8 +181,10 @@ public partial class MainWindow
                 var data = await Task.Run(async () =>
                 {
                     var companion = _services.Companion;
-                    return (Memory: await companion.GetPersonMemoryAsync(person.Id, load.Token),
-                        companion.ReadSettings().PersonMemoryEnabled, companion.TimeZoneId);
+                    var memory = await companion.GetPersonMemoryAsync(person.Id, load.Token);
+                    var decided = memory.LastMet?.MeetingId is { } lastMeeting
+                        ? await _services.FollowUps.ReadMeetingDecisionsAsync(lastMeeting, load.Token) : Array.Empty<string>();
+                    return (Memory: memory, companion.ReadSettings().PersonMemoryEnabled, companion.TimeZoneId, Decided: decided);
                 }, load.Token);
                 if (!Current()) return;
                 var relationship = data.Memory;
@@ -185,7 +198,8 @@ public partial class MainWindow
                     fromThem = PersonGroup(relationship.FromThem, zone),
                     fromYou = PersonGroup(relationship.FromYou, zone),
                     topics = PersonGroup(relationship.Topics, zone),
-                    lastMet = relationship.LastMet is { } met ? PersonFact(met, zone) : null
+                    lastMet = relationship.LastMet is { } met ? PersonFact(met, zone) : null,
+                    lastDecided = data.Decided
                 });
             }
             catch (OperationCanceledException) when (load.IsCancellationRequested) { }
@@ -366,6 +380,7 @@ public partial class MainWindow
             value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
         if (!PersonsWebHost.IsVisible) return null;
+        if (method.StartsWith("voice-tidy", StringComparison.Ordinal)) return await HandleVoiceTidyAsync(method, args);
         var requested = Guid.TryParse(Arg("id"), out var id) ? id : (Guid?)null;
         if (method == "memory-more" && MatchesCurrentPerson() && _webRelationship is { } relationship)
         {
@@ -393,6 +408,36 @@ public partial class MainWindow
                 await LoadPersonMemoryAsync();
                 return null;
             }
+            case "cover" when args.ValueKind == JsonValueKind.Object && args.TryGetProperty("key", out var coverKey) && coverKey.ValueKind == JsonValueKind.String:
+            {
+                var cover = Achievements.Covers(MinutesCount(), Achievements.AllUnlocked(_services.Paths.DataRoot))
+                    .FirstOrDefault(item => item.Key == coverKey.GetString() && item.Unlocked);
+                if (cover is null) return null;
+                Achievements.SelectCover(_services.Paths.DataRoot, cover.Key);
+                ApplyPipOutfit();
+                await LoadPersonMemoryAsync();
+                return null;
+            }
+            case "birthday" when args.ValueKind == JsonValueKind.Object && args.TryGetProperty("value", out var birthdayValue):
+            {
+                // "MM-dd" from the Me card, or empty to clear. Only month and day are kept.
+                var text = birthdayValue.ValueKind == JsonValueKind.String ? birthdayValue.GetString() : null;
+                DateOnly? day = null;
+                if (!string.IsNullOrWhiteSpace(text))
+                {
+                    if (!DateOnly.TryParseExact("2000-" + text.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed))
+                        throw new InvalidOperationException("生日格式应为 月-日，例如 03-14。");
+                    day = parsed;
+                }
+                _services.Pip.SaveBirthday(day);
+                ApplyPipOutfit();
+                await LoadPersonMemoryAsync();
+                return null;
+            }
+            case "open-meeting" when args.ValueKind == JsonValueKind.Object && args.TryGetProperty("id", out var meetingId)
+                && meetingId.ValueKind == JsonValueKind.String && Guid.TryParse(meetingId.GetString(), out var meetingGuid):
+                await OpenMeetingAsync(meetingGuid);
+                return null;
             case "unlock" when args.ValueKind == JsonValueKind.Object && args.TryGetProperty("code", out var code) && code.ValueKind == JsonValueKind.String:
                 if (!Achievements.TryUnlock(_services.Paths.DataRoot, code.GetString()!)) throw new InvalidOperationException("口令不正确。");
                 await LoadPersonMemoryAsync();
@@ -595,12 +640,24 @@ public partial class MainWindow
 
     private Achievements.Badge[] PersonBadges(FollowUpCenter center) => Achievements.Earned(
         ViewModel.Recordings.Where(row => row.Model.State == MeetingAudioAgent.Core.Domain.RecordingState.Completed).Select(row => row.Model.DurationMs ?? 0).ToArray(),
-        center.Tasks.Count(task => task.State == FollowUpTaskState.Completed && task.Direction == FollowUpDirection.Promised));
+        center.Tasks.Count(task => task.State == FollowUpTaskState.Completed && task.Direction == FollowUpDirection.Promised),
+        ViewModel.Recordings.Select(row => row.Meeting).OfType<MeetingSummary>().Where(meeting => meeting.HasMinutes && meeting.StartUtc is not null)
+            .Select(meeting => DateOnly.FromDateTime(meeting.StartUtc!.Value.ToLocalTime().DateTime)),
+        ViewModel.Persons.Count(person => person.Id != _webSelfId));
+
+    private int MinutesCount() => ViewModel.Recordings.Count(row => row.Meeting?.HasMinutes == true);
+
+    private IEnumerable<MilestoneMeeting> MilestoneMeetings() => ViewModel.Recordings
+        .Where(row => row.Meeting?.StartUtc is not null)
+        .Select(row => new MilestoneMeeting(row.Id, row.DisplayTitle, row.Meeting!.StartUtc!.Value.ToLocalTime().DateTime,
+            row.Model.DurationMs ?? 0, row.Meeting.HasMinutes));
 
     internal void ApplyPipOutfit()
     {
-        var key = Achievements.Selected(_services.Paths.DataRoot);
-        var color = key switch { "mint" => "#2FBF8F", "violet" => "#7A6CFF", "gold" => "#F5A623", _ => "#FF7A59" };
-        if (_floatingPip?.Avatar is { } avatar) avatar.SetHeadsetColor((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(color));
+        var color = Achievements.ColorOf(Achievements.Selected(_services.Paths.DataRoot));
+        if (_floatingPip?.Avatar is not { } avatar) return;
+        avatar.SetHeadsetColor((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(color));
+        avatar.SetCover(Achievements.SelectedCover(_services.Paths.DataRoot));
+        _floatingPip.SetBirthday(_services.Pip.ReadBirthday());
     }
 }

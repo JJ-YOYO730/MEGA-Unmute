@@ -194,6 +194,14 @@ public sealed record UtteranceRow(Utterance Model, string PersonName, string? Cl
 {
     public string Time => ClockTime ?? MainViewModel.FormatTime(Model.StartMs);
     public string Text => Model.DisplayText;
+    /// <summary>Every Pip stamp kind this sentence carries (decision, unanswered question, number, laugh).</summary>
+    public TranscriptStamp Stamps { get; init; }
+    /// <summary>The one stamp drawn beside the sentence: the first kind the user has left switched on.</summary>
+    public TranscriptStamp ShownStamp { get; init; }
+    public bool HasStamp => ShownStamp != TranscriptStamp.None;
+    public string StampLabel => TranscriptStamps.Label(ShownStamp);
+    public string StampTip => "Pip 印章：" + string.Join("；", TranscriptStamps.Kinds.Where(kind => Stamps.HasFlag(kind)).Select(TranscriptStamps.Describe));
+    public System.Windows.Media.Brush StampBrush => StampBrushes.For(ShownStamp);
     public string ReadingText => (Model.RecognitionWarning is not null && Model.EditedText is null ? "【听辨疑点】" : "") + Text
         + (Model.ExcludesGroupInheritedAudio ? MicrophoneState == MicrophoneReviewState.None ? "　〔重叠〕" : "　〔重叠·同组继承〕" : "")
         + (HasFoldedMicrophoneEcho ? "　〔麦克风回声已折叠〕" : "")
@@ -254,4 +262,25 @@ public sealed record ChunkRow(ChunkSummary Model)
     { AudioChannel.Microphone => " · 麦克风", AudioChannel.Computer => " · 电脑", _ => "" });
     public string State => MainViewModel.StateText(Model.State);
     public string Detail => Model.Error ?? $"已发送 {Model.AttemptCount} 次";
+}
+
+internal static class StampBrushes
+{
+    private static readonly Dictionary<TranscriptStamp, System.Windows.Media.SolidColorBrush> Brushes = new()
+    {
+        [TranscriptStamp.Decision] = Make("#FF7A59"),
+        [TranscriptStamp.Question] = Make("#7A6CFF"),
+        [TranscriptStamp.Number] = Make("#2F86E8"),
+        [TranscriptStamp.Laugh] = Make("#E09A12"),
+    };
+
+    internal static System.Windows.Media.Brush For(TranscriptStamp kind) =>
+        Brushes.GetValueOrDefault(kind) ?? (System.Windows.Media.Brush)System.Windows.Media.Brushes.Transparent;
+
+    private static System.Windows.Media.SolidColorBrush Make(string color)
+    {
+        var brush = new System.Windows.Media.SolidColorBrush((System.Windows.Media.Color)System.Windows.Media.ColorConverter.ConvertFromString(color));
+        brush.Freeze();
+        return brush;
+    }
 }

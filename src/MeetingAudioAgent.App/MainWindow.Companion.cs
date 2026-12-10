@@ -25,8 +25,6 @@ public partial class MainWindow
     private bool _companionSourceChanged;
     private bool _companionActionRunning;
     private bool _backgroundCompanionNotified;
-    private bool _genericTrayBalloon;
-    private string? _companionBalloonId;
     private DateTimeOffset? _companionAudioRetry;
     private Popup? _companionPopup;
     private CompanionCardView? _companionView;
@@ -39,8 +37,6 @@ public partial class MainWindow
     internal IReadOnlyList<CompanionNowRow> CompanionNowRows { get; private set; } = [];
     private bool CompanionWindowActive => IsVisible && WindowState != WindowState.Minimized && (IsActive || !_companionAutomatic);
     private bool CompanionCaptureBusy => Volatile.Read(ref _companionCaptureBusy) != 0;
-    private bool TrayBalloonAvailable => _tray is { Visible: true } && !_followUpBalloon
-        && _companionBalloonId is null && !_genericTrayBalloon;
 
     private void ConnectCompanion()
     {
@@ -192,9 +188,8 @@ public partial class MainWindow
             if (canFloat) ShowCompanionCard(next);
             else if (_tray is { } tray)
             {
-                _companionBalloonId = next.Id;
                 _backgroundCompanionNotified = true;
-                tray.ShowBalloonTip(5500, App.ProductName, "有一张伙伴卡片，点击查看。", System.Windows.Forms.ToolTipIcon.Info);
+                tray.ShowBalloon(TrayBalloonKind.Companion, 5500, App.ProductName, "有一张伙伴卡片，点击查看。", System.Windows.Forms.ToolTipIcon.Info, next.Id);
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }

@@ -84,7 +84,9 @@ internal sealed partial class CompanionActionsCheck
             var recording = new PipDisplay(PipFloatState.Recording, "正在录音", RecordingSince: now.AddMinutes(-8), HasRecent: true);
             pip.Present(recording);
             await Dispatcher.Yield(DispatcherPriority.Render);
-            Record("recording-character", pip.Avatar.IsVisible && !pip.RecordingDot.IsVisible && !pip.Badge.IsVisible && pip.Width == 64);
+            // Recording reads differently from idle at a glance: red ring plus a running timer under the character.
+            Record("recording-character", pip.Avatar.IsVisible && !pip.RecordingDot.IsVisible && pip.Width == 64
+                && pip.RecordingRing.IsVisible && pip.Badge.IsVisible && pip.Badge.Text.StartsWith("08:", StringComparison.Ordinal));
             await PipFrameAsync(pip, "record-start-2.png", 55);
             await Task.Delay(330);
             Record("headset-seated-and-lit", pip.Avatar.HeadsetPosition.Y == 0 && pip.Avatar.HeadsetLight.Opacity == 0.28);
@@ -138,6 +140,19 @@ internal sealed partial class CompanionActionsCheck
             pip.Present(new(PipFloatState.Quiet, "勿扰"));
             await PipFrameAsync(pip, "pip-quiet.png", 290);
             await UntilAsync(() => !pip.IsVisible, "quiet fade hid the float");
+            pip.Present(new(PipFloatState.Idle, "空闲", CanStart: true, Backlog: true));
+            Record("backlog-brows", pip.Avatar.Concerned && !pip.RecordingRing.IsVisible);
+            // A two-hour meeting fills the notebook and tips the headset; a minute of near silence turns Pip into "listening".
+            pip.Present(new(PipFloatState.Recording, "正在录音", RecordingSince: DateTimeOffset.UtcNow.AddHours(-2.2), HasRecent: true));
+            pip.SimulateSilenceForTesting();
+            await Task.Delay(700);
+            PipSnapshot(pip, "pip-long-listening.png");
+            var longMeeting = pip.Avatar.Listening && pip.Avatar.NotebookLines.Opacity > 0.9 && Math.Abs(pip.Avatar.HeadsetTilt.Angle - 6) < 0.5;
+            pip.Present(new(PipFloatState.Recording, "正在录音", RecordingSince: DateTimeOffset.UtcNow.AddHours(-2.2), HasRecent: true, Level: RecordingLevel.High));
+            Record("long-meeting-and-listening", longMeeting && !pip.Avatar.Listening);
+            pip.Present(new(PipFloatState.Idle, "空闲", CanStart: true));
+            await Task.Delay(600);
+            Record("long-meeting-clears-after-recording", pip.Avatar.NotebookLines.Opacity < 0.1 && Math.Abs(pip.Avatar.HeadsetTilt.Angle) < 0.5);
             pip.Present(new(PipFloatState.Idle, "空闲", CanStart: true));
             Record("quiet-and-transparent-restore", pip.IsVisible && pip.AllowsTransparency &&
                 pip.Frame.Background is SolidColorBrush { Color.A: 0 });

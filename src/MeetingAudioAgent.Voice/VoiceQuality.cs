@@ -5,7 +5,11 @@ namespace MeetingAudioAgent.Voice;
 
 public sealed class VoiceQualityException(string message) : InvalidOperationException(message);
 public sealed record SelectedVoice(short[] Pcm, float[] Samples, IReadOnlyList<TimeRange> UsedRanges,
-    double Rms, long EffectiveVoiceMs, double ClippedRatio);
+    double Rms, long EffectiveVoiceMs, double ClippedRatio)
+{
+    /// <summary>Level applied to quiet speech before analysis; 1 when the audio already passed as recorded.</summary>
+    public double Gain { get; init; } = 1;
+}
 
 public static class VoiceQuality
 {
@@ -43,16 +47,56 @@ public static class VoiceQuality
         if (selected.Count < SampleRate * minimumDurationMs / 1000 || !used.Any(range => range.EndMs - range.StartMs >= minimumContinuousMs))
             throw new VoiceQualityException(FormattableString.Invariant($"清晰声音总时长至少需要 {minimumDurationMs / 1000d:0.#} 秒。"));
         var array = selected.ToArray(); var waveform = array.Select(x => x/32768f).ToArray();
-        double sum = 0; var clipped = 0; var activeFrames = 0; var crossings = 0;
-        for (var i = 0; i < waveform.Length; i++)
+        var clipped = 0; var crossings = 0;
+        for (var i = 0; i < array.Length; i++)
         {
-            sum += waveform[i] * (double)waveform[i];
             if (Math.Abs((int)array[i]) >= 32760) clipped++;
             if (i > 0 && Math.Sign(array[i]) != Math.Sign(array[i-1])) crossings++;
         }
+        if (clipped/(double)array.Length > .05) throw new VoiceQualityException("声音削波过多，请换用未失真的单人发言。");
+        if (crossings/(double)array.Length > .48) throw new VoiceQualityException("声音高频噪声过多，请换用清晰的单人发言。");
+        var level = Measure(waveform, used);
+        var gain = 1d;
+        if (level.Rms < .005 || level.LongestActiveMs < minimumContinuousMs)
+        {
+            // Quiet speakers (far from the microphone, or a low playback volume) used to be rejected outright.
+            // Audio that already passed is never rescaled, so existing samples and cached vectors keep their values.
+            gain = QuietSpeechGain(level.FrameRms);
+            if (gain <= 1) throw new VoiceQualityException("有效有声区间不足或音量过低，请选择清晰的单人发言。");
+            array = array.Select(x => (short)Math.Clamp(Math.Round(x * gain), short.MinValue, short.MaxValue)).ToArray();
+            waveform = array.Select(x => x/32768f).ToArray();
+            level = Measure(waveform, used);
+            if (level.Rms < .005 || level.LongestActiveMs < minimumContinuousMs)
+                throw new VoiceQualityException("有效有声区间不足或音量过低，请选择清晰的单人发言。");
+        }
+        return new(array,waveform,used,level.Rms,level.ActiveFrames*20,clipped/(double)array.Length) { Gain = gain };
+    }
+
+    /// <summary>Loudest sustained speech is brought to about -26 dBFS; quiet speech may rise by at most 30 dB.</summary>
+    public const double MaximumQuietGain = 31.6;
+    private const double TargetSpeechLevel = .05;
+    /// <summary>Speech must stand at least 12 dB above the background, so a boost never turns noise into a voice.</summary>
+    private const double MinimumSpeechToNoise = 4;
+
+    internal static double QuietSpeechGain(IReadOnlyList<double> frameRms)
+    {
+        if (frameRms.Count < 10) return 1;
+        var ordered = frameRms.Order().ToArray();
+        var speech = ordered[(int)Math.Floor((ordered.Length - 1) * .95)];
+        var background = ordered[(int)Math.Floor((ordered.Length - 1) * .20)];
+        if (speech < 1e-4 || speech < background * MinimumSpeechToNoise) return 1;
+        return Math.Min(MaximumQuietGain, TargetSpeechLevel / speech);
+    }
+
+    private sealed record Level(double Rms, int LongestActiveMs, int ActiveFrames, IReadOnlyList<double> FrameRms);
+
+    private static Level Measure(float[] waveform, IReadOnlyList<TimeRange> used)
+    {
         const int frameSize = 320;
-        var longestActiveMs = 0;
-        var cursor = 0;
+        double sum = 0;
+        foreach (var x in waveform) sum += x * (double)x;
+        var frames = new List<double>(waveform.Length / frameSize + 1);
+        var longestActiveMs = 0; var activeFrames = 0; var cursor = 0;
         foreach (var range in used)
         {
             var end = cursor + checked((int)((range.EndMs!.Value - range.StartMs!.Value) * SampleRate / 1000));
@@ -63,7 +107,9 @@ public static class VoiceQuality
                 double energy = 0;
                 for (var sample = frame; sample < frame + frameSize; sample++)
                     energy += waveform[sample] * (double)waveform[sample];
-                if (Math.Sqrt(energy / frameSize) >= .01)
+                var frameRms = Math.Sqrt(energy / frameSize);
+                frames.Add(frameRms);
+                if (frameRms >= .01)
                 {
                     activeFrames++;
                     activeRunMs += 20;
@@ -74,11 +120,7 @@ public static class VoiceQuality
             }
             cursor = end;
         }
-        var rms = Math.Sqrt(sum/waveform.Length);
-        if (rms < .005 || longestActiveMs < minimumContinuousMs) throw new VoiceQualityException("有效有声区间不足或音量过低，请选择清晰的单人发言。");
-        if (clipped/(double)array.Length > .05) throw new VoiceQualityException("声音削波过多，请换用未失真的单人发言。");
-        if (crossings/(double)array.Length > .48) throw new VoiceQualityException("声音高频噪声过多，请换用清晰的单人发言。");
-        return new(array,waveform,used,rms,activeFrames*20,clipped/(double)array.Length);
+        return new(waveform.Length == 0 ? 0 : Math.Sqrt(sum / waveform.Length), longestActiveMs, activeFrames, frames);
     }
 
     public static short[] ReadWave(string path)

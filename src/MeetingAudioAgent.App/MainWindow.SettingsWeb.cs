@@ -116,7 +116,9 @@ public partial class MainWindow
                 }
                 finally { _settingsConnectionActivity = null; UpdateStatusVisibility(); }
             }
-            await RunAsync(() => Settings.RunWebActionAsync(action));
+            // A modal dialog: running it as busy work would leave "处理中" over the dialog.
+            if (action == "hotwords") await Settings.RunWebActionAsync(action);
+            else await RunAsync(() => Settings.RunWebActionAsync(action));
             return Settings.ReadWebForm();
         }
         return null;

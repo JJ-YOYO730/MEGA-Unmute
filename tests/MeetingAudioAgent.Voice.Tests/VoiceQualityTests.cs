@@ -5,6 +5,39 @@ namespace MeetingAudioAgent.Voice.Tests;
 public class VoiceQualityTests
 {
     private static short[] Tone(int seconds) => Enumerable.Range(0,16000*seconds).Select(i => (short)(Math.Sin(i*2*Math.PI*220/16000)*9000)).ToArray();
+
+    /// <summary>Quiet "speech": 1.5 s voiced bursts at the given amplitude, 0.5 s pauses with a faint hiss.</summary>
+    private static short[] QuietSpeech(int seconds, double amplitude)
+    {
+        var random = new Random(7);
+        return Enumerable.Range(0, 16000 * seconds).Select(i => i % 32000 < 24000
+            ? (short)(Math.Sin(i * 2 * Math.PI * 220 / 16000) * amplitude)
+            : (short)random.Next(-4, 5)).ToArray();
+    }
+
+    [Fact] public void AudioThatAlreadyPassesIsNeverRescaled()
+    {
+        var original = Tone(4);
+        var selected = VoiceQuality.Select(original, [new(0, 4000)]);
+        Assert.Equal(1, selected.Gain);
+        Assert.Equal(original, selected.Pcm);
+    }
+
+    [Fact] public void QuietSpeechIsLevelMatchedInsteadOfRejected()
+    {
+        var quiet = QuietSpeech(6, 100);   // about -50 dBFS: rejected before level matching
+        var selected = VoiceQuality.Select(quiet, [new(0, 6000)], minimumDurationMs: 2500);
+        Assert.InRange(selected.Gain, 10, VoiceQuality.MaximumQuietGain);
+        Assert.True(selected.Rms >= .005);
+    }
+
+    [Fact] public void SteadyQuietSoundWithoutSpeechContrastIsStillRejected()
+    {
+        var hum = Enumerable.Range(0, 16000 * 4).Select(i => (short)(Math.Sin(i * 2 * Math.PI * 220 / 16000) * 100)).ToArray();
+        Assert.Throws<VoiceQualityException>(() => VoiceQuality.Select(hum, [new(0, 4000)]));
+        var silence = new short[16000 * 4];
+        Assert.Throws<VoiceQualityException>(() => VoiceQuality.Select(silence, [new(0, 4000)]));
+    }
     [Fact] public void DisjointRangesAreJoinedExactlyAndMetadataKeepsSourceTime()
     {
         var original = Tone(10);

@@ -13,12 +13,12 @@
     <Description>Unmute</Description>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Resources\AppIcon.ico</ApplicationIcon>
-    <!-- UI check harness is only compiled into test builds: dotnet build -p:UiTests=true -->
+    <!-- UI check harness (UiChecks/) is only compiled into test builds: dotnet build -p:UiTests=true -->
     <UiTests Condition="'$(UiTests)' == ''">false</UiTests>
     <DefineConstants Condition="'$(UiTests)' == 'true'">$(DefineConstants);UI_TESTS</DefineConstants>
   </PropertyGroup>
   <ItemGroup Condition="'$(UiTests)' != 'true'">
-    <Compile Remove="*ActionsCheck*.cs;*Fixture*.cs;*SmokeChecks.cs;*SmokeRunner.cs;SmokeTestRunner.cs;UiTourRunner.cs;VoiceIdentityUiCheck.cs;BundledAudioSmoke.cs" />
+    <Compile Remove="UiChecks/**" />
   </ItemGroup>
   <ItemGroup Condition="'$(UiTests)' == 'true'">
     <EmbeddedResource Include="Resources\BundledAudioSmokeFixture.mp3" LogicalName="MeetingAudioAgent.App.Resources.BundledAudioSmokeFixture.mp3" />

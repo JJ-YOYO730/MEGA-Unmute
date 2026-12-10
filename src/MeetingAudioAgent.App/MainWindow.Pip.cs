@@ -50,6 +50,7 @@ public partial class MainWindow
         _pipRecentMinutes = recent;
         _pipMinutesInitialized = true;
         UpdateFloatingPip();
+        RequestPipNotes();
     }
 
     private void SetPipPresentation(bool active)
@@ -95,6 +96,8 @@ public partial class MainWindow
                 ? new(PipFloatState.Attention, "有事项需要处理", canStart, HasRecent: hasRecent)
             : new(PipFloatState.Idle, "空闲", canStart, HasRecent: hasRecent,
                 Busy: ViewModel.Recordings.Count(row => row.Meeting?.StartUtc?.ToLocalTime().Date == DateTime.Today) >= 4);
+        // Three or more due follow-ups: Pip looks a little concerned (idle or attention only).
+        next = next with { Backlog = _followUpsDueCount >= 3 };
 
         if (next.State != PipFloatState.Quiet || _floatingPip is not null)
         {
@@ -104,6 +107,7 @@ public partial class MainWindow
                 _floatingPip.PanelWave.IsVisibleChanged += (_, _) => RefreshRecordingWaveforms();
                 _floatingPip.StateChanged += (_, _) => RefreshRecordingWaveforms();
                 ApplyPipOutfit();
+                RequestPipNotes();
             }
             _floatingPip.Present(next);
         }
@@ -150,6 +154,8 @@ public partial class MainWindow
                     ShowFromTray();
                     await RunAsync(() => OpenMeetingAsync(meeting.Id));
                     break;
+                case PipCommand.CompletePromise or PipCommand.Letter:
+                    return await RunPipNoteCommandAsync(action);
                 case PipCommand.Hide:
                     PauseFloatingPip();
                     break;

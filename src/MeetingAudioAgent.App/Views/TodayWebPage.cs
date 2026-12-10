@@ -63,6 +63,9 @@ internal sealed class TodayWebPage : IDisposable
     private static readonly string[] Fillers = ["我觉得", "那个", "就是说", "然后", "其实", "对对对", "反正", "基本上", "怎么说呢", "这个"];
 
     /// <summary>The user's own filler words this week (self-identified lines only, computed locally).</summary>
+    private static bool InWeek(DateTimeOffset? start, DateOnly first, DateOnly last) =>
+        start is { } at && DateOnly.FromDateTime(at.LocalDateTime) is var day && day >= first && day <= last;
+
     private async Task<object[]> CatchphrasesAsync(DateOnly start, DateOnly end)
     {
         try
@@ -619,9 +622,29 @@ internal sealed class TodayWebPage : IDisposable
                     current = review.Start <= today && review.End >= today,
                     topics = review.Topics.Select(ReviewFact), blocked = review.Blocked.Select(ReviewFact),
                     frequentPeople = review.FrequentPeople.Select(ReviewFact),
-                    catchphrases = await CatchphrasesAsync(review.Start, review.End)
+                    catchphrases = await CatchphrasesAsync(review.Start, review.End),
+                    quotes = (await _services.FollowUps.ReadWeeklyQuotesAsync(review.Start)).Select(quote => new
+                    {
+                        meeting = quote.MeetingId, meetingTitle = quote.MeetingTitle, quote.Speaker, quote.Text
+                    }),
+                    timelines = (await _services.FollowUps.ReadProjectTimelinesAsync())
+                        .Where(timeline => timeline.Meetings.Any(meeting => InWeek(meeting.StartUtc, review.Start, review.End)))
+                        .Take(4).Select(timeline => new
+                        {
+                            label = timeline.Label,
+                            meetings = timeline.Meetings.TakeLast(6).Select(meeting => new
+                            {
+                                id = meeting.MeetingId, meeting.Title, meeting.Decisions,
+                                day = meeting.StartUtc?.LocalDateTime.ToString("M月d日", CultureInfo.InvariantCulture),
+                                thisWeek = InWeek(meeting.StartUtc, review.Start, review.End)
+                            }),
+                            total = timeline.Meetings.Count
+                        })
                 };
             }
+            case "weekly-meeting" when Guid.TryParse(Text("id"), out var weeklyMeeting):
+                await _nav.OpenMeeting(weeklyMeeting);
+                return null;
             case "annual-review":
             {
                 var year = DateTime.Today.Year;

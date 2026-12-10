@@ -95,7 +95,7 @@ public partial class MainWindow
     private void ShowCaptureHealth(string warning)
     {
         SetStatus(warning);
-        if (!IsVisible) _tray?.ShowBalloonTip(6000, App.ProductName, warning, System.Windows.Forms.ToolTipIcon.Warning);
+        if (!IsVisible) _tray?.ShowUntrackedBalloon(6000, App.ProductName, warning, System.Windows.Forms.ToolTipIcon.Warning);
     }
 
     private void ApplyCaptureOverview()

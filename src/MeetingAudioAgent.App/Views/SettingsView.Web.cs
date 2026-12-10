@@ -264,6 +264,7 @@ public partial class SettingsView
             return;
         }
         if (action == "open-data") { OpenSettingsLink(_vm.Paths.DataRoot); return; }
+        if (action == "open-archive") { OpenArchiveFolder(); return; }
         if (action == "export-issue-log") { await ExportIssueLogAsync(); return; }
         if (action == "licenses" && File.Exists(LicensesPath))
         {
@@ -292,7 +293,7 @@ public partial class SettingsView
             case "output-folder": OutputBrowse_Click(this, new RoutedEventArgs()); break;
             case "ffmpeg-file": FfmpegBrowse_Click(this, new RoutedEventArgs()); break;
             case "model-file": ModelBrowse_Click(this, new RoutedEventArgs()); break;
-            case "hotwords": await ManageHotwordsAsync(); break;
+            case "hotwords": ManageHotwords_Show(); break;
             case "clear-asr-key": await DeleteKeyAsync(); break;
             case "clear-text-key": await DeleteTextKeyAsync(); break;
             case "install": await InstallComponentAsync(); break;

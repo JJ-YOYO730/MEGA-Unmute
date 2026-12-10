@@ -9,6 +9,7 @@ using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using MeetingAudioAgent.App.Capture;
 using MeetingAudioAgent.App.Presentation;
+using MeetingAudioAgent.Core.Assistant;
 using MeetingAudioAgent.Core.Domain;
 using Forms = System.Windows.Forms;
 using Button = System.Windows.Controls.Button;
@@ -18,11 +19,14 @@ using MouseEventArgs = System.Windows.Input.MouseEventArgs;
 namespace MeetingAudioAgent.App.Views;
 
 internal enum PipFloatState { Idle, Recording, Processing, Ready, Attention, Quiet }
-internal enum PipCommand { Capture, Mark, Recent, Hide, Presentation, Main, Settings }
+internal enum PipCommand { Capture, Mark, Recent, Hide, Presentation, Main, Settings, CompletePromise, Letter }
+/// <summary>What Pip's panel shows under the record buttons: the next promise, a waiting weekly letter, one small remark.</summary>
+internal sealed record PipPanelNotes(string? PromiseTitle = null, string? PromiseDue = null, bool Letter = false, string? Remark = null);
 internal readonly record struct PipCommandResult(string? Feedback, bool Marked = false);
 internal sealed record PipDisplay(PipFloatState State, string Label, bool CanStart = false,
     DateTimeOffset? RecordingSince = null, ProcessingEstimate? Progress = null, string? Summary = null, bool HasRecent = false,
-    bool Silent = false, RecordingLevel Level = default, Guid? BubbleVersion = null, bool Busy = false, bool ProcessingJob = false);
+    bool Silent = false, RecordingLevel Level = default, Guid? BubbleVersion = null, bool Busy = false, bool ProcessingJob = false,
+    bool Backlog = false);
 
 public partial class PipFloatWindow : Window
 {
@@ -44,8 +48,8 @@ public partial class PipFloatWindow : Window
         this.run = run;
         dock = local.ReadDock();
         InitializeComponent();
-        tick.Tick += (_, _) => UpdateBadge();
-        blink.Tick += (_, _) => { blink.Stop(); if (CanBlink) Avatar.SetEyesClosed(!Avatar.EyesClosed); UpdateTimers(); };
+        tick.Tick += (_, _) => { UpdateBadge(); UpdateRecordingMood(); };
+        blink.Tick += (_, _) => { blink.Stop(); RefreshMood(); if (CanBlink) Avatar.SetEyesClosed(!Avatar.EyesClosed); UpdateTimers(); };
         celebration.Tick += (_, _) => FinishCelebration();
         IsVisibleChanged += (_, _) => RefreshMotion();
         StateChanged += (_, _) => RefreshMotion();
@@ -98,6 +102,10 @@ public partial class PipFloatWindow : Window
 
     internal void Present(PipDisplay next)
     {
+        // Anything above the lowest level, or a new recording, counts as "heard" for the listening pose.
+        if (next.State == PipFloatState.Recording
+            && (next.Level > RecordingLevel.Low || display.State != PipFloatState.Recording || next.RecordingSince != display.RecordingSince))
+            lastHeard = DateTimeOffset.UtcNow;
         var changed = next != display;
         var newPose = next.State != display.State;
         var silenceChanged = next.Silent != display.Silent;
@@ -107,6 +115,7 @@ public partial class PipFloatWindow : Window
         if (levelOnly)
         {
             if (CanAnimate) Avatar.SetLevel(next.Level);
+            UpdateRecordingMood();
             return;
         }
         if (newPose) { celebration.Stop(); celebrating = false; }
@@ -134,11 +143,43 @@ public partial class PipFloatWindow : Window
             Arrange();
             Show();
         }
+        RefreshMood(animate: false);
         if (showing || newPose || silenceChanged)
             Avatar.Pose(next.State, CanAnimate && newPose, dock.Left, CanAnimate ? next.Level : default);
         else if (CanAnimate && next.State == PipFloatState.Recording) Avatar.SetLevel(next.Level);
         Arrange();
         UpdateTimers();
+        UpdateRecordingMood();
+        if (next is { State: PipFloatState.Idle, Silent: false } && OnScreen && !celebrating)
+        {
+            var today = DateOnly.FromDateTime(DateTime.Now);
+            if (local.TryOnce("greet", today)) Avatar.Stretch(CanAnimate);
+            else if (today.Day == 1 && local.TryOnce("page", today)) Avatar.FlipPage(CanAnimate);
+        }
+    }
+
+    private DateTimeOffset lastHeard = DateTimeOffset.UtcNow;
+    internal static readonly TimeSpan ListeningAfter = TimeSpan.FromSeconds(30);
+
+    /// <summary>UI checks: pretend nothing has been heard for a minute.</summary>
+    internal void SimulateSilenceForTesting() { lastHeard = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(1); UpdateRecordingMood(); }
+
+    /// <summary>During a recording: notebook lines and headset slip for long meetings, and the listening pose after 30 s of near silence.</summary>
+    private void UpdateRecordingMood()
+    {
+        if (display.State != PipFloatState.Recording || display.Silent) return;
+        var now = DateTimeOffset.UtcNow;
+        var elapsed = display.RecordingSince is { } start ? now - start : TimeSpan.Zero;
+        Avatar.SetMeetingLength(elapsed, CanAnimate);
+        Avatar.SetListening(elapsed >= ListeningAfter && now - lastHeard >= ListeningAfter, CanAnimate);
+    }
+
+    /// <summary>One wave when the main window is closed in the evening (from 18:00), once a day.</summary>
+    internal void Farewell()
+    {
+        if (OnScreen && !celebrating && display.State == PipFloatState.Idle && DateTime.Now.Hour >= 18
+            && local.TryOnce("wave", DateOnly.FromDateTime(DateTime.Now)))
+            Avatar.Wave(CanAnimate);
     }
 
     internal void Conceal()
@@ -151,6 +192,24 @@ public partial class PipFloatWindow : Window
     private bool _yawn;
     private readonly DispatcherTimer _clickTimer = new(DispatcherPriority.Input);
 
+    /// <summary>Night drowsiness, the backlog look and the day's accessories; cheap enough for every blink.</summary>
+    private void RefreshMood(bool animate = true)
+    {
+        var now = DateTime.Now;
+        Avatar.SetAccessories(PipMilestones.AccessoriesOn(DateOnly.FromDateTime(now), birthday));
+        Avatar.SetMood(PipCalendar.IsLateHour(TimeOnly.FromDateTime(now)), display.Backlog, display.State, animate && CanAnimate);
+    }
+
+    /// <summary>A single nod when the last due follow-up is cleared.</summary>
+    internal void Acknowledge()
+    {
+        if (OnScreen && !celebrating && display.State is PipFloatState.Idle or PipFloatState.Attention) Avatar.NodOnce(CanAnimate);
+    }
+
+    private DateOnly? birthday;
+    /// <summary>Set from the Me card; the party hat appears on that day.</summary>
+    internal void SetBirthday(DateOnly? day) { birthday = day; RefreshMood(animate: false); }
+
     private bool _halo;
     private void SetRecordingHalo(bool on)
     {
@@ -162,10 +221,14 @@ public partial class PipFloatWindow : Window
             BlurRadius = on ? 18 : 10, ShadowDepth = on ? 0 : 3, Direction = 270, Opacity = on ? .7 : .32
         };
         Avatar.Effect = effect;
+        RecordingRing.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
+        RecordingRing.BeginAnimation(OpacityProperty, null);
         if (on && CanAnimate)
         {
             var pulse = new DoubleAnimation(.35, .9, TimeSpan.FromMilliseconds(800)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever };
             effect.BeginAnimation(System.Windows.Media.Effects.DropShadowEffect.OpacityProperty, pulse);
+            RecordingRing.BeginAnimation(OpacityProperty,
+                new DoubleAnimation(1, .45, TimeSpan.FromMilliseconds(1100)) { AutoReverse = true, RepeatBehavior = RepeatBehavior.Forever });
         }
     }
 
@@ -246,7 +309,8 @@ public partial class PipFloatWindow : Window
         PanelWave.Visibility = display is { State: PipFloatState.Recording, Silent: false } ? Visibility.Visible : Visibility.Collapsed;
         var showProgress = display.State == PipFloatState.Processing && (display.ProcessingJob || display.Progress is not null);
         ProgressRing.Visibility = showProgress ? Visibility.Visible : Visibility.Collapsed;
-        BadgeFrame.Visibility = showProgress ? Visibility.Visible : recordingStatus;
+        // The elapsed time stays visible for the whole recording, not only in silent mode.
+        BadgeFrame.Visibility = showProgress || display.State == PipFloatState.Recording ? Visibility.Visible : Visibility.Collapsed;
         PipButton.ToolTip = display.Label + (panel ? "" : " · 单击展开");
         CaptureButton.Content = display.State == PipFloatState.Recording ? "停止录音" : "开始录音";
         CaptureButton.SetResourceReference(StyleProperty, display.State == PipFloatState.Recording ? "Danger" : "Primary");
@@ -282,8 +346,12 @@ public partial class PipFloatWindow : Window
             _ when hover => "Pip",
             _ => ""
         };
-        Badge.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty,
-            display.State == PipFloatState.Attention ? "Brush.Warning.Foreground" : "Brush.Text.Secondary");
+        Badge.SetResourceReference(System.Windows.Controls.TextBlock.ForegroundProperty, display.State switch
+        {
+            PipFloatState.Attention => "Brush.Warning.Foreground",
+            PipFloatState.Recording => "Brush.Recording.Indicator",
+            _ => "Brush.Text.Secondary"
+        });
     }
 
     private void Arrange()
@@ -387,6 +455,19 @@ public partial class PipFloatWindow : Window
         Arrange();
     }
 
+    internal void SetNotes(PipPanelNotes notes)
+    {
+        PromiseRow.Visibility = notes.PromiseTitle is null ? Visibility.Collapsed : Visibility.Visible;
+        PromiseTitle.Text = notes.PromiseTitle ?? "";
+        PromiseTitle.ToolTip = notes.PromiseTitle;
+        PromiseDue.Text = notes.PromiseDue is null ? "" : "我答应的 · " + notes.PromiseDue;
+        LetterButton.Visibility = notes.Letter ? Visibility.Visible : Visibility.Collapsed;
+        RemarkText.Text = notes.Remark ?? "";
+        RemarkText.Visibility = notes.Remark is null ? Visibility.Collapsed : Visibility.Visible;
+        Notes.Visibility = notes.PromiseTitle is null && !notes.Letter && notes.Remark is null ? Visibility.Collapsed : Visibility.Visible;
+        if (panel) Arrange();
+    }
+
     private void TogglePanel(bool menu = false)
     {
         if (display.Silent) return;
@@ -423,7 +504,7 @@ public partial class PipFloatWindow : Window
         busy = true;
         try
         {
-            if (command is PipCommand.Recent or PipCommand.Main or PipCommand.Settings) ClosePanel();
+            if (command is PipCommand.Recent or PipCommand.Main or PipCommand.Settings or PipCommand.Letter) ClosePanel();
             var result = await run(command);
             if (result.Marked && OnScreen && display.State == PipFloatState.Recording) Avatar.Jot(CanAnimate);
             if (result.Feedback is null || !panel || !IsVisible) return;

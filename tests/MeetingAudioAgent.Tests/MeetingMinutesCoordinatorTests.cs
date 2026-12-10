@@ -412,6 +412,27 @@ public sealed partial class MeetingMinutesCoordinatorTests
         Assert.Equal(20, new System.Globalization.StringInfo(result).LengthInTextElements);
     }
 
+    [Fact]
+    public void A_long_title_is_not_cut_inside_a_latin_word_or_after_a_joining_word()
+    {
+        var artifact = new MinutesArtifact("{}", "", "", new("旧版下线后数据同步向 API 迁移及 DB safety 存续", "", [], []));
+        Assert.Equal("旧版下线后数据同步向 API 迁移", MeetingTitles.ExtractTitle(artifact, "腾讯会议", "a.wav"));
+    }
+
+    [Fact]
+    public void A_title_saved_cut_short_is_rebuilt_from_its_section_heading()
+    {
+        const string data = """{"title":"旧版下线后数据同步向 API 迁移及 D","topics":[{"id":"P1","title":"旧版下线后数据同步向 API 迁移及 DB safety 存续"}]}""";
+        var artifact = new MinutesArtifact(data, "", "", new("旧版下线后数据同步向 API 迁移及 D", "", [], []));
+        Assert.Equal("旧版下线后数据同步向 API 迁移", MeetingTitles.ExtractTitle(artifact, "腾讯会议", "a.wav"));
+    }
+
+    [Theory]
+    [InlineData("WXWork 会议")]
+    [InlineData("wwmapp")]
+    public void Wecom_process_names_are_platform_labels(string title) =>
+        Assert.Equal("企业微信会议", MeetingTitles.GenericLabel(title));
+
     private static async Task<MinutesVersion> StoreLegacyMinutes(Host h, Guid id, string title, string? topic = null)
     {
         var repository = new MeetingMinutesRepository(h.Paths, backfillTitles: false);

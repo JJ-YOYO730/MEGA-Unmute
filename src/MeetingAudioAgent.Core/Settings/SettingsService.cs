@@ -5,6 +5,7 @@ namespace MeetingAudioAgent.Core.Settings;
 
 public sealed class SettingsService(AppPaths paths)
 {
+    private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
     public AppPaths Paths { get; } = paths;
     private AppSettings LoadSaved() => File.Exists(Paths.SettingsPath) ? JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(Paths.SettingsPath)) ?? new() : new();
     public AppSettings Load()
@@ -13,7 +14,7 @@ public sealed class SettingsService(AppPaths paths)
         if (settings.TextRequestTimeoutSeconds == 180) settings.TextRequestTimeoutSeconds = 600;
         return settings;
     }
-    public void Save(AppSettings settings) { Paths.EnsureDirectories(); AtomicFile.WriteAllText(Paths.SettingsPath, JsonSerializer.Serialize(settings, new JsonSerializerOptions { WriteIndented = true })); }
+    public void Save(AppSettings settings) { Paths.EnsureDirectories(); AtomicFile.WriteAllText(Paths.SettingsPath, JsonSerializer.Serialize(settings, IndentedJson)); }
     public void SaveApiKey(string apiKey) { ArgumentException.ThrowIfNullOrWhiteSpace(apiKey); Paths.EnsureDirectories(); var bytes = ProtectedData.Protect(Encoding.UTF8.GetBytes(apiKey.Trim()), null, DataProtectionScope.CurrentUser); AtomicFile.WriteAllBytes(Paths.CredentialPath, bytes); }
     public string? LoadApiKey() => File.Exists(Paths.CredentialPath) ? Encoding.UTF8.GetString(ProtectedData.Unprotect(File.ReadAllBytes(Paths.CredentialPath), null, DataProtectionScope.CurrentUser)) : null;
     public void DeleteApiKey() { if (File.Exists(Paths.CredentialPath)) File.Delete(Paths.CredentialPath); }

@@ -170,8 +170,9 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
     {
         foreach (var row in document.Utterances) _savedTexts[row.Id] = row.DisplayText;
     }
-    public void Connect(MainViewModel vm, Func<Func<Task>, Task> run, Func<Guid?>? readSelfPersonId = null)
+    public void Connect(MainViewModel vm, Func<Func<Task>, Task> run, Func<Guid?>? readSelfPersonId = null, string? preferenceRoot = null)
     {
+        LoadStampPreference(preferenceRoot);
         if (readSelfPersonId is not null) _readSelfPersonId = readSelfPersonId;
         _vm = vm; _run = run; UpdateRecoveryActions();
         vm.Refreshed += async (_, _) =>
@@ -279,12 +280,15 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
             var candidate = line.PersonId is null && line.AdvisoryPersonId is { } possible ? document.PersonNames.GetValueOrDefault(possible) : null;
             return new UtteranceRow(line, name, label, candidate, document.MicrophoneReview.GetValueOrDefault(line.Id), foldedTargets.Contains(line.Id));
         }).ToList();
+        rows = WithStamps(rows);
         if (Sentences.Items.Cast<UtteranceRow>().SequenceEqual(rows)) { RefreshChoices(); UpdateEditorStatus(); return; }
         var selected = Sentences.SelectedItems.Cast<UtteranceRow>().Select(x => x.Model.Id).ToHashSet();
         var editor = Editor.Text;
         var offset = FindScroll(Sentences)?.VerticalOffset ?? 0;
         _populating = true;
         Sentences.ItemsSource = rows;
+        UpdateNextDecision(rows);
+        DrawHeat();
         foreach (var row in Sentences.Items.Cast<UtteranceRow>().Where(x => selected.Contains(x.Model.Id))) Sentences.SelectedItems.Add(row);
         if (_editingUtterance is { } active && rows.All(row => row.Model.Id != active))
         {
@@ -447,6 +451,150 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         }
         finally { _saving.Remove(selected.Id); UpdateEditorStatus(); }
     }
+    private static readonly Dictionary<TranscriptStamp, string> StampNames = new()
+    {
+        [TranscriptStamp.Decision] = "拍板", [TranscriptStamp.Question] = "没人接的提问",
+        [TranscriptStamp.Number] = "数字", [TranscriptStamp.Laugh] = "笑声",
+    };
+    private TranscriptStamp _stampKinds = TranscriptStamp.Decision | TranscriptStamp.Question | TranscriptStamp.Number | TranscriptStamp.Laugh;
+    private TranscriptStamp _jumpKind = TranscriptStamp.Decision;
+    private string? _stampPreferencePath;
+
+    private sealed record StampPreference(int Shown, int Jump);
+
+    private void LoadStampPreference(string? root)
+    {
+        if (root is null) return;
+        _stampPreferencePath = System.IO.Path.Combine(root, "transcript-stamps.json");
+        try
+        {
+            if (!System.IO.File.Exists(_stampPreferencePath)) return;
+            var saved = System.Text.Json.JsonSerializer.Deserialize<StampPreference>(System.IO.File.ReadAllBytes(_stampPreferencePath));
+            if (saved is null) return;
+            _stampKinds = (TranscriptStamp)saved.Shown & (TranscriptStamp)15;
+            if (TranscriptStamps.Kinds.Contains((TranscriptStamp)saved.Jump)) _jumpKind = (TranscriptStamp)saved.Jump;
+        }
+        catch (Exception error) when (error is System.IO.IOException or System.Text.Json.JsonException or UnauthorizedAccessException) { }
+    }
+
+    private void SaveStampPreference()
+    {
+        if (_stampPreferencePath is null) return;
+        try { System.IO.File.WriteAllBytes(_stampPreferencePath, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new StampPreference((int)_stampKinds, (int)_jumpKind))); }
+        catch (Exception error) when (error is System.IO.IOException or UnauthorizedAccessException) { }
+    }
+
+    private List<UtteranceRow> WithStamps(List<UtteranceRow> rows)
+    {
+        var stamps = TranscriptStamps.For(rows.Select(row => new StampLine(row.Text, row.PersonName,
+            row.Model.StartMs ?? 0, row.Model.EndMs ?? row.Model.StartMs ?? 0)).ToList());
+        return rows.Select((row, i) => row with { Stamps = stamps[i], ShownStamp = TranscriptStamps.Primary(stamps[i], _stampKinds) }).ToList();
+    }
+
+    private void UpdateNextDecision(IReadOnlyCollection<UtteranceRow> rows)
+    {
+        // Jump by the chosen kind; if it is switched off or absent, fall back to the first shown kind that is present.
+        var kind = _stampKinds.HasFlag(_jumpKind) && rows.Any(row => row.Stamps.HasFlag(_jumpKind)) ? _jumpKind
+            : TranscriptStamps.Kinds.FirstOrDefault(k => _stampKinds.HasFlag(k) && rows.Any(row => row.Stamps.HasFlag(k)));
+        var count = kind == TranscriptStamp.None ? 0 : rows.Count(row => row.Stamps.HasFlag(kind));
+        NextDecisionButton.Tag = kind;
+        NextDecisionButton.Content = $"下一处{StampNames.GetValueOrDefault(kind, "")}（{count}）";
+        NextDecisionButton.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        StampTools.Visibility = rows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void StampMenu_Click(object sender, RoutedEventArgs e)
+    {
+        var menu = new System.Windows.Controls.ContextMenu { PlacementTarget = StampMenuButton, Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom };
+        menu.Items.Add(new System.Windows.Controls.MenuItem { Header = "显示的印章", IsEnabled = false });
+        foreach (var kind in TranscriptStamps.Kinds)
+        {
+            var item = new System.Windows.Controls.MenuItem { Header = $"「{TranscriptStamps.Label(kind)}」{StampNames[kind]}", IsCheckable = true, IsChecked = _stampKinds.HasFlag(kind), StaysOpenOnClick = true };
+            item.Click += (_, _) => { _stampKinds ^= kind; SaveStampPreference(); RefreshStamps(); };
+            menu.Items.Add(item);
+        }
+        menu.Items.Add(new Separator());
+        menu.Items.Add(new System.Windows.Controls.MenuItem { Header = "按哪种跳转", IsEnabled = false });
+        foreach (var kind in TranscriptStamps.Kinds)
+        {
+            var item = new System.Windows.Controls.MenuItem { Header = StampNames[kind], IsCheckable = true, IsChecked = _jumpKind == kind, IsEnabled = _stampKinds.HasFlag(kind) };
+            item.Click += (_, _) => { _jumpKind = kind; SaveStampPreference(); RefreshStamps(); };
+            menu.Items.Add(item);
+        }
+        menu.IsOpen = true;
+    }
+
+    private void RefreshStamps()
+    {
+        if (Sentences.ItemsSource is not List<UtteranceRow> current) return;
+        var selected = Sentences.SelectedItem is UtteranceRow row ? row.Model.Id : (Guid?)null;
+        var rows = current.Select(item => item with { ShownStamp = TranscriptStamps.Primary(item.Stamps, _stampKinds) }).ToList();
+        Sentences.ItemsSource = rows;
+        if (selected is { } id) Sentences.SelectedItem = rows.FirstOrDefault(item => item.Model.Id == id);
+        UpdateNextDecision(rows);
+        DrawHeat();
+    }
+
+    private double[] _heat = [];
+    private void DrawHeat()
+    {
+        HeatCells.Children.Clear();
+        var rows = Sentences.ItemsSource as IReadOnlyList<UtteranceRow> ?? [];
+        var timed = rows.Where(row => row.Model is { StartMs: >= 0, EndMs: { } end } && end > row.Model.StartMs).ToList();
+        _heat = MeetingHeat.PerMinute(timed.Select(row => (row.Model.StartMs!.Value, row.Model.EndMs!.Value)));
+        // A strip needs a few minutes to say anything.
+        HeatStrip.Visibility = _heat.Length >= 3 ? Visibility.Visible : Visibility.Collapsed;
+        var width = HeatStrip.ActualWidth;
+        if (_heat.Length < 3 || width <= 0) return;
+        var cell = width / _heat.Length;
+        var accent = (System.Windows.Media.Brush)FindResource("Brush.Accent");
+        for (var minute = 0; minute < _heat.Length; minute++)
+        {
+            var rect = new System.Windows.Shapes.Rectangle
+            {
+                Width = Math.Max(1, cell - (cell > 4 ? 1 : 0)), Height = 10, Fill = accent, RadiusX = 2, RadiusY = 2,
+                Opacity = 0.08 + 0.82 * _heat[minute],
+                ToolTip = $"第 {minute + 1} 分钟 · 说话约占 {Math.Round(_heat[minute] * 100)}%"
+            };
+            Canvas.SetLeft(rect, minute * cell); Canvas.SetTop(rect, 2);
+            HeatCells.Children.Add(rect);
+        }
+        var total = _heat.Length * 60_000d;
+        foreach (var row in timed.Where(row => row.Stamps.HasFlag(TranscriptStamp.Decision) && _stampKinds.HasFlag(TranscriptStamp.Decision)))
+        {
+            var tick = new System.Windows.Shapes.Rectangle { Width = 3, Height = 14, Fill = StampBrushes.For(TranscriptStamp.Decision), IsHitTestVisible = false };
+            Canvas.SetLeft(tick, Math.Clamp(row.Model.StartMs!.Value / total * width - 1.5, 0, width - 3));
+            HeatCells.Children.Add(tick);
+        }
+    }
+
+    private void HeatStrip_SizeChanged(object sender, SizeChangedEventArgs e) { if (e.WidthChanged) DrawHeat(); }
+
+    private void HeatStrip_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (_heat.Length == 0 || HeatStrip.ActualWidth <= 0) return;
+        var at = e.GetPosition(HeatStrip).X / HeatStrip.ActualWidth * _heat.Length * 60_000d;
+        var target = Sentences.Items.Cast<UtteranceRow>().Where(row => row.Model.StartMs is >= 0)
+            .MinBy(row => Math.Abs(row.Model.StartMs!.Value - at));
+        if (target is null) return;
+        Sentences.SelectedItem = target;
+        Sentences.ScrollIntoView(target);
+        Sentences.Focus();
+    }
+
+    /// <summary>Selects the next stamped sentence after the current one, wrapping to the first.</summary>
+    private void NextDecision_Click(object sender, RoutedEventArgs e)
+    {
+        var rows = Sentences.Items.Cast<UtteranceRow>().ToList();
+        var start = Sentences.SelectedItem is UtteranceRow current ? rows.IndexOf(current) + 1 : 0;
+        if (NextDecisionButton.Tag is not TranscriptStamp kind || kind == TranscriptStamp.None) return;
+        var next = rows.Skip(start).Concat(rows.Take(start)).FirstOrDefault(row => row.Stamps.HasFlag(kind));
+        if (next is null) return;
+        Sentences.SelectedItem = next;
+        Sentences.ScrollIntoView(next);
+        Sentences.Focus();
+    }
+
     public void SelectUtterance(Guid id) { Sentences.SelectedItem = Sentences.Items.Cast<UtteranceRow>().FirstOrDefault(x => x.Model.Id == id); if (Sentences.SelectedItem is not null) Sentences.ScrollIntoView(Sentences.SelectedItem); }
     public string EditedText { get => Editor.Text; set => Editor.Text = value; }
     public Task RestoreOriginalAsync() => WriteEditorAsync(null, true);

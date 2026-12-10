@@ -284,3 +284,13 @@ summary.agenda-line:hover { background: var(--fill); }
 #yearDots i.on { width: 18px; background: var(--accent); }
 .year-close { position: absolute; right: 14px; top: 10px; font-size: 22px; color: var(--ink-3); }
 @media (prefers-color-scheme: dark) { .year-card { background: linear-gradient(150deg, #1B2230, #18283C 55%, #15303A); } .year-num { background: linear-gradient(135deg, #ECEFF5, #8BC0FF 60%, #6BE0EC); -webkit-background-clip: text; background-clip: text; } }
+.week-letter p { line-height: 1.75; }
+.week-letter .week-sign { text-align: right; color: var(--ink-3); margin-top: 4px; }
+.week-timelines details { padding: 6px 0; }
+.week-timelines details + details { border-top: 1px solid var(--sep); }
+.week-timelines summary { cursor: pointer; }
+.timeline { list-style: none; margin: 6px 0 0 6px; padding-left: 14px; border-left: 2px solid var(--sep); }
+.week-section .timeline > li { position: relative; padding: 6px 0; border-top: 0; }
+.timeline > li::before { content: ""; position: absolute; left: -20px; top: 14px; width: 10px; height: 10px; border-radius: 50%; background: var(--sep); }
+.timeline > li.now::before { background: var(--accent); }
+.week-section .timeline ul li { padding: 2px 0 2px 4px; border-top: 0; color: var(--ink-2); font-size: 13.5px; }

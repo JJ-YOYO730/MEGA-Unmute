@@ -17,11 +17,7 @@ public sealed class ApiModelCatalog(AppSettings settings, SettingsService creden
     private const int ResponseByteLimit = 4 * 1024 * 1024;
     private const string ChatSuffix = "/chat/completions";
     private const string DashScopeChatBase = "/compatible-mode/v1";
-    private static readonly HttpClient SharedClient = new(new HttpClientHandler
-    {
-        AllowAutoRedirect = false,
-        UseCookies = false
-    }) { Timeout = Timeout.InfiniteTimeSpan };
+    private static readonly HttpClient SharedClient = new(MeetingAudioAgent.Core.Net.ApiHttp.CreateHandler(useCookies: false)) { Timeout = Timeout.InfiniteTimeSpan };
 
     private readonly HttpClient _http = httpClient ?? SharedClient;
     private enum CatalogKind { OpenAi, DashScopeSpeech, DashScopeText }

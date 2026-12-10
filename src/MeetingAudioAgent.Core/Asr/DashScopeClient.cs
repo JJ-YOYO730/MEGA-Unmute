@@ -12,7 +12,7 @@ public sealed class AsrConfigurationException(string message) : Exception(messag
 public sealed class DashScopeClient : IAsrClient, IDisposable
 {
     private readonly AppSettings settings; private readonly SettingsService settingsService; private readonly HttpClient http; private readonly bool ownsHttp;
-    public DashScopeClient(AppSettings settings, SettingsService settingsService, HttpClient? httpClient = null) { this.settings = settings; this.settingsService = settingsService; ownsHttp = httpClient is null; http = httpClient ?? new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { Timeout = Timeout.InfiniteTimeSpan }; }
+    public DashScopeClient(AppSettings settings, SettingsService settingsService, HttpClient? httpClient = null) { this.settings = settings; this.settingsService = settingsService; ownsHttp = httpClient is null; http = httpClient ?? new HttpClient(MeetingAudioAgent.Core.Net.ApiHttp.CreateHandler()) { Timeout = Timeout.InfiniteTimeSpan }; }
     public async Task<AsrResponse> TranscribeAsync(AsrRequest request, CancellationToken ct = default)
     {
         var (message, key) = await CreateRequestAsync(request, ct).ConfigureAwait(false);

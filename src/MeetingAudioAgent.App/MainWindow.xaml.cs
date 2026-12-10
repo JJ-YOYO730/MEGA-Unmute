@@ -28,7 +28,6 @@ public partial class MainWindow : Window
     internal Task ComponentCheck { get; private set; } = Task.CompletedTask;
     internal Task EngineInitialization { get; private set; } = Task.CompletedTask;
     private readonly bool _noTray;
-    private System.Windows.Forms.NotifyIcon? _tray;
     private readonly AppServices _services;
     private int _busy;
     private long _statusRevision;
@@ -68,7 +67,7 @@ public partial class MainWindow : Window
         ViewModel = new MainViewModel(services.Engine, services.Voice, services.Settings, services.SettingsService, services.Paths, Dispatcher, services.Meetings, services.IsReviewOnly);
         Recordings.ItemsSource = ViewModel.Recordings;
         CollectionViewSource.GetDefaultView(Recordings.ItemsSource).Filter = FilterRecording;
-        Detail.Connect(ViewModel, RunAsync, () => services.FollowUps.ConfiguredSelfPersonId);
+        Detail.Connect(ViewModel, RunAsync, () => services.FollowUps.ConfiguredSelfPersonId, services.Paths.DataRoot);
         Persons.Connect(ViewModel, RunAsync); Settings.Connect(ViewModel, services, RunAsync, RefreshModelAsync);
         ConfigurePersonsWeb();
         ConnectCompanion();
@@ -794,30 +793,7 @@ public partial class MainWindow : Window
     internal void NotifyUnhandled(Exception error)
     {
         SetStatus("操作未完成：" + error.Message);
-        if (!IsVisible) _tray?.ShowBalloonTip(5000, App.ProductName, "操作未完成：" + error.Message, System.Windows.Forms.ToolTipIcon.Error);
-    }
-    private void CreateTray()
-    {
-        _tray = new System.Windows.Forms.NotifyIcon();
-        RefreshTrayIcon();
-        _tray.Visible = true;
-        _tray.ContextMenuStrip = CreateTrayMenu();
-        _tray.DoubleClick += (_, _) => Dispatcher.Invoke(ShowFromTray);
-        _tray.BalloonTipClicked += (_, _) => Dispatcher.Invoke(() =>
-        {
-            if (_companionBalloonId is { } cardId)
-            {
-                _companionBalloonId = null;
-                _ = ActivateCompanionNotificationAsync(cardId);
-            }
-            else if (_followUpBalloon) ShowFollowUpsFromTray();
-        });
-        _tray.BalloonTipClosed += (_, _) => Dispatcher.Invoke(() =>
-        {
-            _followUpBalloon = _genericTrayBalloon = false;
-            _companionBalloonId = null;
-            RequestCompanionEvaluation();
-        });
+        if (!IsVisible) _tray?.ShowUntrackedBalloon(5000, App.ProductName, "操作未完成：" + error.Message, System.Windows.Forms.ToolTipIcon.Error);
     }
     private void ShowFromTray() { Show(); WindowState = WindowState.Normal; Activate(); }
     private async void Window_Closing(object? sender, CancelEventArgs e)
@@ -826,10 +802,10 @@ public partial class MainWindow : Window
         e.Cancel = true;
         if (_noTray) { if (CanExit()) await ((App)System.Windows.Application.Current).ExitApplicationAsync(); return; }
         Hide();
+        _floatingPip?.Farewell();
         if (TrayBalloonAvailable && _tray is { } tray)
         {
-            _genericTrayBalloon = true;
-            tray.ShowBalloonTip(1800, $"{App.ProductName} 仍在后台", "可从托盘打开。退出会保存进度。", System.Windows.Forms.ToolTipIcon.Info);
+            tray.ShowBalloon(TrayBalloonKind.Generic, 1800, $"{App.ProductName} 仍在后台", "可从托盘打开。退出会保存进度。", System.Windows.Forms.ToolTipIcon.Info);
         }
     }
     private bool CanExit()

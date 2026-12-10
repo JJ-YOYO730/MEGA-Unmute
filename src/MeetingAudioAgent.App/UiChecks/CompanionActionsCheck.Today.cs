@@ -110,7 +110,7 @@ internal sealed partial class CompanionActionsCheck
             {
                 await UiTourRunner.ResizeForTourAsync(window, dpi, width, height);
                 window.Activate();
-                await Task.Delay(250); // Let the native shell and page transition finish before PrintWindow.
+                await Task.Delay(250); // Let the native shell and page transition finish before capturing.
                 var layout = JsonSerializer.Deserialize<JsonElement>(await web.EvalAsync("""
                     (() => {
                       const page = $('#page'), decoration = $('.aurora', page);

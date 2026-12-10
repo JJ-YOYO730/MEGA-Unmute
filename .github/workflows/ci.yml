@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main, 'codex/**']
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  DOTNET_NOLOGO: true
+  DOTNET_CLI_TELEMETRY_OPTOUT: true
+  NUGET_PACKAGES: ${{ github.workspace }}/.nuget/packages
+
+jobs:
+  build-test:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ env.NUGET_PACKAGES }}
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'Directory.Build.props', 'global.json') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Restore
+        run: dotnet restore MeetingAudioAgent.sln
+
+      - name: Build (Release)
+        run: dotnet build MeetingAudioAgent.sln -c Release --no-restore
+
+      - name: Test
+        run: dotnet test MeetingAudioAgent.sln -c Release --no-build --logger trx --results-directory TestResults
+
+      # The UI check harness is excluded from normal builds by file-name patterns;
+      # compile it too so it cannot rot unnoticed.
+      - name: Build UI check harness
+        run: dotnet build src/MeetingAudioAgent.App/MeetingAudioAgent.App.csproj -c Debug -p:UiTests=true
+
+      - name: Build RealApiRunner tool
+        run: dotnet build tools/MeetingAudioAgent.RealApiRunner -c Release
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test-results
+          path: TestResults/
+          if-no-files-found: ignore

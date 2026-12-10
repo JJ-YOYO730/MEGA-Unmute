@@ -180,7 +180,43 @@ button.person-fact-title:hover { color: var(--link); }
 .outfit.on { box-shadow: 0 0 0 2px var(--canvas), 0 0 0 4px var(--c); }
 .outfit:disabled { opacity: .3; cursor: not-allowed; }
 
-.unlock-link { font-size: 12.5px; color: var(--ink-3); margin-left: 6px; } .unlock-link:hover { color: var(--accent); }
 .unlock-form { display: inline-flex; gap: 6px; margin-left: 6px; } .unlock-form[hidden] { display: none; }
 .unlock-form input { width: 120px; height: 26px; border: 1px solid var(--sep); border-radius: 6px; padding: 0 8px; font: 13px var(--font); background: var(--canvas); color: var(--ink); }
 .me-badges { margin: -14px 4px 0; }
+.cover { width: 18px; height: 18px; border-radius: 4px; background: var(--c); box-shadow: 0 0 0 2px var(--canvas), 0 0 0 3px transparent; transition: transform .15s var(--spring), box-shadow .15s; }
+.cover[data-kind="grid"] { background-image: linear-gradient(rgba(255,255,255,.28) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.28) 1px, transparent 1px); background-size: 6px 6px; }
+.cover[data-kind="leather"] { outline: 1px dashed rgba(233,201,163,.9); outline-offset: -4px; }
+.cover:hover:not(:disabled) { transform: scale(1.15); }
+.cover.on { box-shadow: 0 0 0 2px var(--canvas), 0 0 0 4px var(--c); }
+.cover:disabled { opacity: .3; cursor: not-allowed; }
+.birthday-row { display: flex; align-items: center; gap: 8px; }
+.birthday-row input { width: 64px; height: 26px; border: 1px solid var(--sep); border-radius: 6px; padding: 0 8px; font: 13px var(--font); background: var(--canvas); color: var(--ink); }
+.firsts-row { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: 8px; }
+.first-card { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 150px; max-width: 220px; padding: 8px 12px; border-radius: 10px;
+  border: 1px solid var(--sep); background: var(--canvas); text-align: left; cursor: pointer; }
+.first-card:hover { border-color: var(--accent); }
+.first-title { font-size: 13px; font-weight: 600; color: var(--ink); }
+.first-date { font-size: 12px; color: var(--ink-3); }
+.first-meeting { font-size: 12px; color: var(--ink-2); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.me-badges { justify-content: flex-start; column-gap: 28px; }
+.voice-tidy-entry { display: flex; align-items: center; gap: 8px; width: 100%; margin: 6px 0; padding: 8px 10px; border: 1px solid var(--sep);
+  border-radius: 8px; background: var(--canvas); color: var(--ink); font: inherit; cursor: pointer; text-align: left; }
+.voice-tidy-entry:hover { background: var(--fill); }
+.voice-tidy-entry span { flex: 1; }
+.voice-tidy-entry b { min-width: 20px; padding: 0 6px; border-radius: 10px; background: var(--accent); color: #fff; font-size: 12px; text-align: center; }
+.voice-tidy-entry b:empty { display: none; }
+.voice-tidy-dialog { width: min(720px, calc(100vw - 32px)); }
+.voice-tidy-dialog .tidy-heading { margin: 18px 0 4px; font-size: 15px; }
+.tidy-card { border-top: 1px solid var(--sep); padding: 10px 0; }
+.tidy-card h3 { margin: 0 0 6px; font-size: 14px; }
+.tidy-lines { list-style: none; margin: 0 0 8px; padding: 0; }
+.tidy-lines li { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; padding: 2px 0; }
+.tidy-lines .muted { flex: 1; min-width: 160px; }
+.tidy-answer { display: inline-flex; gap: 2px; }
+#voiceTidyBody[aria-busy="true"] { opacity: .6; pointer-events: none; }
+.sticker-row { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.sticker { display: inline-flex; align-items: center; height: 24px; padding: 0 9px; border-radius: 6px; font-size: 12.5px;
+  border: 1px dashed var(--sep); color: var(--ink-3); transform: rotate(-1.5deg); }
+.sticker:nth-child(odd) { transform: rotate(1.5deg); }
+.sticker.lv2 { border-style: solid; border-color: var(--accent); color: var(--accent-strong); background: var(--fill); }
+.sticker.lv3 { border-style: solid; border-color: transparent; color: #fff; background: var(--accent); font-weight: 600; box-shadow: 0 1px 3px rgba(0,0,0,.15); }

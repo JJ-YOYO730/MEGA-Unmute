@@ -7,6 +7,7 @@ namespace MeetingAudioAgent.App;
 
 internal sealed class CapturePreferences(AppPaths paths, AppSettings settings)
 {
+    private static readonly JsonSerializerOptions IndentedJson = new() { WriteIndented = true };
     private readonly string _path = Path.Combine(paths.DataRoot, "capture-settings.json");
 
     public RecordingCaptureOptions Load()
@@ -26,6 +27,6 @@ internal sealed class CapturePreferences(AppPaths paths, AppSettings settings)
         if (MeetingAudioAgent.Core.Intake.PathPolicy.IsWithin(root, paths.DataRoot)
             || MeetingAudioAgent.Core.Intake.PathPolicy.IsWithin(root, settings.OutputDirectory))
             throw new InvalidOperationException("请选择单独的录音总目录。");
-        AtomicFile.WriteAllText(_path, JsonSerializer.Serialize(options, new JsonSerializerOptions { WriteIndented = true }));
+        AtomicFile.WriteAllText(_path, JsonSerializer.Serialize(options, IndentedJson));
     }
 }
