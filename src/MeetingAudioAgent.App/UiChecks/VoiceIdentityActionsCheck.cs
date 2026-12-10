@@ -128,6 +128,32 @@ internal sealed class VoiceIdentityActionsCheck(MainWindow window, AppServices s
             await page.EvalAsync($"document.querySelector(\"{preview}\").click()");
         }
         finally { AudioPreviewPlayer.MutedForDiagnostics = muted; }
+
+        var peopleCount = (await services.Voice.GetPersonsAsync()).Count;
+        var otherMeeting = scenario.Target[0].RecordingId;
+        await page.EvalAsync("document.querySelector('.speaker-review-picker summary').click()");
+        await UntilAsync(() => page.EvalAsync("document.querySelector('[data-speaker-review-noise]')?.textContent === '路人杂音（仅本场）'"),
+            value => value == "true", "meeting-only noise choice beside person names");
+        await page.EvalAsync("document.querySelector('[data-speaker-review-noise]').click()");
+        var filtered = await UntilAsync(() => services.Engine.GetTranscriptAsync(scenario.Training.RecordingId),
+            document => document.Utterances.All(line => line.Id != scenario.Training.Id)
+                && document.Speakers.Any(speaker => speaker.IsExcluded && speaker.Name.StartsWith("路人杂音", StringComparison.Ordinal)),
+            "speaker review noise is removed from the current transcript");
+        await UntilAsync(() => page.EvalAsync("document.querySelector('#minutes-speaker-review').hidden"), value => value == "true",
+            "noise card removed");
+        Record("speaker-review-noise-is-local-and-does-not-enroll",
+            (await services.Voice.GetPersonsAsync()).Count == peopleCount
+            && (await services.Voice.GetSamplesAsync(scenario.Self.Id)).Count == sampleCount
+            && await services.Engine.GetSpeakerExclusionVersionAsync(otherMeeting) is null
+            && (await services.Engine.GetTranscriptAsync(otherMeeting)).Utterances.Any(line => line.Id == scenario.Target[0].Id));
+
+        var noise = filtered.Speakers.Single(speaker => speaker.IsExcluded);
+        await services.Engine.SetSpeakerExclusionAsync(scenario.Training.RecordingId, noise.Key, excluded: false);
+        await window.OpenMeetingAsync(otherMeeting);
+        await window.OpenMeetingAsync(scenario.Training.RecordingId);
+        await UntilAsync(() => page.EvalAsync($"document.querySelector(\"{preview}\")?.textContent === '试听 5 秒'"),
+            value => value == "true", "restored noise is available for normal speaker naming");
+        Record("speaker-review-noise-can-be-restored", true);
         await page.EvalAsync("document.querySelector('.speaker-review-picker summary').click()");
         await page.CaptureAsync(Path.Combine(folder, "speaker-review.png"));
         await page.EvalAsync($"document.querySelector(\"#speaker-review-list button[data-person-id='{scenario.Self.Id}']\").click()");

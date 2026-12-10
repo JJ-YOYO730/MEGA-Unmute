@@ -53,7 +53,8 @@ public sealed partial class SqliteRepository
                 SaveUtterance(connection, transaction, copy);
                 copied.Add(copy);
             }
-            inherited.AddRange(ReadRecordingRows<SpeakerExclusion>(connection, transaction, "recording_speaker_exclusions", part));
+            inherited.AddRange(ReadRecordingRows<SpeakerExclusion>(connection, transaction, "recording_speaker_exclusions", part)
+                .Where(exclusion => !exclusion.IsMeetingNoise));
         }
         using (var cache = connection.CreateCommand())
         {
@@ -144,6 +145,39 @@ public sealed partial class SqliteRepository
             line.RecordingId == recordingId && line.PossibleStereoEchoOfUtteranceId == computerId
             && TranscriptSpeechProjection.CanEditEchoDecision(line)
                 ? line with { ManualEchoOfUtteranceId = computerId, MicrophoneFilterRestored = false } : null).Count > 0;
+
+    internal bool SaveMeetingNoise(Guid recordingId, IReadOnlySet<Guid> ids)
+    {
+        lock (gate)
+        {
+            using var connection = Open();
+            using var transaction = connection.BeginTransaction(deferred: false);
+            var raw = ReadRecordingRows<Utterance>(connection, transaction, "utterances", recordingId);
+            var exclusions = ReadRecordingRows<SpeakerExclusion>(connection, transaction, "recording_speaker_exclusions", recordingId);
+            var selected = new TranscriptSpeechFilter(exclusions).Visible(raw).Where(line => ids.Contains(line.Id)).ToArray();
+            if (selected.Length == 0 || !ids.SetEquals(selected.Select(line => line.Id))) return false;
+
+            var start = selected.Where(line => line.StartMs is >= 0).Select(line => line.StartMs).Min();
+            var name = "路人杂音";
+            if (start is { } ms)
+            {
+                var seconds = ms / 1000;
+                name += FormattableString.Invariant($" · {seconds / 3600:D2}:{seconds / 60 % 60:D2}:{seconds % 60:D2}");
+            }
+            var key = SpeakerExclusion.MeetingNoisePrefix + Guid.NewGuid().ToString("N");
+            var noise = new SpeakerExclusion(recordingId, key, name, selected.Select(line => line.Id).ToArray());
+
+            using var command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = "INSERT INTO recording_speaker_exclusions(recording_id,speaker_key,payload) VALUES($recording,$key,$payload)";
+            command.Parameters.AddWithValue("$recording", recordingId.ToString());
+            command.Parameters.AddWithValue("$key", key);
+            command.Parameters.AddWithValue("$payload", JsonSerializer.Serialize(noise));
+            command.ExecuteNonQuery();
+            transaction.Commit();
+            return true;
+        }
+    }
 
     internal bool SetSpeakerExclusion(Guid recordingId, string key, bool excluded, IReadOnlyDictionary<Guid, string> names)
     {

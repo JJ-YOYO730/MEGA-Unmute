@@ -12,11 +12,17 @@ public sealed record TranscriptPlaybackTrack(string Path, long TimelineOffsetMs,
     public long MediaOffsetMs { get; init; }
 }
 
-internal sealed record SpeakerExclusion(Guid RecordingId, string Key, string Name, IReadOnlyList<Guid> UtteranceIds);
+internal sealed record SpeakerExclusion(Guid RecordingId, string Key, string Name, IReadOnlyList<Guid> UtteranceIds)
+{
+    internal const string MeetingNoisePrefix = "noise:";
+    internal static bool IsMeetingNoiseKey(string key) => key.StartsWith(MeetingNoisePrefix, StringComparison.Ordinal);
+    internal bool IsMeetingNoise => IsMeetingNoiseKey(Key);
+}
 
 internal sealed class TranscriptSpeechFilter(IReadOnlyList<SpeakerExclusion> exclusions)
 {
-    private readonly HashSet<string> keys = exclusions.Select(exclusion => exclusion.Key).ToHashSet(StringComparer.Ordinal);
+    private readonly HashSet<string> keys = exclusions.Where(exclusion => !exclusion.IsMeetingNoise)
+        .Select(exclusion => exclusion.Key).ToHashSet(StringComparer.Ordinal);
     private readonly HashSet<Guid> utteranceIds = exclusions.SelectMany(exclusion => exclusion.UtteranceIds).ToHashSet();
 
     public static string? Key(Utterance line) => line.PersonId is { } person ? "person:" + person.ToString("N")
@@ -53,8 +59,8 @@ internal sealed class TranscriptSpeechFilter(IReadOnlyList<SpeakerExclusion> exc
         var removed = exclusions.Select(exclusion =>
         {
             var ids = exclusion.UtteranceIds.ToHashSet();
-            var matches = raw.Where(line => ids.Contains(line.Id) || HasKey(line, exclusion.Key)).ToArray();
-            var named = matches.FirstOrDefault(line => HasKey(line, exclusion.Key));
+            var matches = raw.Where(line => ids.Contains(line.Id) || !exclusion.IsMeetingNoise && HasKey(line, exclusion.Key)).ToArray();
+            var named = exclusion.IsMeetingNoise ? null : matches.FirstOrDefault(line => HasKey(line, exclusion.Key));
             return new TranscriptSpeaker(exclusion.Key, named is null ? exclusion.Name : Name(named), matches.Length, IsExcluded: true);
         });
         return included.Concat(removed).OrderBy(speaker => speaker.IsExcluded).ThenBy(speaker => speaker.Name).ToArray();

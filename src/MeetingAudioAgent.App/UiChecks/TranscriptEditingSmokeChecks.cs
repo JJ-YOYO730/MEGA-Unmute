@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Threading;
+using MeetingAudioAgent.App.ViewModels;
 using MeetingAudioAgent.Core.Audio;
 using MeetingAudioAgent.Core.Domain;
 using MeetingAudioAgent.Core.Intake;
@@ -24,9 +25,10 @@ internal static class TranscriptEditingSmokeChecks
         const string removedText = "仅此人物的试验发言";
         const string retainedText = "应保留的试验发言";
         var removedLineId = Guid.NewGuid();
+        var retainedLineId = Guid.NewGuid();
         store.SaveUtterances([
             new(removedLineId, first.Id, chunk.Id, 0, removedText, null, "0", 0, 1800, 0, 1800, ManualPersonId: removed.Id, IdentitySource: IdentitySource.Manual),
-            new(Guid.NewGuid(), first.Id, chunk.Id, 1, retainedText, null, "1", 2500, 4000, 2500, 4000, ManualPersonId: retained.Id, IdentitySource: IdentitySource.Manual)
+            new(retainedLineId, first.Id, chunk.Id, 1, retainedText, null, "1", 2500, 4000, 2500, 4000, ManualPersonId: retained.Id, IdentitySource: IdentitySource.Manual)
         ]);
         await window.ViewModel.RefreshAsync();
         await window.OpenTranscriptAsync(first.Id);
@@ -40,6 +42,8 @@ internal static class TranscriptEditingSmokeChecks
         CheckSelectedLabel(window.Detail.PersonChoice, "Alpha fixture");
         CheckSelectedLabel(window.Detail.SpeakerExclusionChoice, "Alpha fixture · 1 句");
         checks.Add("原始转写人物下拉框展开及收起均显示名称，刷新后保留同一人物");
+        await CheckCreatePersonAsync(window, (SmokeVoiceService)services.Voice);
+        checks.Add("转写页刷新期间可选中新建人物，重复提交不会创建第二个人物，问号占位符不会写入");
         await window.Detail.ApplySpeakerExclusionAsync(true);
         Require(window.Detail.Sentences.Items.Count == 1 && window.Detail.RestoreSpeakerButton.IsEnabled,
             "移除本场人物后，原始转写仍显示了已排除发言或缺少恢复操作。");
@@ -54,6 +58,34 @@ internal static class TranscriptEditingSmokeChecks
         finally { window.Detail.StopPlayback(); }
         await window.Detail.ApplySpeakerExclusionAsync(false);
         Require(window.Detail.Sentences.Items.Count == 2, "恢复人物后没有找回原转写段落。");
+        await CheckMeetingNoiseAsync(window, services, first.Id, removedLineId, retainedLineId);
+        checks.Add("原始转写可按所选范围标记本场路人杂音并恢复，未生成新人物档案");
+
+        window.Detail.ShowParticipantLines(first.Id, "Alpha fixture", [removedLineId]);
+        Require(window.Detail.Sentences.Items.OfType<UtteranceRow>().Select(row => row.Model.Id).SequenceEqual([removedLineId])
+            && window.Detail.ParticipantFilterLabel.Text == "Alpha fixture · 1 句", "参会人筛选未精确显示对应的转写句子。");
+        window.Detail.SelectUtterance(removedLineId);
+        window.Detail.EditedText = "本组发言的未保存修订";
+        await window.Detail.LoadAsync(first.Id);
+        Require(window.Detail.Sentences.Items.Count == 1 && window.Detail.EditedText == "本组发言的未保存修订",
+            "刷新筛选结果时丢失了参会人筛选或未保存的修订。");
+        await window.Detail.SaveEditorAsync();
+        Require(window.Detail.Sentences.Items.OfType<UtteranceRow>().Single() is { } saved
+            && saved.Model.Id == removedLineId && saved.Model.DisplayText == "本组发言的未保存修订",
+            "保存修订后，参会人筛选未保留当前句子的最新内容。");
+        await window.Detail.RestoreOriginalAsync();
+        window.Detail.ShowAllParticipantLinesButton.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Button.ClickEvent));
+        Require(window.Detail.Sentences.Items.Count == 2 && window.Detail.ParticipantFilterBanner.Visibility == Visibility.Collapsed,
+            "显示全部转写后未恢复原列表。");
+        window.Detail.ShowParticipantLines(first.Id, "Alpha fixture", [removedLineId]);
+        await window.OpenTranscriptAtAsync(first.Id, retainedLineId.ToString("N"));
+        Require(window.Detail.Sentences.SelectedItem is UtteranceRow selected && selected.Model.Id == retainedLineId
+            && window.Detail.Sentences.Items.Count == 2, "普通原文引用仍受上一次参会人筛选影响。");
+        window.Detail.ShowParticipantLines(first.Id, "Alpha fixture", [removedLineId]);
+        await window.Detail.LoadAsync(second.Id);
+        Require(window.Detail.ShowParticipantLines(first.Id, "Alpha fixture", [removedLineId]) is null
+            && window.Detail.ParticipantFilterBanner.Visibility == Visibility.Collapsed, "参会人筛选串到了其他录音。");
+        checks.Add("参会人筛选按句定位，刷新保留草稿，支持保存修订和恢复全部，且不影响原文跳转或切换录音");
 
         var time = DateTimeOffset.UtcNow;
         var pair = new RecordingContinuation(first.Id, first.Name, time, second.Id, second.Name, time.AddSeconds(5), 0, true, true);
@@ -78,6 +110,82 @@ internal static class TranscriptEditingSmokeChecks
             WavePcm.Write(source, new(16_000, 1, 16, new byte[duration * 32]));
             return store.SaveRecording(new(Guid.NewGuid(), Path.GetFileName(source), Guid.NewGuid().ToString("N"), source,
                 "audio-fixture", RecordingState.Completed, DurationMs: duration));
+        }
+    }
+
+    private static async Task CheckMeetingNoiseAsync(MainWindow window, AppServices services, Guid recordingId,
+        Guid noiseLineId, Guid retainedLineId)
+    {
+        var detail = window.Detail;
+        var people = await services.Voice.GetPersonsAsync();
+        detail.SelectUtterance(noiseLineId);
+        detail.PersonChoice.SelectedIndex = 1;
+        detail.ScopeChoice.SelectedIndex = 0;
+        CheckSelectedLabel(detail.PersonChoice, "路人杂音（仅本场）");
+        Require(detail.AssignButton.IsEnabled && Equals(detail.AssignButton.Content, "标记为路人杂音")
+            && detail.EnrollVoice.Visibility == Visibility.Collapsed && detail.LockIdentity.Visibility == Visibility.Collapsed,
+            "选择路人杂音时，操作或声纹选项显示不正确。");
+        await detail.LoadAsync(recordingId);
+        CheckSelectedLabel(detail.PersonChoice, "路人杂音（仅本场）");
+        detail.PersonChoice.SelectedIndex = 0;
+        Require(Equals(detail.AssignButton.Content, "确认人物归属") && detail.EnrollVoice.Visibility == Visibility.Visible
+            && detail.LockIdentity.Visibility == Visibility.Visible, "切回普通人物归属后未恢复声纹与锁定选项。");
+        detail.PersonChoice.SelectedIndex = 1;
+        await detail.ApplyAssignmentAsync((title, message) =>
+        {
+            Require(title == "标记本场路人杂音" && message.Contains("1 句", StringComparison.Ordinal),
+                "标记确认未显示本场和所选句数。");
+            return Task.FromResult(true);
+        });
+        Require(detail.Sentences.Items.OfType<UtteranceRow>().Select(row => row.Model.Id).SequenceEqual([retainedLineId]),
+            "标记杂音后隐藏了未选中的句子，或未隐藏已标记的句子。");
+        Require((await services.Voice.GetPersonsAsync()).Select(person => person.Id).ToHashSet().SetEquals(people.Select(person => person.Id)),
+            "标记本场杂音改变了人物档案。");
+
+        var transcript = await services.Engine.GetTranscriptAsync(recordingId);
+        var choices = transcript.Speakers.ToArray();
+        var noise = Array.FindIndex(choices, speaker => speaker.IsExcluded && speaker.Name.StartsWith("路人杂音", StringComparison.Ordinal));
+        Require(noise >= 0 && choices[noise].UtteranceCount == 1, "本场路人杂音缺少可恢复的记录。");
+        detail.SpeakerExclusionChoice.SelectedIndex = noise;
+        await detail.ApplySpeakerExclusionAsync(false);
+        Require(detail.Sentences.Items.OfType<UtteranceRow>().Any(row => row.Model.Id == noiseLineId),
+            "恢复路人杂音后未重新显示原来的句子。");
+    }
+
+    private static async Task CheckCreatePersonAsync(MainWindow window, SmokeVoiceService voice)
+    {
+        var detail = window.Detail;
+        detail.NewPersonName.Text = "？";
+        await detail.CreatePersonAsync();
+        Require(detail.AssignmentFeedback.Text == "请填写新人物姓名。"
+            && (await voice.GetPersonsAsync()).All(person => person.Name != "？"), "问号占位符被保存为人物。");
+
+        const string createdName = "转写页新建人物";
+        detail.NewPersonName.Text = createdName;
+        var timeout = TimeSpan.FromSeconds(5);
+        var personsRead = voice.DelayNextPersonsRead();
+        var create = detail.CreatePersonAsync();
+        SmokeVoiceService.PendingRead? transcriptRead = null;
+        try
+        {
+            await personsRead.Entered.Task.WaitAsync(timeout);
+            // Keep the transcript snapshot waiting after the view model has published the person list.
+            transcriptRead = voice.DelayNextPersonsRead();
+            detail.NewPersonName.Text = createdName;
+            await detail.CreatePersonAsync().WaitAsync(timeout);
+            detail.NewPersonName.Text = "等待期间的新输入";
+            personsRead.Release.TrySetResult();
+            await transcriptRead.Entered.Task.WaitAsync(timeout);
+            await create.WaitAsync(timeout);
+            CheckSelectedLabel(detail.PersonChoice, createdName);
+            Require(detail.NewPersonName.Text == "等待期间的新输入"
+                && window.ViewModel.Persons.Count(person => person.Name == createdName) == 1, "新建人物时丢失新输入或重复创建记录。");
+        }
+        finally
+        {
+            personsRead.Release.TrySetResult();
+            transcriptRead?.Release.TrySetResult();
+            detail.NewPersonName.Clear();
         }
     }
 

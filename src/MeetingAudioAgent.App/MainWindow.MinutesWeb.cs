@@ -32,7 +32,7 @@ public partial class MainWindow
     private int[] _minutesMyActions = [];
     private DateTimeOffset?[] _minutesDeadlines = [];
     private IReadOnlyList<PersonalFocusItem> _minutesFocus = [];
-    private MinutesParticipant[] _minutesParticipants = [];
+    private MeetingParticipants? _minutesParticipants;
     private long _minutesFocusRevision;
     private long _minutesEvidenceViewRevision;
     private MinutesEvidenceView? _minutesEvidenceView;
@@ -45,10 +45,6 @@ public partial class MainWindow
     private sealed record MinutesDocumentKey(Guid Meeting, Guid? Version, string InputVersion, string? Data,
         bool HasRecording, DateTimeOffset? AudioRetiredAtUtc);
     private sealed record EvidenceSelection(string Kind, int Index, string Text);
-    private sealed record MinutesParticipant(string Name, string LineId, long SpeechMs);
-    internal static IEnumerable<IGrouping<string, MeetingLine>> ParticipantLines(MeetingTranscript source, MinutesReaderSpeakers speakers) =>
-        source.Lines.Where(line => !string.IsNullOrWhiteSpace(line.Text) && line.RecognitionWarning is null)
-            .GroupBy(speakers.Display, StringComparer.Ordinal);
     private sealed record TopicTimestamps(long? Time, long?[] Groups);
     private sealed record MinutesVoiceChoice(Guid LineId, Guid PersonId, string Name, string Group, string Speaker,
         string Time, string Text);
@@ -252,7 +248,7 @@ public partial class MainWindow
             _minutesMyActions = [];
             _minutesDeadlines = [];
             _minutesFocus = [];
-            _minutesParticipants = [];
+            _minutesParticipants = null;
             _minutesSpeakerReview = null;
             _minutesEvidenceView = null;
             MinutesFirstPaint = null;
@@ -291,7 +287,12 @@ public partial class MainWindow
             keywords = FocusKeywords.Load(_services.Paths.DataRoot),
             keywordHits = FocusKeywords.Hits(detail.Source.Lines, FocusKeywords.Load(_services.Paths.DataRoot)).Take(40)
                 .Select(hit => new { offset = hit.Line.StartMs, time = MainViewModel.FormatTime(hit.Line.StartMs ?? 0), quote = hit.Line.Text, word = hit.Word }).ToArray(),
-            participants = _minutesParticipants.Select(item => new { item.Name, item.SpeechMs }), deadlines = _minutesDeadlines,
+            participants = _minutesParticipants is { } people ? people.Speakers.Select(item => new
+            {
+                item.Name, kind = item.Kind.ToString(), item.SpeechMs, item.ConfirmedSpeechMs,
+                share = people.Share(item.SpeechMs)
+            }) : null,
+            deadlines = _minutesDeadlines,
             personalFocus = _minutesFocus.Select((item, index) => new { item.Label, item.Text, item.Due, index, canJump = recording is not null && item.LineId is not null }).ToArray(),
             status = running ? "generating" : failed ? "failed" : version is null ? "empty" : "ready",
             statusText = TodayView.MinutesStateText(meeting),
@@ -423,6 +424,10 @@ public partial class MainWindow
                 break;
             case "speakerReviewConfirm" when ReadSpeakerReviewCard(args) is { } card:
                 return await ConfirmSpeakerReviewAsync(detail.Meeting.Id, card, args);
+            case "speakerReviewNoise" when ReadSpeakerReviewCard(args) is { } noiseCard
+                && args.TryGetProperty("scopeToken", out var noiseScope)
+                && noiseScope.ValueKind == JsonValueKind.String && noiseScope.GetString() == noiseCard.NoiseScopeToken:
+                return new { markedCount = await MarkSpeakerReviewNoiseAsync(detail.Meeting.Id, noiseCard) };
         }
         return null;
     }
@@ -437,10 +442,7 @@ public partial class MainWindow
                 var speakers = new MinutesReaderSpeakers(detail.Source);
                 var evidence = new MinutesEvidenceView(frozen, speakers, MinutesSourceEvidence.AvailableIndexes(detail, version, data, frozen),
                     speakers.ExcerptNames(version, data, frozen), GetDiscussionTimestamps(detail, version, data, frozen));
-                var people = ParticipantLines(detail.Source, speakers)
-                    .Select(group => new MinutesParticipant(group.Key, group.First().Id, group.Where(line => line.ReliableTiming)
-                        .Sum(line => Math.Max(0, (line.EndMs - line.StartMs) ?? 0)))).ToArray();
-                return (evidence, people);
+                return (evidence, MeetingParticipants.From(detail.Source));
             });
             if (revision != _minutesRevision || _minutesLoading) return;
             (_minutesEvidenceView, _minutesParticipants) = view;
@@ -578,8 +580,8 @@ public partial class MainWindow
                 await OpenTranscriptAtAsync(detail.Meeting.Id, line);
                 break;
             case "participantJump" when args.TryGetProperty("index", out var participantIndex) && participantIndex.TryGetInt32(out var person)
-                && person >= 0 && person < _minutesParticipants.Length:
-                await OpenTranscriptAtAsync(detail.Meeting.Id, _minutesParticipants[person].LineId);
+                && _minutesParticipants is { Speakers: var participants } && person >= 0 && person < participants.Count:
+                await OpenParticipantTranscriptAsync(detail.Meeting.Id, participants[person]);
                 break;
             case "copy" or "exportHtml" or "exportText" or "openHtml" when Minutes.ReaderVersion is not null:
             case "archive" or "generate" or "regenerate" or "retry" or "restoreVersion":

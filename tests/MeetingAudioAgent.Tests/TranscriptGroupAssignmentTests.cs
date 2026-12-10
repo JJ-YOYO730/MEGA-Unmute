@@ -6,6 +6,44 @@ namespace MeetingAudioAgent.Tests;
 public sealed partial class ConfirmedPersonAssignmentTests
 {
     [Fact]
+    public async Task Marking_speaker_review_noise_removes_only_the_review_group_without_voice_feedback()
+    {
+        await using var fixture = new Fixture();
+        var first = fixture.AddChunk(0, fingerprinted: true);
+        var second = fixture.AddChunk(1, fingerprinted: true);
+        var another = fixture.AddOtherMeetingChunk();
+        const string key = "meeting:repeated-group";
+        var noise = fixture.Line(first, 0, 0, 7000) with { MeetingSpeakerKey = key };
+        var continued = fixture.Line(second, 0, 0, 6000) with { MeetingSpeakerKey = key };
+        var other = fixture.Line(another, 0, 0, 6000) with { MeetingSpeakerKey = key };
+        var unnamed = fixture.Line(first, 1, 12_000, 14_000) with { RawSpeakerId = null };
+        fixture.Store.SaveUtterances([noise, continued, other, unnamed]);
+        var review = Assert.Single(fixture.Engine.GetSpeakerReviewCards(fixture.RecordingId));
+        Assert.Equal(2, review.LineCount);
+
+        var extra = fixture.Line(second, 1, 8500, 9000) with { MeetingSpeakerKey = key };
+        fixture.Store.SaveUtterances([extra]);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            fixture.Engine.MarkSpeakerReviewNoiseAsync(fixture.RecordingId, review.UtteranceId, review.NoiseScopeToken));
+        Assert.Null(await fixture.Engine.GetSpeakerExclusionVersionAsync(fixture.RecordingId));
+
+        var updated = Assert.Single(fixture.Engine.GetSpeakerReviewCards(fixture.RecordingId));
+        Assert.Equal(review.UtteranceId, updated.UtteranceId);
+        Assert.Equal(3, await fixture.Engine.MarkSpeakerReviewNoiseAsync(fixture.RecordingId, updated.UtteranceId, updated.NoiseScopeToken));
+        Assert.Empty(fixture.Engine.GetSpeakerReviewCards(fixture.RecordingId));
+        Assert.Equal(other.Id, Assert.Single((await fixture.Engine.GetTranscriptAsync(other.RecordingId)).Utterances).Id);
+        Assert.Equal(unnamed.Id, Assert.Single((await fixture.Engine.GetTranscriptAsync(fixture.RecordingId)).Utterances).Id);
+        Assert.Empty(fixture.Voice.Enrollments);
+        Assert.Empty(fixture.Voice.MatchChecks);
+        Assert.Empty(fixture.Voice.ExtractionChecks);
+        Assert.All(fixture.Store.GetUtterances(fixture.RecordingId), line => Assert.Null(line.PersonId));
+
+        HashSet<Guid> selection = [unnamed.Id];
+        Assert.Equal(1, await fixture.Engine.MarkMeetingNoiseAsync(fixture.RecordingId, selection, TranscriptAssignmentScope.SelectedLines, selection));
+        Assert.Empty((await fixture.Engine.GetTranscriptAsync(fixture.RecordingId)).Utterances);
+    }
+
+    [Fact]
     public async Task Two_meeting_groups_are_confirmed_as_one_transcript_speaker_without_voice_matching()
     {
         await using var f = new Fixture();

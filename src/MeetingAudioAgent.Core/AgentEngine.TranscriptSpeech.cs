@@ -17,18 +17,59 @@ public sealed partial class AgentEngine
         EnsureRecordingVisible(recordingId);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, ct);
         ct = linked.Token;
-        var names = (await voice.GetPersonsAsync(ct).ConfigureAwait(false)).ToDictionary(person => person.Id, person => person.Name);
+        var meetingNoise = SpeakerExclusion.IsMeetingNoiseKey(speakerKey);
+        if (meetingNoise && excluded) throw new ArgumentException("请从发言人命名界面选择路人杂音。", nameof(speakerKey));
+        var names = meetingNoise ? new Dictionary<Guid, string>()
+            : (await voice.GetPersonsAsync(ct).ConfigureAwait(false)).ToDictionary(person => person.Id, person => person.Name);
         await personAssignmentGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
             if (!store.SetSpeakerExclusion(recordingId, speakerKey, excluded, names)) return;
-            store.InvalidateVoiceMatch(recordingId);
+            if (!meetingNoise) store.InvalidateVoiceMatch(recordingId);
         }
         finally { personAssignmentGate.Release(); }
+        if (meetingNoise)
+        {
+            await PublishMeetingNoiseChangeAsync(recordingId, reconcileSources: true, ct).ConfigureAwait(false);
+            return;
+        }
         NotifyVoiceAdvisoriesChanged(recordingId);
         if (enableHistoricalVoiceBackfill) QueueHistoricalVoiceWork();
         Changed(recordingId);
         await WriteAutomaticExportsAsync(recordingId, ct).ConfigureAwait(false);
+    }
+
+    public async Task<int> MarkMeetingNoiseAsync(Guid recordingId, IReadOnlySet<Guid> seedIds, TranscriptAssignmentScope scope,
+        IReadOnlySet<Guid> expectedIds, bool reconcileSources = true, CancellationToken ct = default)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, ct);
+        ct = linked.Token;
+        int count;
+        await personAssignmentGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (store.FindRecording(recordingId) is not { } recording || GetRecordingVisibility(recordingId) != RecordingVisibility.Library)
+                throw PersonAssignmentValidationError("录音已变化，请重新打开转写。");
+            var (raw, exclusions) = store.ReadTranscriptSpeech(recordingId);
+            var projection = TranscriptSpeechProjection.Build(recording, store.GetChunks(recordingId), raw);
+            var visible = new TranscriptSpeechFilter(exclusions).Visible(projection.Visible);
+            var targets = TranscriptAssignmentTargets.ResolveMeetingNoise(visible, seedIds, scope);
+            if (targets.Warning is not null || targets.Ids.Length == 0 || !expectedIds.SetEquals(targets.Ids))
+                throw PersonAssignmentValidationError(targets.Warning ?? "声音组已变化，请重新确认作用范围。");
+            count = targets.Ids.Length;
+            if (!store.SaveMeetingNoise(recordingId, targets.Ids.ToHashSet()))
+                throw PersonAssignmentValidationError("所选发言已变化，请重新选择。");
+        }
+        finally { personAssignmentGate.Release(); }
+        await PublishMeetingNoiseChangeAsync(recordingId, reconcileSources, ct).ConfigureAwait(false);
+        return count;
+    }
+
+    private async Task PublishMeetingNoiseChangeAsync(Guid recordingId, bool reconcileSources, CancellationToken ct)
+    {
+        NotifyVoiceAdvisoriesChanged(recordingId);
+        Changed(recordingId);
+        if (reconcileSources) await WriteAutomaticExportsAsync(recordingId, ct).ConfigureAwait(false);
     }
 
     public string? GetContinuationPreviewPath(Guid recordingId)

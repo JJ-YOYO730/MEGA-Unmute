@@ -70,13 +70,13 @@ internal static class RecordingsActionsCheck
             await Step("recordings-fit-" + width, "", "$('#page').scrollWidth <= $('#page').clientWidth");
         }
         await Step("avatar-count-and-unknown-details-on-demand", "", """
-            !$('.rec-unknown') && $$('.rec-people[title]').some(el => /另有 \d+ 位未识别/.test(el.title)) &&
+            !$('.rec-unknown') && $$('.rec-people[title]').some(el => /另有 \d+ 个匿名发言分组|有待归属发言/.test(el.title)) &&
             $$('.rec-people[title]').every(el => {
               const details = el.title.split('、');
-              const unknown = details.find(detail => /^另有 \d+ 位未识别$/.test(detail));
-              const names = details.filter(detail => detail !== unknown);
+              const summary = details.filter(detail => /^(另有 \d+ 个匿名发言分组|有待归属发言)$/.test(detail));
+              const names = details.filter(detail => !summary.includes(detail));
               return el.querySelectorAll('.person-avatar').length === Math.min(3, names.length) &&
-                (!unknown || !el.textContent.includes(unknown) && el.closest('.rec').getAttribute('aria-label').includes(unknown));
+                summary.every(detail => !el.textContent.includes(detail) && el.closest('.rec').getAttribute('aria-label').includes(detail));
             })
             """);
         foreach (var theme in new[] { "light", "dark" })

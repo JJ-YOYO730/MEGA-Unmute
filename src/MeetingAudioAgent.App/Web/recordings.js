@@ -22,10 +22,10 @@ async function fillRoster(target) {
   try {
     const roster = await cache.get(id);
     if (!target.isConnected || !roster) return;
-    const { names, unknownCount } = roster;
-    if (!names.length && !unknownCount) return;
-    const unknown = unknownCount ? `另有 ${unknownCount} 位未识别` : '';
-    target.title = [...names, unknown].filter(Boolean).join('、');
+    const { names, unknownCount, hasPending } = roster;
+    if (!names.length && !unknownCount && !hasPending) return;
+    const unknown = unknownCount ? `另有 ${unknownCount} 个匿名发言分组` : '';
+    target.title = [...names, unknown, hasPending ? '有待归属发言' : ''].filter(Boolean).join('、');
     rec.setAttribute('aria-label', rec.getAttribute('aria-label') + '，参会人：' + target.title);
     if (!names.length) {
       const meta = target.closest('.rec-meta');

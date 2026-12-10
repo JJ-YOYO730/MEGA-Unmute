@@ -163,6 +163,30 @@ public class VoiceMatcherTests
         Assert.Equal(new[] { "a", "a", "c", "c", "z" }, result.Select(match => match.ClusterKey));
     }
 
+    [Theory]
+    [InlineData(46, false)]
+    [InlineData(34, true)]
+    public void Independently_verified_anchors_for_one_person_do_not_make_an_attachment_ambiguous(int angle, bool shortTurn)
+    {
+        var person = Guid.NewGuid();
+        var first = Turn("a", -angle) with { ConfirmedPersonId = person, IsConfirmedMeetingAnchor = true };
+        var second = Turn("b", angle) with { ConfirmedPersonId = person, IsConfirmedMeetingAnchor = true };
+        var companion = Turn("c", angle);
+        var target = Turn("z", 0) with { ClusteringOnly = shortTurn };
+
+        var matches = VoiceMatcher.MatchMeeting([first, second, companion, target], [], "m", "p");
+
+        Assert.NotEqual(matches[0].ClusterKey, matches[1].ClusterKey);
+        Assert.Equal(matches[0].ClusterKey, matches[3].ClusterKey);
+        Assert.Equal(person, matches[3].Match.PersonId);
+        Assert.Equal("z", VoiceMatcher.MatchMeeting([first, second with { ConfirmedPersonId = Guid.NewGuid() }, companion, target],
+            [], "m", "p")[3].ClusterKey);
+        Assert.Equal("z", VoiceMatcher.MatchMeeting([first, second with { IsConfirmedMeetingAnchor = false }, companion, target],
+            [], "m", "p")[3].ClusterKey);
+        Assert.Equal("z", VoiceMatcher.MatchMeeting([first, second, companion, target with { ConfirmedPersonId = Guid.NewGuid() }],
+            [], "m", "p")[3].ClusterKey);
+    }
+
     [Fact]
     public void Confirmed_conflicts_and_blocked_scopes_stay_separate_through_multiway_merges()
     {

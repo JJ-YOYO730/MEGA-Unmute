@@ -358,7 +358,8 @@ internal sealed class TodayWebPage : IDisposable
         var latest = meetings.FirstOrDefault(item => item.IsComplete && item.EndUtc <= now)
             ?? (await Task.Run(() => _services.Meetings.GetMeetingSummariesAsync())).Where(item => item.IsComplete && item.EndUtc <= now).MaxBy(item => item.EndUtc);
         var share = latest is null ? null : await _services.FollowUps.ReadSpeechShareAsync(latest, person);
-        return share.HasValue ? new { share, meetingId = latest!.Id, meetingTitle = latest.Title } : null;
+        return share is null ? null : new { share = share.Percent, confirmedSpeechMs = share.ConfirmedSpeechMs,
+            meetingId = latest!.Id, meetingTitle = latest.Title };
     }
 
     private static string? DayNotice(DayDashboard d) => d.Status switch

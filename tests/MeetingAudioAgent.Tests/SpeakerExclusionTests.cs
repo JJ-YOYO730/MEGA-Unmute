@@ -93,6 +93,67 @@ public sealed class SpeakerExclusionTests : IDisposable
     }
 
     [Fact]
+    public async Task Meeting_noise_pins_only_the_current_meeting_speaker_and_is_not_inherited()
+    {
+        var store = new SqliteRepository(paths);
+        store.Initialize();
+        var recording = SeedRecording(store, "first-meeting.wav");
+        var another = SeedRecording(store, "other-meeting.wav");
+        var first = SeedChunk(store, recording.Id, 0, 0);
+        var continued = SeedChunk(store, recording.Id, 1, 10_000);
+        var otherChunk = SeedChunk(store, another.Id, 0, 0);
+        var person = Person("同名声纹档案");
+        const string key = "meeting:local-group";
+        var noise = Line(first, 0, 0, 1000, "旁人第一句") with { MeetingSpeakerKey = key };
+        var moreNoise = Line(continued, 0, 0, 1000, "旁人第二句") with { MeetingSpeakerKey = key };
+        var protectedLine = Line(continued, 1, 1300, 2300, "已确认发言", person.Id) with
+            { MeetingSpeakerKey = key, IsLocked = true };
+        var anotherSpeaker = Line(otherChunk, 0, 0, 1000, "另一场相同说话人标签", person.Id) with { MeetingSpeakerKey = key };
+        store.SaveUtterances([noise, moreNoise, protectedLine, anotherSpeaker]);
+
+        var settings = new AppSettings { OutputDirectory = Path.Combine(paths.DataRoot, "meeting-noise-exports") };
+        await using var engine = MakeEngine(store, settings, new ReadOnlyVoice([person]));
+        HashSet<Guid> selected = [noise.Id];
+        var failed = await Assert.ThrowsAsync<InvalidOperationException>(() => engine.MarkMeetingNoiseAsync(
+            recording.Id, selected, TranscriptAssignmentScope.MeetingSpeaker, selected));
+        Assert.True(AgentEngine.IsPersonAssignmentValidationError(failed));
+        Assert.Null(await engine.GetSpeakerExclusionVersionAsync(recording.Id));
+
+        HashSet<Guid> expected = [noise.Id, moreNoise.Id];
+        Assert.Equal(2, await engine.MarkMeetingNoiseAsync(recording.Id, selected, TranscriptAssignmentScope.MeetingSpeaker, expected));
+        var visible = await engine.GetTranscriptAsync(recording.Id);
+        Assert.Equal(protectedLine.Id, Assert.Single(visible.Utterances).Id);
+        var rule = Assert.Single(visible.Speakers, speaker => speaker.IsExcluded);
+        Assert.StartsWith("路人杂音", rule.Name);
+        Assert.Equal(2, rule.UtteranceCount);
+        Assert.Equal(anotherSpeaker.Id, Assert.Single((await engine.GetTranscriptAsync(another.Id)).Utterances).Id);
+        Assert.Null(await engine.GetSpeakerExclusionVersionAsync(another.Id));
+        Assert.Equal(person.Id, Assert.Single(store.GetUtterances(another.Id)).PersonId);
+
+        var combinedId = Guid.NewGuid();
+        var merged = new Recording(combinedId, "combined-fixture.wav", combinedId.ToString("N"), null, "config", RecordingState.Completed)
+            { SegmentRecordingIds = [recording.Id, another.Id] };
+        var firstCopy = first with { Id = Guid.NewGuid(), RecordingId = combinedId, SourceRecordingId = recording.Id };
+        var continuedCopy = continued with { Id = Guid.NewGuid(), RecordingId = combinedId, SourceRecordingId = recording.Id };
+        var otherCopy = otherChunk with { Id = Guid.NewGuid(), RecordingId = combinedId, Index = 2, StartSample = 320_000, SourceRecordingId = another.Id };
+        store.SaveCombinedRecording(merged, [firstCopy, continuedCopy, otherCopy], new Dictionary<Guid, (Guid, long)>
+        {
+            [first.Id] = (firstCopy.Id, 0),
+            [continued.Id] = (continuedCopy.Id, 0),
+            [otherChunk.Id] = (otherCopy.Id, 20_000)
+        });
+        var combined = await engine.GetTranscriptAsync(combinedId);
+        Assert.Null(await engine.GetSpeakerExclusionVersionAsync(combinedId));
+        Assert.Contains(combined.Utterances, line => line.DisplayText == noise.DisplayText);
+        Assert.Contains(combined.Utterances, line => line.DisplayText == moreNoise.DisplayText);
+        Assert.Equal(protectedLine.Id, Assert.Single((await engine.GetTranscriptAsync(recording.Id)).Utterances).Id);
+
+        await engine.SetSpeakerExclusionAsync(recording.Id, rule.Key, false);
+        Assert.Null(await engine.GetSpeakerExclusionVersionAsync(recording.Id));
+        Assert.Equal(3, (await engine.GetTranscriptAsync(recording.Id)).Utterances.Count);
+    }
+
+    [Fact]
     public void Anonymous_groups_are_chunk_scoped_and_remain_recoverable_after_local_matching()
     {
         var store = new SqliteRepository(paths);

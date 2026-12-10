@@ -27,8 +27,10 @@ function renderPipActivity(p) {
   panel.hidden = value == null;
   if (panel.hidden) return;
   $('#pipActivityFacts').innerHTML = weekly ? `这周答应的 ${p.total} 件做完了 ${p.completed} 件`
-    : `上一场「<button data-meeting="${esc(p.meetingId)}">${esc(p.meetingTitle)}</button>」你说了 ${value}%`;
-  $('#metricLabel').textContent = weekly ? `已完成 ${p.completed} / ${p.total} 件` : '已确认发言占比';
+    : `上一场「<button data-meeting="${esc(p.meetingId)}">${esc(p.meetingTitle)}</button>」你约说了 ${value}%`;
+  const label = $('#metricLabel');
+  label.textContent = weekly ? `已完成 ${p.completed} / ${p.total} 件` : '估算发言占比';
+  label.title = weekly ? '' : `人工确认 ${new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 }).format(p.confirmedSpeechMs / 1000)} 秒，估算包含自动归属的发言`;
   const digits = $('#digits');
   $('.meter i').style.width = value + '%';
   if (!digits.childElementCount && !matchMedia('(prefers-reduced-motion: reduce)').matches) {

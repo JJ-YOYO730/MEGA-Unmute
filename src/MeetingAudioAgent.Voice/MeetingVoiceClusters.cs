@@ -19,6 +19,9 @@ internal static class MeetingVoiceClusters
         var groups = Enumerable.Range(0, scopes.Length).Select(index => new List<int> { index }).ToArray();
         var full = Enumerable.Range(0, scopes.Length)
             .Where(index => scopes[index].CanCluster && !scopes[index].ClusteringOnly && vectors[index] is not null).ToArray();
+        var verifiedAnchors = new Guid?[scopes.Length];
+        foreach (var index in full)
+            if (scopes[index].IsConfirmedMeetingAnchor) verifiedAnchors[index] = scopes[index].ConfirmedPersonId;
         var links = new Link[scopes.Length][];
         var queue = new PriorityQueue<(int Left, int Right), (float Score, int Left, int Right)>();
         for (var r = 0; r < full.Length; r++)
@@ -45,6 +48,7 @@ internal static class MeetingVoiceClusters
             int leftCount = groups[left].Count, rightCount = groups[right].Count;
             groups[left].AddRange(groups[right]);
             groups[right].Clear();
+            verifiedAnchors[left] ??= verifiedAnchors[right];
             foreach (var other in full)
             {
                 if (other == left || groups[other].Count == 0) continue;
@@ -61,23 +65,28 @@ internal static class MeetingVoiceClusters
             && scopes[index].ConfirmedPersonId.HasValue).ToDictionary(index => index,
                 index => VoiceMatcher.Centroid(groups[index].Select(member => vectors[member]!).ToArray()));
         var proposals = new List<(int Scope, int Seed, float Score)>();
+        var candidates = new List<(int Seed, float Score)>();
         for (var index = 0; index < scopes.Length; index++)
         {
             ct.ThrowIfCancellationRequested();
             if (groups[index].Count != 1 || seeds.ContainsKey(index) || !scopes[index].CanCluster || vectors[index] is not { } vector) continue;
             var floor = scopes[index].ClusteringOnly ? VoiceMatcher.MeetingClusterThreshold : PairFloor;
+            candidates.Clear();
             int best = -1;
-            float first = float.NegativeInfinity, second = float.NegativeInfinity;
+            float first = float.NegativeInfinity;
             foreach (var (seed, center) in seeds)
             {
                 if (vector.Length != center.Length || groups[seed].Any(member => Similarity(index, member) < floor)) continue;
                 var score = VoiceMatcher.Cosine(vector, center);
-                if (score > first) { second = first; first = score; best = seed; }
-                else second = Math.Max(second, score);
+                candidates.Add((seed, score));
+                if (score > first) { first = score; best = seed; }
             }
             var threshold = scopes[index].ClusteringOnly ? ShortThreshold : SingletonThreshold;
+            if (best < 0 || first < threshold) continue;
             var margin = scopes[index].ClusteringOnly ? ShortMargin : SingletonMargin;
-            if (best >= 0 && first >= threshold && first - second >= margin) proposals.Add((index, best, first));
+            var second = candidates.Where(candidate => candidate.Seed != best && !SharesVerifiedAnchor(best, candidate.Seed))
+                .Select(candidate => candidate.Score).DefaultIfEmpty(float.NegativeInfinity).Max();
+            if (first - second >= margin) proposals.Add((index, best, first));
         }
         foreach (var (index, seed, _) in proposals.OrderByDescending(item => item.Score).ThenBy(item => item.Scope))
         {
@@ -101,12 +110,15 @@ internal static class MeetingVoiceClusters
             if (groups[index].Count != 1) return false;
             foreach (var other in full)
             {
-                if (other == index || other == partner || groups[other].Count == 0) continue;
+                if (other == index || other == partner || groups[other].Count == 0 || SharesVerifiedAnchor(partner, other)) continue;
                 var alternative = links[Math.Max(index, other)][Math.Min(index, other)];
                 if (alternative.Minimum >= PairFloor && score - alternative.Average < SingletonMargin) return true;
             }
             return false;
         }
+
+        // Two clusters with independent manual confirmation for the same person do not compete for identity.
+        bool SharesVerifiedAnchor(int left, int right) => verifiedAnchors[left] is { } person && verifiedAnchors[right] == person;
 
         void SetLink(int left, int right, Link link)
         {

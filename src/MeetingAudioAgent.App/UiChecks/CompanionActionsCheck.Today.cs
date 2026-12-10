@@ -55,7 +55,7 @@ internal sealed partial class CompanionActionsCheck
         var earlier = CompanionActionsFixture.AddMeeting(services, self, colleague, 3, now.AddMinutes(-45));
         await GenerateLocallyAsync([previous, meeting, earlier]);
         web.FollowUpsChanged();
-        await Wait($"state.personal?.meetingId === '{meeting}' && state.personal.share > 0 && $('#metricLabel').textContent === '已确认发言占比'");
+        await Wait($"state.personal?.meetingId === '{meeting}' && state.personal.share > 0 && $('#metricLabel').textContent === '估算发言占比'");
         var fromMeeting = (await services.FollowUps.GetCenterAsync()).Tasks.Where(t => t.Evidence.Any(e => e.MeetingId == meeting)).ToArray();
         var tasks = fromMeeting.Where(t => t.Direction == FollowUpDirection.Promised).ToArray();
         await services.FollowUps.AcceptTaskAsync(fromMeeting.First(t => t.Direction == FollowUpDirection.Waiting).Id, FollowUpDirection.Waiting, now.AddDays(1));

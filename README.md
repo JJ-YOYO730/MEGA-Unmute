@@ -1,8 +1,8 @@
 # Unmute（Windows 会议录音、转写与纪要桌面应用）
 
 - **最新版本**：[标准正式版 Releases 下载](https://github.com/JJ-YOYO730/MEGA-Unmute/releases/latest)
-  - 安装版（推荐）：[Unmute-0.31.18-win-x64-Setup.exe](https://github.com/JJ-YOYO730/MEGA-Unmute/releases/download/v0.31.18/Unmute-0.31.18-win-x64-Setup.exe)
-  - 便携版：[Unmute-0.31.18-win-x64-portable.zip](https://github.com/JJ-YOYO730/MEGA-Unmute/releases/download/v0.31.18/Unmute-0.31.18-win-x64-portable.zip)
+  - 安装版（推荐）：[Unmute-0.31.20-win-x64-Setup.exe](https://github.com/JJ-YOYO730/MEGA-Unmute/releases/download/v0.31.20/Unmute-0.31.20-win-x64-Setup.exe)
+  - 便携版：[Unmute-0.31.20-win-x64-portable.zip](https://github.com/JJ-YOYO730/MEGA-Unmute/releases/download/v0.31.20/Unmute-0.31.20-win-x64-portable.zip)
 - **AI 一键下载、配置与使用指南（以 v0.31.14 为例）**：[`docs/Unmute-0.31.14-AI-一键下载配置与使用指南.md`](docs/Unmute-0.31.14-AI-一键下载配置与使用指南.md)
 
 > **快速上手**：可将本仓库地址交给具备本机操作能力的 AI，让 AI 读取上述指南与本 README，自动完成下载、SHA-256 校验、安装、非敏感配置与验收（涉及登录、实名与 API Key 粘贴时由本人安全接手）。

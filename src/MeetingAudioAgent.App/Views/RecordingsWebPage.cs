@@ -359,9 +359,11 @@ internal sealed class RecordingsWebPage : IDisposable
                 return await Task.Run(async () =>
                 {
                     var source = (await _services.Meetings.GetMeetingAsync(meetingId)).Source;
-                    var people = MainWindow.ParticipantLines(source, new MinutesReaderSpeakers(source)).Select(group => group.Key).ToArray();
-                    var names = people.Where(name => !name.StartsWith("说话人 ", StringComparison.Ordinal) || !int.TryParse(name.AsSpan(4), out _)).ToArray();
-                    return new { names, unknownCount = people.Length - names.Length };
+                    var people = MeetingParticipants.From(source).Speakers;
+                    var names = people.Where(person => person.Kind == MeetingParticipantKind.Named).Select(person => person.Name).ToArray();
+                    var unknownCount = people.Count(person => person.Kind == MeetingParticipantKind.Anonymous);
+                    var hasPending = people.Any(person => person.Kind is MeetingParticipantKind.Pending or MeetingParticipantKind.Unassigned);
+                    return new { names, unknownCount, hasPending };
                 });
             case "open-meeting": await _actions.OpenMeeting(Id()); return null;
             case "open-transcript": await _actions.OpenTranscript(Id()); return null;

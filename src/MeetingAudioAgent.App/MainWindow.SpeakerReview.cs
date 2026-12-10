@@ -73,6 +73,15 @@ public partial class MainWindow
         return result;
     }
 
+    private async Task<int> MarkSpeakerReviewNoiseAsync(Guid meeting, SpeakerReviewCard card)
+    {
+        if (_speakerReviewPreview.HasValue) ClearMinutesEvidence();
+        var marked = await _services.Engine.MarkSpeakerReviewNoiseAsync(meeting, card.UtteranceId, card.NoiseScopeToken);
+        if (Minutes.MeetingId == meeting && MinutesWebHost.IsVisible)
+            await LoadSpeakerReviewAsync(meeting, _minutesRevision);
+        return marked;
+    }
+
     private void ClearSpeakerReviewPreview()
     {
         if (_speakerReviewPreview is not { } id) return;

@@ -37,13 +37,17 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
     private Guid? _editingUtterance;
     private bool _savingAll;
     private bool _assigningPerson;
-    private (TranscriptDocument? Document, TranscriptAssignmentScope Scope, Guid? Person, HashSet<Guid> Seeds,
+    private bool _creatingPerson;
+    private (TranscriptDocument? Document, TranscriptAssignmentScope Scope, PersonOption? Person, HashSet<Guid> Seeds,
         TranscriptAssignmentTargets Targets)? _assignmentPlan;
     private string? _assignmentValidationWarning;
-    private TranscriptAssignmentScope? _assignmentHintScope;
+    private (TranscriptAssignmentScope Scope, bool MeetingNoise)? _assignmentHint;
     private bool _changingExclusion;
     private const string AssignmentHint = "确认人物归属后，软件会从符合条件的已确认发言中提取本机声音样本。";
-    private sealed record TextDraft(string Text, Guid? PersonId, int Scope, bool Locked, bool Enroll, string ClipStart, string ClipEnd);
+    private const string MeetingNoiseLabel = "路人杂音（仅本场）";
+    private const string MeetingNoiseHint = "标记后从本场转写、发言统计和纪要输入中排除，可在「移除与恢复发言」中恢复。";
+    private sealed record TextDraft(string Text, Guid? PersonId, bool MeetingNoise, int Scope, bool Locked, bool Enroll,
+        string ClipStart, string ClipEnd);
     public bool HasUnsavedTextEdits => _drafts.Any(x => _savedTexts.TryGetValue(x.Key, out var saved) && x.Value.Text != saved);
     public RecordingDetailView()
     {
@@ -83,8 +87,9 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
     private void CaptureDraft()
     {
         if (!_editingUtterance.HasValue) return;
+        var person = PersonChoice.SelectedItem as PersonOption;
         _drafts[_editingUtterance.Value] = new TextDraft(Editor.Text,
-            (PersonChoice.SelectedItem as PersonOption)?.Id, ScopeChoice.SelectedIndex, LockIdentity.IsChecked == true,
+            person?.Id, person?.MeetingNoise == true, ScopeChoice.SelectedIndex, LockIdentity.IsChecked == true,
             EnrollVoice.IsChecked == true, ClipStart.Text, ClipEnd.Text);
     }
     private void UpdateEditorStatus()
@@ -124,14 +129,20 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
     {
         if (AssignButton is null || AssignmentFeedback is null) return;
         var person = PersonChoice.SelectedItem as PersonOption;
+        var noise = person?.MeetingNoise == true;
+        AssignButton.Content = noise ? "标记为路人杂音" : "确认人物归属";
+        EnrollVoice.Visibility = LockIdentity.Visibility = noise ? Visibility.Collapsed : Visibility.Visible;
+        ClipEditor.Visibility = !noise && selected?.IsOverlapping == true && _vm?.IsReviewOnly == false
+            ? Visibility.Visible : Visibility.Collapsed;
         UpdateAssignmentSuggestion(selected, person?.Id);
         var warning = ValidateAssignmentEditor(selected, person, out _);
         AssignButton.IsEnabled = !_assigningPerson && warning is null;
         if (_assigningPerson) return;
         // The normal hint doubles as the empty-selection state.
         var inlineWarning = selected is null ? null : warning;
-        if (_assignmentValidationWarning == inlineWarning && _assignmentHintScope == AssignmentScope) return;
-        _assignmentHintScope = AssignmentScope;
+        var hint = (AssignmentScope, noise);
+        if (_assignmentValidationWarning == inlineWarning && _assignmentHint == hint) return;
+        _assignmentHint = hint;
         _assignmentValidationWarning = inlineWarning;
         if (inlineWarning is not null) UiFeedback.Show(AssignmentFeedback, inlineWarning, StatusTone.Warning);
         else ShowAssignmentHint();
@@ -140,29 +151,37 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
     private void ShowAssignmentHint()
     {
         _assignmentValidationWarning = null;
-        _assignmentHintScope = AssignmentScope;
-        UiFeedback.Show(AssignmentFeedback, AssignmentScope == TranscriptAssignmentScope.MeetingSpeaker
+        var noise = (PersonChoice.SelectedItem as PersonOption)?.MeetingNoise == true;
+        _assignmentHint = (AssignmentScope, noise);
+        UiFeedback.Show(AssignmentFeedback, noise ? MeetingNoiseHint : AssignmentScope == TranscriptAssignmentScope.MeetingSpeaker
             ? "按住 Ctrl 可多选声音组，一次归属给同一人物。无跨片关联时仅匹配本片。"
             : _vm?.IsReviewOnly == true ? "确认后将归属保存到离线核对副本。" : AssignmentHint);
     }
 
     private string? ValidateAssignmentEditor(Utterance? line, PersonOption? person, out Core.Contracts.TimeRange? clip)
     {
+        if (person?.MeetingNoise == true)
+        {
+            clip = null;
+            return line is null ? "请先选中一句转写文字。" : AssignmentPlan(person).Warning;
+        }
         return TranscriptAssignment.Validate(line, person is not null, AssignmentScope == TranscriptAssignmentScope.ChunkSpeaker,
             AssignmentScope == TranscriptAssignmentScope.SelectedLines && Sentences.SelectedItems.Count == 1,
-            ClipStart.Text, ClipEnd.Text, out clip) ?? AssignmentPlan(person?.Id).Warning;
+            ClipStart.Text, ClipEnd.Text, out clip) ?? AssignmentPlan(person).Warning;
     }
 
     private TranscriptAssignmentScope AssignmentScope => (TranscriptAssignmentScope)ScopeChoice.SelectedIndex;
     private HashSet<Guid> SelectedLineIds() => Sentences.SelectedItems.Cast<UtteranceRow>().Select(row => row.Model.Id).ToHashSet();
 
-    private TranscriptAssignmentTargets AssignmentPlan(Guid? person)
+    private TranscriptAssignmentTargets AssignmentPlan(PersonOption? person)
     {
         var seeds = SelectedLineIds();
         var scope = AssignmentScope;
         if (_assignmentPlan is { } cached && ReferenceEquals(cached.Document, _document) && cached.Scope == scope
             && cached.Person == person && cached.Seeds.SetEquals(seeds)) return cached.Targets;
-        var targets = TranscriptAssignmentTargets.Resolve(_document?.Utterances ?? [], seeds, scope, person);
+        var targets = person?.MeetingNoise == true
+            ? TranscriptAssignmentTargets.ResolveMeetingNoise(_document?.Utterances ?? [], seeds, scope)
+            : TranscriptAssignmentTargets.Resolve(_document?.Utterances ?? [], seeds, scope, person?.Id);
         _assignmentPlan = (_document, scope, person, seeds, targets);
         return targets;
     }
@@ -208,7 +227,7 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         }
         finally { _refreshingSnapshot = false; }
     }
-    public async Task LoadAsync(Guid recordingId)
+    public async Task<bool> LoadAsync(Guid recordingId)
     {
         var navigation = ++_navigationRevision;
         _refreshPending = false;
@@ -220,7 +239,7 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         }
         StopPlayback();
         var document = await _vm.Engine.GetTranscriptAsync(recordingId);
-        if (navigation != _navigationRevision) return;
+        if (navigation != _navigationRevision) return false;
         if (_document?.Recording.Id != recordingId)
         {
             SpeakerExclusionsPane.IsExpanded = false;
@@ -240,6 +259,7 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         UpdateEditorStatus();
         var error = document.Recording.Error;
         UiFeedback.Show(Notice, error ?? "", error is null ? StatusTone.Info : StatusTone.Error, announce: error is not null);
+        return true;
     }
 
     internal void FocusProcessingIssue(Guid recordingId)
@@ -280,7 +300,7 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
             var candidate = line.PersonId is null && line.AdvisoryPersonId is { } possible ? document.PersonNames.GetValueOrDefault(possible) : null;
             return new UtteranceRow(line, name, label, candidate, document.MicrophoneReview.GetValueOrDefault(line.Id), foldedTargets.Contains(line.Id));
         }).ToList();
-        rows = WithStamps(rows);
+        rows = FilterParticipantRows(document, WithStamps(rows));
         if (Sentences.Items.Cast<UtteranceRow>().SequenceEqual(rows)) { RefreshChoices(); UpdateEditorStatus(); return; }
         var selected = Sentences.SelectedItems.Cast<UtteranceRow>().Select(x => x.Model.Id).ToHashSet();
         var editor = Editor.Text;
@@ -325,14 +345,19 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
     }
     private void RefreshChoices()
     {
-        var personId = (PersonChoice.SelectedItem as PersonOption)?.Id;
-        var options = new[] { new PersonOption(null, "未归属 / 清除人物归属") }.Concat(_vm.Persons.Select(x => new PersonOption(x.Id, x.Name))).ToList();
+        var selection = PersonChoice.SelectedItem as PersonOption;
+        var options = new[] { new PersonOption(null, "未归属 / 清除人物归属"), new PersonOption(null, MeetingNoiseLabel, true) }
+            .Concat(_vm.Persons.Select(person => new PersonOption(person.Id, person.Name))).ToArray();
         if (PersonChoice.Items.Cast<PersonOption>().SequenceEqual(options)) return;
         var populating = _populating; _populating = true;
         PersonChoice.ItemsSource = options;
-        PersonChoice.SelectedItem = PersonChoice.Items.Cast<PersonOption>().FirstOrDefault(x => x.Id == personId) ?? PersonChoice.Items[0];
+        SelectPersonOption(selection?.Id, selection?.MeetingNoise == true);
         _populating = populating;
     }
+
+    private void SelectPersonOption(Guid? id, bool meetingNoise = false) =>
+        PersonChoice.SelectedItem = PersonChoice.Items.Cast<PersonOption>()
+            .FirstOrDefault(person => person.Id == id && person.MeetingNoise == meetingNoise) ?? PersonChoice.Items[0];
     private Utterance Selected() => (Sentences.SelectedItem as UtteranceRow)?.Model ?? throw new InvalidOperationException("请先选中一句转写文字。");
     private void Sentences_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -346,16 +371,15 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         _populating = true;
         EnrollVoice.IsEnabled = !_vm.IsReviewOnly;
         EnrollVoice.IsChecked = !_vm.IsReviewOnly && !row.Model.VoiceEnrollmentSuppressed && !row.Model.ExcludesGroupInheritedAudio;
-        ClipEditor.Visibility = row.Model.IsOverlapping && !_vm.IsReviewOnly ? Visibility.Visible : Visibility.Collapsed;
         ClipStart.Text = (row.Model.VoiceEnrollmentStartMs - row.Model.LocalStartMs)?.ToString() ?? "";
         ClipEnd.Text = (row.Model.VoiceEnrollmentEndMs - row.Model.LocalStartMs)?.ToString() ?? "";
         Editor.Text = row.Model.DisplayText; LockIdentity.IsChecked = row.Model.IsLocked || row.Model.IdentitySource != IdentitySource.Manual;
-        PersonChoice.SelectedItem = PersonChoice.Items.Cast<PersonOption>().FirstOrDefault(x => x.Id == row.Model.PersonId) ?? PersonChoice.Items[0];
+        SelectPersonOption(row.Model.PersonId);
         ScopeChoice.SelectedIndex = (int)TranscriptAssignmentTargets.DefaultScope(row.Model, _document?.Chunks.Count > 1, _reviewingMicrophone);
         if (_drafts.TryGetValue(row.Model.Id, out var draft))
         {
             Editor.Text = draft.Text;
-            PersonChoice.SelectedItem = PersonChoice.Items.Cast<PersonOption>().FirstOrDefault(x => x.Id == draft.PersonId) ?? PersonChoice.Items[0];
+            SelectPersonOption(draft.PersonId, draft.MeetingNoise);
             ScopeChoice.SelectedIndex = draft.Scope; LockIdentity.IsChecked = draft.Locked;
             EnrollVoice.IsChecked = !_vm.IsReviewOnly && draft.Enroll; ClipStart.Text = draft.ClipStart; ClipEnd.Text = draft.ClipEnd;
         }
@@ -635,7 +659,7 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         }
         SpeakerExclusionsPane.IsEnabled = options.Length > 0;
         EmptyTranscript.Text = document.Speakers.Any(speaker => speaker.IsExcluded)
-            ? "没有保留的发言。可在「移除该人员发言」中恢复。"
+            ? "没有保留的发言。可在「移除与恢复发言」中恢复。"
             : "当前录音还没有转写文字。";
         UpdateExclusionActions();
     }
@@ -678,7 +702,10 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
             UpdateExclusionActions();
         }
     }
-    private async void Assign_Click(object sender, RoutedEventArgs e) => await _run(async () =>
+    private async void Assign_Click(object sender, RoutedEventArgs e) => await _run(() =>
+        ApplyAssignmentAsync((title, description) => DangerConfirmationDialog.ConfirmAsync(this, title, description, "应用", danger: false)));
+
+    internal async Task ApplyAssignmentAsync(Func<string, string, Task<bool>> confirm)
     {
         if (_assigningPerson) return;
         var selected = (Sentences.SelectedItem as UtteranceRow)?.Model;
@@ -689,7 +716,7 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
             UiFeedback.Show(AssignmentFeedback, warning ?? "请先选中一句转写文字并选择人物。", StatusTone.Warning);
             return;
         }
-        var plan = AssignmentPlan(person.Id);
+        var plan = AssignmentPlan(person);
         var ids = plan.Ids.ToHashSet();
         var seeds = SelectedLineIds();
         var scope = AssignmentScope;
@@ -715,17 +742,36 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         UpdateEditorStatus();
         try
         {
-            if (!await DangerConfirmationDialog.ConfirmAsync(this, "确认人物与作用范围",
-                $"将{scopeText} {ids.Count} 句归属为“{person.Name}”，{(locked ? "并锁定" : "不锁定")}。{sampleNotice}\n确认应用？", "应用", danger: false)) return;
+            var description = person.MeetingNoise
+                ? $"将{scopeText} {ids.Count} 句标为路人杂音。{MeetingNoiseHint} 该标记仅用于本场会议。"
+                : $"将{scopeText} {ids.Count} 句归属为“{person.Name}”，{(locked ? "并锁定" : "不锁定")}。{sampleNotice}\n确认应用？";
+            if (!await confirm(person.MeetingNoise ? "标记本场路人杂音" : "确认人物与作用范围", description)) return;
             if (navigation != _navigationRevision || _document?.Recording.Id != selected.RecordingId) return;
             var current = (Sentences.SelectedItem as UtteranceRow)?.Model;
             var currentPerson = PersonChoice.SelectedItem as PersonOption;
             warning = ValidateAssignmentEditor(current, currentPerson, out var currentClip);
             if (warning is not null || current is null || current.Id != selected.Id || currentPerson != person ||
                 editing != _editingRevision || currentClip != clip || _selectedSuggestion != suggestion ||
-                AssignmentScope != scope || !seeds.SetEquals(SelectedLineIds()) || !ids.SetEquals(AssignmentPlan(person.Id).Ids))
+                AssignmentScope != scope || !seeds.SetEquals(SelectedLineIds()) || !ids.SetEquals(AssignmentPlan(person).Ids))
             {
                 UiFeedback.Show(AssignmentFeedback, warning ?? "所选转写已变化，请重新确认人物归属。", StatusTone.Warning);
+                return;
+            }
+
+            if (person.MeetingNoise)
+            {
+                UiFeedback.Show(AssignmentFeedback, "正在标记本场路人杂音…");
+                StopPlayback();
+                var count = await _vm.Engine.MarkMeetingNoiseAsync(selected.RecordingId, seeds, scope, ids,
+                    reconcileSources: !_vm.IsReviewOnly);
+                if (navigation != _navigationRevision || _document?.Recording.Id != selected.RecordingId) return;
+                if (editing == _editingRevision)
+                    SelectPersonOption(selected.PersonId);
+                else if (_editingUtterance != selected.Id && _drafts.TryGetValue(selected.Id, out var draft) && draft.MeetingNoise)
+                    _drafts[selected.Id] = draft with { PersonId = selected.PersonId, MeetingNoise = false };
+                await RefreshTranscriptAsync(selected.RecordingId);
+                if (navigation == _navigationRevision && _document?.Recording.Id == selected.RecordingId)
+                    UiFeedback.Show(Notice, $"已将 {count} 句标为本场路人杂音。可在「移除与恢复发言」中恢复。", StatusTone.Success);
                 return;
             }
 
@@ -752,8 +798,39 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
             _assigningPerson = false;
             UpdateEditorStatus();
         }
-    });
-    private async void CreatePerson_Click(object sender, RoutedEventArgs e) => await _run(async () => { var name = NewPersonName.Text.Trim(); if (name.Length == 0) throw new InvalidOperationException("请填写新人物姓名。"); var created = await _vm.Voice.CreatePersonAsync(name); await _vm.RefreshAsync(); PersonChoice.SelectedItem = PersonChoice.Items.Cast<PersonOption>().First(x => x.Id == created.Id); NewPersonName.Clear(); });
+    }
+    private async void CreatePerson_Click(object sender, RoutedEventArgs e) => await _run(CreatePersonAsync);
+
+    internal async Task CreatePersonAsync()
+    {
+        if (_creatingPerson) return;
+        var submitted = NewPersonName.Text;
+        var name = submitted.Trim();
+        if (name is "" or "?" or "？")
+        {
+            UiFeedback.Show(AssignmentFeedback, "请填写新人物姓名。", StatusTone.Warning);
+            return;
+        }
+
+        var navigation = _navigationRevision;
+        var editing = _editingRevision;
+        _creatingPerson = true;
+        try
+        {
+            var created = await _vm.Voice.CreatePersonAsync(name);
+            if (NewPersonName.Text == submitted) NewPersonName.Clear();
+            await _vm.RefreshAsync();
+            if (navigation != _navigationRevision) return;
+
+            // The person list is ready even if the transcript snapshot is still refreshing.
+            RefreshChoices();
+            if (editing == _editingRevision && PersonChoice.Items.OfType<PersonOption>()
+                .FirstOrDefault(person => person.Id == created.Id) is { } option)
+                PersonChoice.SelectedItem = option;
+            UiFeedback.Show(AssignmentFeedback, $"已新建人物“{created.Name}”。", StatusTone.Success);
+        }
+        finally { _creatingPerson = false; }
+    }
     private async void Rematch_Click(object sender, RoutedEventArgs e) => await _run(RematchCurrentAsync);
     public async Task RematchCurrentAsync()
     {
@@ -897,5 +974,5 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
             UiFeedback.Show(Notice, "已保留现有转写。", StatusTone.Success);
         }
     });
-    private sealed record PersonOption(Guid? Id, string Name);
+    private sealed record PersonOption(Guid? Id, string Name, bool MeetingNoise = false);
 }

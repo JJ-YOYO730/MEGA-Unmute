@@ -144,9 +144,9 @@ internal sealed class RecordingLibraryActionsCheck(MainWindow window, AppService
         var roster = Row(fixture.Backfilled[2].Id) + " .rec-people";
         await EvaluateAsync($"document.querySelector('{roster}').scrollIntoView({{ block: 'nearest' }})");
         await ExpectJsAsync("roster-only-identified-avatars", $"document.querySelectorAll('{roster} .person-avatar').length === 1 && " +
-            $"document.querySelector('{roster}').title === '林予青、另有 2 位未识别' && " +
-            $"!document.querySelector('{roster} .rec-unknown') && !document.querySelector('{roster}').textContent.includes('位未识别') && " +
-            $"document.querySelector('{roster}').closest('.rec').getAttribute('aria-label').includes('另有 2 位未识别')");
+            $"document.querySelector('{roster}').title === '林予青、有待归属发言' && " +
+            $"!document.querySelector('{roster} .rec-unknown') && !document.querySelector('{roster}').textContent.includes('有待归属发言') && " +
+            $"document.querySelector('{roster}').closest('.rec').getAttribute('aria-label').includes('有待归属发言')");
         await UiTourRunner.CapturePageAsync(window, Path.Combine(folder, "recordings.png"));
         await EvaluateAsync("setFilterText(''); renderList()");
 

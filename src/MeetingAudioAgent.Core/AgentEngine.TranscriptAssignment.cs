@@ -16,19 +16,25 @@ public sealed record TranscriptAssignmentTargets(Guid[] Ids, int GroupCount, str
     }
 
     public static TranscriptAssignmentTargets Resolve(IReadOnlyList<Utterance> visible, IReadOnlySet<Guid> selection,
-        TranscriptAssignmentScope scope, Guid? person)
+        TranscriptAssignmentScope scope, Guid? person) => Resolve(visible, selection, scope, person, meetingNoise: false);
+
+    public static TranscriptAssignmentTargets ResolveMeetingNoise(IReadOnlyList<Utterance> visible, IReadOnlySet<Guid> selection,
+        TranscriptAssignmentScope scope) => Resolve(visible, selection, scope, person: null, meetingNoise: true);
+
+    private static TranscriptAssignmentTargets Resolve(IReadOnlyList<Utterance> visible, IReadOnlySet<Guid> selection,
+        TranscriptAssignmentScope scope, Guid? person, bool meetingNoise)
     {
         if (selection.Count == 0) return new([], 0, "请先选中一句转写文字。");
         // One explicitly selected sentence can correct a locked identity or a reviewed microphone line.
-        if (scope == TranscriptAssignmentScope.SelectedLines && selection.Count == 1) return new([selection.Single()], 0);
+        if (!meetingNoise && scope == TranscriptAssignmentScope.SelectedLines && selection.Count == 1) return new([selection.Single()], 0);
         var anchors = visible.Where(line => selection.Contains(line.Id)).ToArray();
         if (anchors.Length != selection.Count) return new([], 0, "所选发言已隐藏或发生变化，请重新选择。");
         if (scope == TranscriptAssignmentScope.SelectedLines)
         {
-            var ids = anchors.Where(line => Eligible(line, person)).Select(line => line.Id).ToArray();
+            var ids = anchors.Where(line => meetingNoise || Eligible(line, person)).Select(line => line.Id).ToArray();
             return ids.Length > 0 ? new(ids, 0) : new([], 0, "所选发言需要逐句确认。");
         }
-        if (scope == TranscriptAssignmentScope.MeetingSpeaker && person is null)
+        if (!meetingNoise && scope == TranscriptAssignmentScope.MeetingSpeaker && person is null)
             return new([], 0, "请选择人物。按住 Ctrl 可选中多个声音组。");
         var groups = new HashSet<string>(StringComparer.Ordinal);
         foreach (var line in anchors)

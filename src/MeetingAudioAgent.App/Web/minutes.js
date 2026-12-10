@@ -460,38 +460,24 @@
     $('#minutes-side-outline').replaceChildren(...$$('.minutes-section', reader).map(section =>
       row(jumpLink(section.id, section.querySelector('h2').textContent))));
     const total = people.reduce((sum, person) => sum + person.speechMs, 0);
-    const speakers = people.map((person, index) => {
-      const button = element('button', 'minutes-side-link', person.name);
+    const rows = people.map((person, index) => {
+      const named = person.kind === 'Named';
+      const anonymous = person.kind === 'Anonymous';
+      const button = element('button', named || anonymous ? 'minutes-side-link' : 'minutes-side-link minutes-side-unknown', person.name);
       button.type = 'button';
       button.dataset.action = 'participantJump';
       button.dataset.index = index;
-      button.prepend(minutesAvatar(person.name));
+      button.prepend(minutesAvatar(named || anonymous ? person.name : '', person.name));
+      if (named && person.share != null) {
+        const seconds = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 1 }).format(person.confirmedSpeechMs / 1000);
+        button.title = `估算发言占比 ${person.share}%，其中人工确认 ${seconds} 秒`;
+      }
       if (total && person.speechMs > 0) {
-        const bar = Object.assign(element('meter'), { max: total, value: person.speechMs, ariaLabel: `${person.name}发言占比` });
-        button.append(bar, element('small', 'num', Math.round(100 * person.speechMs / total) + '%'));
+        const bar = Object.assign(element('meter'), { max: total, value: person.speechMs, ariaLabel: `${person.name}估算发言占比` });
+        button.append(bar, element('small', 'num', person.share + '%'));
       }
       return row(button);
     });
-    // Unidentified speakers fold into one summary row so named attendees stay readable.
-    const isUnknown = name => unnamedAvatarText(name) != null;
-    const named = speakers.filter((_, index) => !isUnknown(people[index].name));
-    const unknown = speakers.filter((_, index) => isUnknown(people[index].name));
-    const rows = [...named];
-    if (unknown.length) {
-      const share = total ? Math.round(100 * people.filter(p => isUnknown(p.name)).reduce((sum, p) => sum + p.speechMs, 0) / total) : 0;
-      const toggle = element('button', 'minutes-side-link minutes-side-unknown', `另有 ${unknown.length} 位未识别`);
-      toggle.type = 'button';
-      toggle.prepend(minutesAvatar('', '未识别发言人'));
-      if (share) toggle.append(element('small', 'num', share + '%'));
-      toggle.setAttribute('aria-expanded', 'false');
-      unknown.forEach(item => { item.hidden = true; });
-      toggle.onclick = () => {
-        const open = toggle.getAttribute('aria-expanded') !== 'true';
-        toggle.setAttribute('aria-expanded', String(open));
-        unknown.forEach(item => { item.hidden = !open; });
-      };
-      rows.push(row(toggle), ...unknown);
-    }
     $('#minutes-side-people').replaceChildren(...rows);
   }
 
@@ -665,8 +651,8 @@
       };
       const picker = element('details', 'speaker-review-picker');
       const choose = element('summary', null, '确认整组 ' + card.lineCount + ' 句');
-      choose.setAttribute('aria-label', '为' + card.speaker + '选择姓名');
-      choose.title = '确认姓名后，可从试听区间保存声音样本并补认历史会议。';
+      choose.setAttribute('aria-label', '设置' + card.speaker + '的归属');
+      choose.title = '选择人物可保存声音样本。路人杂音仅作用于本场会议。';
       choose.setAttribute('aria-description', choose.title);
       const options = element('div', 'speaker-review-options');
       const createChoice = element('button', 'btn plain sm', '新建人物…');
@@ -685,15 +671,26 @@
         button.onclick = () => void confirm({ personId: person.id });
         return button;
       });
-      options.append(...people, createChoice);
+      const noiseChoice = element('button', 'btn plain sm', '路人杂音（仅本场）');
+      noiseChoice.type = 'button';
+      noiseChoice.dataset.speakerReviewNoise = 'true';
+      noiseChoice.title = '从本场发言中排除整组，可在原始转写中恢复。';
+      noiseChoice.onclick = () => void confirm({}, true);
+      options.append(noiseChoice, ...people, createChoice);
       picker.append(choose, options, create);
-      async function confirm(identity) {
+      async function confirm(identity, asNoise = false) {
         if (speakerReviewSaving) return;
         speakerReviewSaving = true;
-        const buttons = [save, createChoice, ...people];
+        const buttons = [save, createChoice, noiseChoice, ...people];
         buttons.forEach(button => button.disabled = true);
         try {
-          const result = await bridge.call('speakerReviewConfirm', { revision: state.revision, lineId: card.utteranceId, ...identity });
+          const payload = asNoise ? { scopeToken: card.noiseScopeToken } : identity;
+          const result = await bridge.call(asNoise ? 'speakerReviewNoise' : 'speakerReviewConfirm',
+            { revision: state.revision, lineId: card.utteranceId, ...payload });
+          if (asNoise) {
+            toast(result?.markedCount ? `已将 ${result.markedCount} 句标为本场路人杂音。可在原始转写中恢复。` : '认人卡已更新，请重新选择。');
+            return;
+          }
           if (!result?.assignedCount) { toast('认人卡已更新，请重新选择。'); return; }
           const message = result.sampleCount > 0 ? '已确认姓名并保存声音样本。' : '已确认姓名。';
           toast([message, result.voiceWarning].filter(Boolean).join(' '));

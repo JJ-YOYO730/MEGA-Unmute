@@ -775,7 +775,24 @@ public partial class MainWindow : Window
     private async void Recordings_DoubleClick(object sender, MouseButtonEventArgs e) => await OpenSelectedAsync();
     private async Task OpenSelectedAsync() => await RunAsync(async () => { if (ClassicRecordingVisibility != RecordingVisibility.Library || Recordings.SelectedItem is not RecordingRow row) return; if (row.Meeting is not null) await OpenMeetingAsync(row.Id); else await OpenTranscriptAsync(row.Id); });
     public Task OpenMeetingAsync(Guid id) => OpenMinutesReaderAsync(id);
-    public async Task OpenTranscriptAsync(Guid id) { await Detail.LoadAsync(id); Navigate(AppPage.Transcript); }
+    public async Task OpenTranscriptAsync(Guid id)
+    {
+        Detail.ClearParticipantLines();
+        if (await Detail.LoadAsync(id)) Navigate(AppPage.Transcript);
+    }
+
+    private async Task OpenParticipantTranscriptAsync(Guid meetingId, MeetingParticipant participant)
+    {
+        Detail.ClearParticipantLines();
+        Detail.LeaveMicrophoneReview();
+        if (!await Detail.LoadAsync(meetingId)) return;
+        if (Detail.ShowParticipantLines(meetingId, participant.Name, participant.LineIds) is not { } first)
+            throw new InvalidOperationException("原始转写已更新，请重新打开纪要查看当前发言。");
+
+        Navigate(AppPage.Transcript);
+        await System.Windows.Threading.Dispatcher.Yield(DispatcherPriority.Loaded);
+        Detail.SelectParticipantLine(meetingId, first);
+    }
     public async Task OpenTranscriptAtAsync(Guid meetingId, string lineId)
     {
         if (!Guid.TryParse(lineId, out var utteranceId)) throw new InvalidOperationException("这条原文引用的标识无效，请从会议的原始转写查看当前内容。");

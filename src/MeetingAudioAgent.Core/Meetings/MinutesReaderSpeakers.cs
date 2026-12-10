@@ -128,7 +128,7 @@ public sealed class MinutesReaderSpeakers
         }
     }
 
-    private static string? ConfirmedName(MeetingLine line)
+    internal static string? ConfirmedName(MeetingLine line)
     {
         var label = line.Speaker?.Trim();
         var matched = (line.Identity == "GroupInherited" || line is { Identity: "Suggested", MeetingSpeakerNumber: > 0 })

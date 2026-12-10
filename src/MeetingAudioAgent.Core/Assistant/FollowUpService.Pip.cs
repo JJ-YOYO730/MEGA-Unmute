@@ -16,27 +16,15 @@ public sealed partial class FollowUpService
         }, () => 0);
     }
 
-    public async Task<int?> ReadSpeechShareAsync(MeetingSummary summary, Guid person, CancellationToken ct = default)
+    public async Task<MeetingSpeechShare?> ReadSpeechShareAsync(MeetingSummary summary, Guid person, CancellationToken ct = default)
     {
-        var source = (await LoadMeetingsAsync([summary], ct).ConfigureAwait(false)).FirstOrDefault();
-        if (source is null || !source.Source.IsComplete) return null;
-        var valid = source.Source.Lines.Where(line => line.ReliableTiming && line.StartMs >= 0 && line.EndMs > line.StartMs).ToArray();
-        var self = valid.Where(line => FollowUpEvidenceAnalysis.IsManual(line) && FollowUpEvidenceAnalysis.PersonOf(line) == person);
-        var mine = SpeechDuration(self);
-        return mine == 0 ? null : (int)Math.Round(100.0 * mine / SpeechDuration(valid), MidpointRounding.AwayFromZero);
-    }
-
-    private static long SpeechDuration(IEnumerable<MeetingLine> lines)
-    {
-        long length = 0;
-        long last = 0;
-        foreach (var line in lines.OrderBy(line => line.StartMs))
-        {
-            var end = line.EndMs!.Value;
-            if (end <= last) continue;
-            length += end - Math.Max(last, line.StartMs!.Value);
-            last = end;
-        }
-        return length;
+        var evidence = (await LoadMeetingsAsync([summary], ct).ConfigureAwait(false)).FirstOrDefault();
+        if (evidence is null || !evidence.Source.IsComplete) return null;
+        var participants = MeetingParticipants.From(evidence.Source);
+        var self = participants.Speakers.FirstOrDefault(speaker => speaker.PersonId == person);
+        return self is { SpeechMs: > 0 } && participants.Share(self.SpeechMs) is { } share
+            ? new(share, self.ConfirmedSpeechMs) : null;
     }
 }
+
+public sealed record MeetingSpeechShare(int Percent, long ConfirmedSpeechMs);

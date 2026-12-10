@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text.Json;
 using MeetingAudioAgent.Core.Contracts;
 using MeetingAudioAgent.Core.Domain;
 
@@ -6,6 +8,7 @@ namespace MeetingAudioAgent.Core;
 public sealed record SpeakerReviewCard(Guid UtteranceId, string Speaker, long StartMs, long EndMs)
 {
     public int LineCount { get; init; }
+    public string NoiseScopeToken { get; init; } = "";
 }
 
 public sealed partial class AgentEngine
@@ -49,6 +52,29 @@ public sealed partial class AgentEngine
         finally { personAssignmentGate.Release(); }
     }
 
+    public async Task<int> MarkSpeakerReviewNoiseAsync(Guid recordingId, Guid utteranceId, string expectedScopeToken,
+        CancellationToken ct = default)
+    {
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.Token);
+        ct = linked.Token;
+        int count;
+        await personAssignmentGate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var group = BuildSpeakerReviewGroups(recordingId).FirstOrDefault(group => group.Card.UtteranceId == utteranceId)
+                ?? throw new InvalidOperationException("发言人的状态已更新，请刷新认人卡。");
+            if (!string.Equals(group.Card.NoiseScopeToken, expectedScopeToken, StringComparison.Ordinal))
+                throw new InvalidOperationException("发言人的范围已更新，请刷新认人卡。");
+            var ids = group.Lines.Select(line => line.Id).ToHashSet();
+            if (!store.SaveMeetingNoise(recordingId, ids))
+                throw new InvalidOperationException("发言人的状态已更新，请刷新认人卡。");
+            count = ids.Count;
+        }
+        finally { personAssignmentGate.Release(); }
+        await PublishMeetingNoiseChangeAsync(recordingId, reconcileSources: true, ct).ConfigureAwait(false);
+        return count;
+    }
+
     private IReadOnlyList<SpeakerReviewGroup> BuildSpeakerReviewGroups(Guid recordingId)
     {
         if (store.FindRecording(recordingId) is not { } recording) return [];
@@ -77,7 +103,11 @@ public sealed partial class AgentEngine
             var key = clip.MeetingSpeakerNumber ?? numbered.GetValueOrDefault(clip.Id);
             var speaker = key > 0 ? $"说话人 {key}" : $"片段 {available[clip.ChunkId].Index + 1} · 说话人 {clip.RawSpeakerId}";
             cards.Add(new(new(clip.Id, speaker, clip.StartMs!.Value,
-                Math.Min(clip.EndMs!.Value, clip.StartMs.Value + SpeakerReviewPreviewMs)) { LineCount = lines.Length }, lines));
+                Math.Min(clip.EndMs!.Value, clip.StartMs.Value + SpeakerReviewPreviewMs))
+            {
+                LineCount = lines.Length,
+                NoiseScopeToken = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(lines.Select(line => line.Id).Order())))
+            }, lines));
         }
         return cards.OrderByDescending(group => group.Card.EndMs - group.Card.StartMs).ThenBy(group => group.Card.StartMs).ToArray();
     }
