@@ -776,11 +776,63 @@ public sealed partial class AgentEngine : IAsyncDisposable
             var localStart = MeetingTime.AtOffset(document.MeetingStartUtc, 0, document.MeetingTimeZoneId);
             var omitResponses = split || filtered;
             var outputRoot = (useCaptureExportRoot ? recording.Capture?.ResultsDirectory : null) ?? settings.OutputDirectory;
-            archive.Write(outputRoot, recordingId, localStart, title,
+            var targetFolder = archive.Write(outputRoot, recordingId, localStart, title,
                 omitResponses ? document with { Attempts = null } : document, responses, omitResponses);
+            RelocateOwnedRawAudio(recording, outputRoot, targetFolder, localStart, title);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Changed(recordingId, "自动导出失败，转写结果仍已保存在本机数据库：" + ex.Message); }
         finally { exportGate.Release(); }
+    }
+
+    private void RelocateOwnedRawAudio(Recording recording, string outputRoot, string targetFolder, DateTimeOffset? localStart, string title)
+    {
+        if (recording.Capture is null && (recording.SegmentRecordingIds is null or { Count: 0 })) return;
+        var normalizedRoot = PathPolicy.Normalize(outputRoot);
+        var targetRecIds = recording.SegmentRecordingIds is { Count: > 0 } segs ? segs : [recording.Id];
+        var ownedSources = new List<SourceVersion>();
+        foreach (var rid in targetRecIds)
+        {
+            foreach (var src in store.GetSources(rid))
+            {
+                if (!File.Exists(src.Path)) continue;
+                var normSrc = PathPolicy.Normalize(src.Path);
+                if (!PathPolicy.IsWithinNormalized(normSrc, normalizedRoot)) continue;
+                if (normSrc.Contains(Path.DirectorySeparatorChar + UnifiedArchiveLayout.LegacyCleanupDirectoryName + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                ownedSources.Add(src);
+            }
+        }
+        if (ownedSources.Count == 0) return;
+
+        Directory.CreateDirectory(targetFolder);
+        for (var i = 0; i < ownedSources.Count; i++)
+        {
+            var src = ownedSources[i];
+            var ext = Path.GetExtension(src.Path);
+            var desiredName = UnifiedArchiveLayout.RawAudioFileName(localStart, title, string.IsNullOrWhiteSpace(ext) ? ".mp3" : ext,
+                ownedSources.Count > 1 ? i + 1 : null);
+            var desiredPath = Path.Combine(targetFolder, desiredName);
+            if (StringComparer.OrdinalIgnoreCase.Equals(Path.GetFullPath(src.Path), Path.GetFullPath(desiredPath)))
+                continue;
+            if (File.Exists(desiredPath))
+                continue;
+            try
+            {
+                var oldDir = Path.GetDirectoryName(src.Path);
+                File.Move(src.Path, desiredPath);
+                store.UpdateSourcePath(src with { Path = desiredPath });
+                if (!string.IsNullOrWhiteSpace(oldDir) && !StringComparer.OrdinalIgnoreCase.Equals(oldDir, targetFolder))
+                {
+                    try { Directory.Delete(oldDir, recursive: false); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                    var oldWeek = Path.GetDirectoryName(oldDir);
+                    if (!string.IsNullOrWhiteSpace(oldWeek) && !StringComparer.OrdinalIgnoreCase.Equals(oldWeek, normalizedRoot))
+                    {
+                        try { Directory.Delete(oldWeek, recursive: false); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+        }
     }
     public async ValueTask DisposeAsync()
     {

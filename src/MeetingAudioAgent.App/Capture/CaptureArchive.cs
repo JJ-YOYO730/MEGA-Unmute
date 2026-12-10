@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using MeetingAudioAgent.Core.Export;
 using NAudio.Wave;
 
 namespace MeetingAudioAgent.App.Capture;
@@ -9,32 +10,58 @@ internal enum CaptureFileState { Recording, NeedsReview, ReadyToRegister }
 internal sealed record CaptureJournalEntry(
     Guid Id, string ArchiveRoot, string Title, string? MeetingProcess, DateTimeOffset StartedAt,
     bool Automatic, CaptureFileState State = CaptureFileState.Recording, CaptureReport? Report = null,
-    string? Reason = null, bool Interrupted = false)
+    string? Reason = null, bool Interrupted = false, string? TargetPath = null)
 {
-    private string DateDirectory => Path.Combine(ArchiveRoot, CaptureArchive.RawDirectoryName,
-        StartedAt.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture));
-    internal string FinalPath => Path.Combine(DateDirectory,
-        StartedAt.ToString("yyyyMMdd_HHmmss", System.Globalization.CultureInfo.InvariantCulture) + $"_capture_{Id:N}.mp3");
+    internal string FinalPath
+    {
+        get
+        {
+            if (!string.IsNullOrWhiteSpace(TargetPath)) return TargetPath;
+            var local = StartedAt.ToLocalTime();
+            var week = UnifiedArchiveLayout.WeekBucket(local);
+            var folder = UnifiedArchiveLayout.FolderStem(local, Title);
+            var fileName = UnifiedArchiveLayout.RawAudioFileName(local, Title, ".mp3");
+            return Path.Combine(ArchiveRoot, week, folder, fileName);
+        }
+    }
     internal string PartialPath => FinalPath + ".partial";
     internal string RepairedPath => FinalPath + ".repaired";
-    internal string ReceiptPath => FinalPath + ".capture.json";
 }
 
 internal sealed class CaptureArchive(string stateDirectory)
 {
-    internal const string RawDirectoryName = "原始录音";
-    internal const string ResultsDirectoryName = "转写与纪要";
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
     private readonly string _journalDirectory = Path.Combine(stateDirectory, "capture-journal");
+    private readonly string _metadataDirectory = Path.Combine(stateDirectory, "capture-metadata");
+
+    internal string ReceiptPath(CaptureJournalEntry entry) =>
+        Path.Combine(_metadataDirectory, entry.Id.ToString("N") + ".capture.json");
 
     internal CaptureJournalEntry Prepare(string root, string title, string? meetingProcess, DateTimeOffset startedAt, bool automatic)
     {
         if (!Path.IsPathFullyQualified(root)) throw new IOException("请选择一个有效的录音归档文件夹。");
-        var entry = new CaptureJournalEntry(Guid.NewGuid(), Path.GetFullPath(root), title, meetingProcess, startedAt, automatic);
+        var fullRoot = Path.GetFullPath(root);
+        var local = startedAt.ToLocalTime();
+        var week = UnifiedArchiveLayout.WeekBucket(local);
+        var baseFolder = UnifiedArchiveLayout.FolderStem(local, title);
+        var fileName = UnifiedArchiveLayout.RawAudioFileName(local, title, ".mp3");
+        var targetPath = ResolveUniqueFinalPath(fullRoot, week, baseFolder, fileName);
+        var entry = new CaptureJournalEntry(Guid.NewGuid(), fullRoot, title, meetingProcess, startedAt, automatic, TargetPath: targetPath);
         Directory.CreateDirectory(Path.GetDirectoryName(entry.FinalPath)!);
-        Directory.CreateDirectory(Path.Combine(entry.ArchiveRoot, ResultsDirectoryName));
+        Directory.CreateDirectory(_metadataDirectory);
         Save(entry);
         return entry;
+    }
+
+    private static string ResolveUniqueFinalPath(string root, string week, string baseFolder, string fileName)
+    {
+        for (var n = 1; ; n++)
+        {
+            var folder = n == 1 ? baseFolder : $"{baseFolder}-{n:00}";
+            var candidate = Path.Combine(root, week, folder, fileName);
+            if (!File.Exists(candidate) && !File.Exists(candidate + ".partial") && !File.Exists(candidate + ".repaired"))
+                return candidate;
+        }
     }
 
     internal CaptureJournalEntry NeedsReview(CaptureJournalEntry entry, string reason, CaptureReport? report)
@@ -76,17 +103,18 @@ internal sealed class CaptureArchive(string stateDirectory)
         }
 
         ct.ThrowIfCancellationRequested();
-        // Generic discovery can be scanning at any moment. The app receipt has to be
-        // visible before the atomic rename makes the MP3 visible, including during replay.
-        if (File.Exists(entry.ReceiptPath))
+        // Store the receipt in internal metadata directory so user folders stay clean.
+        var receiptPath = ReceiptPath(entry);
+        Directory.CreateDirectory(_metadataDirectory);
+        if (File.Exists(receiptPath))
         {
-            using var savedReceipt = File.OpenRead(entry.ReceiptPath);
+            using var savedReceipt = File.OpenRead(receiptPath);
             var original = JsonSerializer.Deserialize<CaptureReceipt>(savedReceipt, JsonOptions);
             if (original is null || original.SchemaVersion != 2 || original.Id != entry.Id ||
                 original.FileLength != fileLength || !string.Equals(original.Sha256, sha256, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("录音与保存时的校验值不一致。");
         }
-        else WriteAtomic(entry.ReceiptPath, new CaptureReceipt(2, entry.Id, entry.StartedAt, endedAt,
+        else WriteAtomic(receiptPath, new CaptureReceipt(2, entry.Id, entry.StartedAt, endedAt,
             entry.Report.Duration, entry.Interrupted, fileLength, sha256, entry.Report));
         if (!published) File.Move(stagedFile, entry.FinalPath);
 

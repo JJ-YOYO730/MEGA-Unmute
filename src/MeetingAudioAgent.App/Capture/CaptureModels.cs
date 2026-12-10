@@ -5,8 +5,7 @@ public sealed record RecordingCaptureOptions
     private static readonly string[] DefaultProcesses =
         ["wwmapp", "wemeetapp", "Zoom", "ms-teams", "ms-teams_modulehost", "Teams", "Feishu", "DingTalk", "Webex"];
 
-    public string ArchiveRoot { get; init; } = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "MeetingRecordings");
+    public string ArchiveRoot { get; init; } = MeetingAudioAgent.Core.Export.UnifiedArchiveLayout.DefaultRootPath;
     public bool AutoRecordMeetings { get; init; }
     public string MicrophoneDeviceId { get; init; } = "";
     public bool RememberMicrophoneDevice { get; init; } = true;

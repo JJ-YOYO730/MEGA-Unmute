@@ -152,6 +152,18 @@ public sealed partial class SqliteRepository
         }
     }
 
+    internal void UpdateSourcePath(SourceVersion source)
+    {
+        lock (gate)
+        {
+            using var connection = Open();
+            using var transaction = connection.BeginTransaction();
+            LibraryWrite(connection, transaction, "UPDATE sources SET path=$path, payload=$payload WHERE id=$id",
+                ("$path", source.Path), ("$payload", JsonSerializer.Serialize(source)), ("$id", source.Id.ToString()));
+            transaction.Commit();
+        }
+    }
+
     /// <summary>Drop one recording's transcript (chunks, attempts, utterances and their edits) but keep the recording and sources.</summary>
     internal void ResetTranscription(Recording queued)
     {

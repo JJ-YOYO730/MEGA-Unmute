@@ -105,9 +105,9 @@ public sealed class CaptureTests : IDisposable
         var result = await archive.PublishAsync(sealedEntry);
 
         Assert.True(result.Interrupted);
-        Assert.True(File.Exists(entry.ReceiptPath));
+        Assert.True(File.Exists(archive.ReceiptPath(entry)));
         Assert.True(new FileInfo(result.FilePath).Length < truncatedBytes);
-        using (var receipt = JsonDocument.Parse(File.ReadAllText(entry.ReceiptPath)))
+        using (var receipt = JsonDocument.Parse(File.ReadAllText(archive.ReceiptPath(entry))))
         {
             Assert.Equal(2, receipt.RootElement.GetProperty("schemaVersion").GetInt32());
             var audio = File.ReadAllBytes(result.FilePath);
@@ -127,7 +127,7 @@ public sealed class CaptureTests : IDisposable
         Assert.Empty(archive.Load());
         Assert.False(File.Exists(entry.PartialPath));
         Assert.True(File.Exists(result.FilePath));
-        Assert.True(File.Exists(entry.ReceiptPath));
+        Assert.True(File.Exists(archive.ReceiptPath(entry)));
     }
 
     [Fact]
@@ -209,7 +209,8 @@ public sealed class CaptureTests : IDisposable
         Task Register(CapturedRecording capture, CancellationToken _)
         {
             Assert.True(File.Exists(capture.FilePath));
-            using var sidecar = JsonDocument.Parse(File.ReadAllText(capture.FilePath + ".capture.json"));
+            var receiptPath = Path.Combine(StateRoot, "capture-metadata", capture.Id.ToString("N") + ".capture.json");
+            using var sidecar = JsonDocument.Parse(File.ReadAllText(receiptPath));
             Assert.Equal(capture.Id, sidecar.RootElement.GetProperty("id").GetGuid());
             captures.Add(capture);
             return Task.CompletedTask;
@@ -240,7 +241,8 @@ public sealed class CaptureTests : IDisposable
 
         var capture = Assert.Single(captures);
         Assert.Equal(ArchiveRoot, capture.ArchiveRoot);
-        Assert.StartsWith(Path.Combine(ArchiveRoot, "原始录音"), capture.FilePath);
+        Assert.StartsWith(ArchiveRoot, capture.FilePath);
+        Assert.EndsWith("_原始录音.mp3", capture.FilePath);
         Assert.False(capture.Interrupted);
         Assert.True(capture.Duration < TimeSpan.FromSeconds(10));
         Assert.All(endpoints.Opened, device => Assert.True(device.Stopped));

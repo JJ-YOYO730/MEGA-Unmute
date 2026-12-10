@@ -66,7 +66,8 @@ public sealed class RecordingIntake(AppPaths paths, AppSettings settings, TimePr
                             if (attrs.HasFlag(FileAttributes.ReparsePoint) || Excluded(path)) continue;
                             if (attrs.HasFlag(FileAttributes.Directory))
                             {
-                                if (scope.Recursive) dirs.Push(path);
+                                if (scope.Recursive && !Export.UnifiedArchiveLayout.IsIgnoredDirectoryName(entry.Name))
+                                    dirs.Push(path);
                                 continue;
                             }
                             if (!permittedExtensions.Contains(Path.GetExtension(path)) || Path.GetFileName(path).StartsWith('~')

@@ -7,5 +7,5 @@ public sealed record CapturedAudio(Guid Id, string FilePath, string ArchiveRoot,
 public sealed record CaptureMetadata(string ArchiveRoot, string Title, DateTimeOffset StartedAt, DateTimeOffset EndedAt,
     bool Interrupted)
 {
-    public string ResultsDirectory => Path.Combine(ArchiveRoot, "转写与纪要");
+    public string ResultsDirectory => ArchiveRoot;
 }

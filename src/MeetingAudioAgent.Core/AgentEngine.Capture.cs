@@ -11,9 +11,8 @@ public sealed partial class AgentEngine
         ObjectDisposedException.ThrowIf(disposed, this);
         var root = PathPolicy.Normalize(capture.ArchiveRoot);
         var file = PathPolicy.Normalize(capture.FilePath);
-        var rawDirectory = Path.Combine(root, "原始录音");
         if (capture.Id == Guid.Empty || capture.Duration <= TimeSpan.Zero || capture.EndedAt < capture.StartedAt
-            || !PathPolicy.IsWithin(file, rawDirectory) || PathPolicy.IsWithin(root, paths.DataRoot)
+            || !PathPolicy.IsWithin(file, root) || PathPolicy.IsWithin(root, paths.DataRoot)
             || !string.Equals(Path.GetExtension(file), ".mp3", StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("录音完成记录或文件路径无效。");
 

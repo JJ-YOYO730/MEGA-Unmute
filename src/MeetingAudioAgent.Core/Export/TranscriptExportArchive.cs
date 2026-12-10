@@ -10,198 +10,144 @@ namespace MeetingAudioAgent.Core.Export;
 
 internal sealed class TranscriptExportArchive(string dataRoot)
 {
-    private const string ArchiveName = "原始转写";
-    private const string UnknownDate = "日期未知";
     private const string InvalidCharacters = "\\/:*?\"<>|";
-    private const string FullWidthCharacters = "＼／：＊？＂＜＞｜";
-    private const int MaximumTitleLength = 64;
     private const string Responses = "原始响应";
-    private static readonly (ExportFormat Format, string Name)[] Formats =
-        [(ExportFormat.Json, "转写稿.json"), (ExportFormat.Txt, "转写稿.txt"), (ExportFormat.Markdown, "转写稿.md"), (ExportFormat.Srt, "转写稿.srt")];
     private static readonly object Gate = new();
     private static readonly StringComparer Paths = StringComparer.OrdinalIgnoreCase;
     private readonly string indexPath = Path.Combine(dataRoot, "transcript-export-index.json");
 
-    internal void Write(string outputRoot, Guid recordingId, DateTimeOffset? localStart, string title,
+    internal string Write(string outputRoot, Guid recordingId, DateTimeOffset? localStart, string title,
         TranscriptDocument document, IReadOnlyDictionary<string, string> responses, bool omitResponses)
     {
         lock (Gate)
         {
+            var normalizedRoot = PathPolicy.Normalize(outputRoot);
+            RequireContainer(normalizedRoot);
             var entries = ReadIndex(recordingId);
-            var entry = Resolve(entries, PathPolicy.Normalize(outputRoot), recordingId, localStart, title, document);
-            var directory = entry.Folder;
-            Directory.CreateDirectory(directory);
-            if (omitResponses) RetireResponses(entry, responses);
-            WriteTranscripts(entries, entry, document);
-            if (!omitResponses)
+            var week = UnifiedArchiveLayout.WeekBucket(localStart);
+            var suggestedStem = UnifiedArchiveLayout.FolderStem(localStart, title);
+            var targetFileName = UnifiedArchiveLayout.TranscriptFileName(localStart, title);
+
+            var previous = entries.Find(entry => entry.RecordingId == recordingId && Paths.Equals(entry.Root, normalizedRoot));
+            var entry = Resolve(entries, normalizedRoot, recordingId, week, suggestedStem, targetFileName, previous);
+
+            var bucket = Path.Combine(normalizedRoot, entry.Week);
+            RequireContainer(bucket);
+            Directory.CreateDirectory(entry.Folder);
+
+            WriteMarkdown(entries, entry, targetFileName, document);
+
+            // If the location or filename changed, retire the previous owned markdown file and remove empty folders.
+            if (previous is not null)
             {
-                foreach (var (name, source) in responses)
-                    CopyResponse(entry, name, source);
+                var prevFileName = previous.EffectiveFileName;
+                var prevPath = Path.Combine(previous.Folder, prevFileName);
+                var currPath = Path.Combine(entry.Folder, entry.EffectiveFileName);
+                if (!Paths.Equals(prevPath, currPath))
+                {
+                    DeleteOwnedFile(prevPath, previous.Digests?.GetValueOrDefault(prevFileName), previous.PendingWrites?.GetValueOrDefault(prevFileName));
+                    DeleteEmpty(previous.Folder);
+                    if (!Paths.Equals(previous.Week, entry.Week))
+                        DeleteEmpty(Path.GetDirectoryName(previous.Folder)!);
+                }
             }
+
             SaveIndex(entries);
+            return entry.Folder;
         }
     }
 
-    private void WriteTranscripts(List<Entry> entries, Entry entry, TranscriptDocument document)
+    private Entry Resolve(List<Entry> entries, string root, Guid recordingId, string week, string suggestedStem,
+        string fileName, Entry? previous)
     {
-        var known = entry.Digests ??= new();
-        var planned = new Dictionary<string, (string? Before, string After, byte[] Bytes)>();
-        foreach (var (format, name) in Formats)
-            ExportService.Export(document, format, name, (_, text) =>
-            {
-                var path = Path.Combine(entry.Folder, name);
-                var bytes = Encoding.UTF8.GetBytes(text);
-                var desired = Convert.ToHexString(SHA256.HashData(bytes));
-                var existing = File.Exists(path) ? Digest(path) : null;
-                if (existing == desired) { known[name] = desired; return; }
-                if (existing is not null && existing != known.GetValueOrDefault(name)
-                    && existing != entry.PendingWrites?.GetValueOrDefault(name)) return;
-                if (existing is not null) known[name] = existing;
-                planned.Add(name, (existing, desired, bytes));
-            });
-        // Reserve the entire write before opening the first destination. On retry the database
-        // may already contain a newer edit; either version from the interrupted write is ours.
-        entry.PendingWrites = planned.Count == 0 ? null : planned.ToDictionary(p => p.Key, p => p.Value.After);
-        if (planned.Count == 0) return;
-        SaveIndex(entries);
-        foreach (var (name, file) in planned)
+        if (previous is not null && Paths.Equals(previous.Week, week) && previous.MatchesStem(suggestedStem)
+            && IsContainer(previous.Folder))
         {
-            var path = Path.Combine(entry.Folder, name);
-            var current = Attributes(path);
-            if (current.HasValue && (!PlainFile(current.Value) || file.Before is null || Digest(path) != file.Before)) continue;
-            AtomicFile.WriteAllBytes(path, file.Bytes);
-            known[name] = file.After;
+            if (Paths.Equals(previous.EffectiveFileName, fileName))
+                return previous;
+            var updated = previous with { FileName = fileName };
+            entries[entries.IndexOf(previous)] = updated;
+            return updated;
         }
+
+        for (var number = 1; ; number++)
+        {
+            var stem = number == 1 ? suggestedStem : suggestedStem + "-" + number.ToString("00", CultureInfo.InvariantCulture);
+            var candidate = new Entry(root, recordingId, week, stem)
+            {
+                SuggestedStem = suggestedStem,
+                FileName = fileName,
+                Digests = previous?.Digests is not null ? new Dictionary<string, string>(previous.Digests) : new Dictionary<string, string>()
+            };
+            if (!Available(entries, candidate)) continue;
+            if (!IsContainer(candidate.Folder)) continue;
+
+            var targetPath = Path.Combine(candidate.Folder, fileName);
+            if (Attributes(targetPath) is { } attr)
+            {
+                if (!PlainFile(attr)) continue;
+                var existingDigest = Digest(targetPath);
+                var knownDigest = previous?.Digests?.GetValueOrDefault(fileName)
+                    ?? previous?.Digests?.GetValueOrDefault(previous.EffectiveFileName);
+                if (knownDigest is null || existingDigest != knownDigest)
+                    continue;
+            }
+
+            if (previous is not null) entries.Remove(previous);
+            entries.Add(candidate);
+            return candidate;
+        }
+    }
+
+    private void WriteMarkdown(List<Entry> entries, Entry entry, string fileName, TranscriptDocument document)
+    {
+        var known = entry.Digests ??= new Dictionary<string, string>();
+        byte[]? plannedBytes = null;
+        string? plannedBefore = null;
+        string? plannedAfter = null;
+
+        ExportService.Export(document, ExportFormat.Markdown, fileName, (_, text) =>
+        {
+            var path = Path.Combine(entry.Folder, fileName);
+            var bytes = Encoding.UTF8.GetBytes(text);
+            var desired = Convert.ToHexString(SHA256.HashData(bytes));
+            var existing = File.Exists(path) ? Digest(path) : null;
+            if (existing == desired)
+            {
+                known[fileName] = desired;
+                return;
+            }
+            if (existing is not null && existing != known.GetValueOrDefault(fileName)
+                && existing != entry.PendingWrites?.GetValueOrDefault(fileName))
+                return;
+            if (existing is not null) known[fileName] = existing;
+            plannedBefore = existing;
+            plannedAfter = desired;
+            plannedBytes = bytes;
+        });
+
+        if (plannedBytes is null || plannedAfter is null)
+        {
+            entry.PendingWrites = null;
+            return;
+        }
+
+        entry.PendingWrites = new Dictionary<string, string> { [fileName] = plannedAfter };
+        SaveIndex(entries);
+
+        var targetPath = Path.Combine(entry.Folder, fileName);
+        var current = Attributes(targetPath);
+        if (current.HasValue && (!PlainFile(current.Value) || plannedBefore is null || Digest(targetPath) != plannedBefore))
+        {
+            entry.PendingWrites = null;
+            return;
+        }
+        AtomicFile.WriteAllBytes(targetPath, plannedBytes);
+        known[fileName] = plannedAfter;
         entry.PendingWrites = null;
     }
 
-    private static Dictionary<string, string>? AdoptLegacy(string folder, Guid id, Lazy<Dictionary<string, string>> expected)
-    {
-        var known = new Dictionary<string, string>();
-        foreach (var (_, name) in Formats)
-        {
-            var path = Path.Combine(folder, name);
-            if (!File.Exists(path)) continue;
-            var digest = Digest(path);
-            if (digest != expected.Value[name])
-            {
-                // A migrated folder may have only the original owner token, before its first full export.
-                var marker = JsonSerializer.Serialize(new { Recording = new { Id = id } });
-                if (name != "转写稿.json" || digest != Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(marker)))) return null;
-            }
-            known[name] = digest;
-        }
-        return known;
-    }
-
-    private Entry Resolve(List<Entry> entries, string root, Guid recordingId, DateTimeOffset? localStart, string title, TranscriptDocument document)
-    {
-        var archive = Path.Combine(root, ArchiveName);
-        RequireContainer(archive);
-        var (week, stem) = GetSuggestedLocation(localStart, title);
-        var previous = entries.Find(entry => entry.RecordingId == recordingId && Paths.Equals(entry.Root, root));
-        var reusable = previous is not null && IsContainer(Path.GetDirectoryName(previous.Folder)!)
-            && Available(entries, previous) && CanUse(previous.Folder, recordingId, reserved: true);
-        var expected = new Lazy<Dictionary<string, string>>(() => LegacyTranscriptDigests(document)!);
-        var preserve = false;
-        if (reusable && previous!.Digests is null)
-        {
-            previous.Digests = AdoptLegacy(previous.Folder, recordingId, expected);
-            preserve = previous.Digests is null;
-            reusable = !preserve;
-        }
-        if (reusable && Paths.Equals(previous!.Week, week) && previous.MatchesStem(stem)) return previous;
-        var move = reusable && Directory.Exists(previous!.Folder);
-        var bucket = Path.Combine(archive, week);
-        if (move && !IsContainer(bucket)) return previous!;
-        RequireContainer(bucket);
-        for (var number = 1; ; number++)
-        {
-            var name = number == 1 ? stem : stem + "-" + number.ToString("00", CultureInfo.InvariantCulture);
-            var next = new Entry(root, recordingId, week, name) { SuggestedStem = stem };
-            if (previous is not null && (preserve && Paths.Equals(previous.Folder, next.Folder)
-                || previous.Preserved?.Any(p => Paths.Equals(p.Week, week) && Paths.Equals(p.Stem, name)) == true)) continue;
-            if (!Available(entries, next) || !CanUse(next.Folder, recordingId, reserved: false)) continue;
-            if (move)
-            {
-                if (Paths.Equals(previous!.Folder, next.Folder)) return previous;
-                if (Attributes(next.Folder).HasValue) continue;
-                previous.PendingMove = new(week, name, stem);
-                SaveIndex(entries);
-                try
-                {
-                    Directory.CreateDirectory(bucket);
-                    Directory.Move(previous.Folder, next.Folder);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    previous.PendingMove = null;
-                    SaveIndex(entries);
-                    return previous;
-                }
-            }
-            next.Digests = reusable ? previous!.Digests : AdoptLegacy(next.Folder, recordingId, expected);
-            if (next.Digests is null) continue;
-            next.PendingWrites = reusable ? previous!.PendingWrites : null;
-            next.Preserved = preserve ? [.. previous!.Preserved ?? [], new(previous.Week, previous.Stem)] : previous?.Preserved;
-            if (previous is not null) entries.Remove(previous);
-            entries.Add(next);
-            // If this commit is interrupted, the durable intent still identifies both locations.
-            SaveIndex(entries);
-            if (move && !Paths.Equals(previous!.Week, week)) DeleteEmpty(Path.GetDirectoryName(previous.Folder)!);
-            return next;
-        }
-    }
-
     private void SaveIndex(List<Entry> entries) => AtomicFile.WriteAllText(indexPath, JsonSerializer.Serialize(entries));
-
-    private static void CopyResponse(Entry entry, string name, string source)
-    {
-        var path = Path.Combine(entry.Folder, Responses, name);
-        var key = Path.Combine(Responses, name);
-        var input = new FileInfo(source);
-        if (!input.Exists) return;
-        if (Attributes(path) is { } attributes)
-        {
-            if (!PlainFile(attributes)) return;
-            var output = new FileInfo(path);
-            if (entry.Digests!.ContainsKey(key) && input.Length == output.Length && input.LastWriteTimeUtc == output.LastWriteTimeUtc) return;
-            var existing = Digest(path);
-            if (input.Length == output.Length && Digest(source) == existing)
-            {
-                entry.Digests[key] = existing;
-                return;
-            }
-            if (existing != entry.Digests.GetValueOrDefault(key)) return;
-        }
-        var bytes = File.ReadAllBytes(source);
-        AtomicFile.WriteAllBytes(path, bytes);
-        File.SetLastWriteTimeUtc(path, input.LastWriteTimeUtc);
-        entry.Digests![key] = Convert.ToHexString(SHA256.HashData(bytes));
-    }
-
-    private static void RetireResponses(Entry entry, IReadOnlyDictionary<string, string> responses)
-    {
-        var directory = Path.Combine(entry.Folder, Responses);
-        if (Attributes(directory) is not { } attributes || !PlainDirectory(attributes)) return;
-        foreach (var path in Directory.EnumerateFileSystemEntries(directory))
-        {
-            if (!OwnedResponse(entry, path, responses)) continue;
-            File.Delete(path);
-            entry.Digests?.Remove(Path.Combine(Responses, Path.GetFileName(path)));
-        }
-        DeleteEmpty(directory);
-    }
-
-    private static bool OwnedResponse(Entry entry, string path, IReadOnlyDictionary<string, string> responses)
-    {
-        if (Attributes(path) is not { } attributes || !PlainFile(attributes)) return false;
-        var name = Path.GetFileName(path);
-        var known = entry.Digests?.GetValueOrDefault(Path.Combine(Responses, name));
-        if (known is not null) return Digest(path) == known;
-        // Older indexes have no hashes. The retained provider response supplies independent proof.
-        return responses.TryGetValue(name, out var source) && File.Exists(source) && Digest(path) == Digest(source);
-    }
 
     internal bool? NeedsLegacyVerification(Guid id)
     {
@@ -212,56 +158,15 @@ internal sealed class TranscriptExportArchive(string dataRoot)
         }
     }
 
-    private static bool IsTrackedDirectory(List<Entry> entries, Entry entry)
-    {
-        var week = Path.GetDirectoryName(entry.Folder)!;
-        return Paths.Equals(PathPolicy.Normalize(entry.Root), entry.Root) && IsContainer(Path.GetDirectoryName(week)!)
-            && IsContainer(week) && Available(entries, entry) && Directory.Exists(entry.Folder)
-            && CanUse(entry.Folder, entry.RecordingId, reserved: true);
-    }
-
     internal void RetireIndexedResponses(Guid id, IReadOnlyDictionary<string, string> responses)
     {
-        lock (Gate)
-        {
-            var entries = ReadIndex(id);
-            foreach (var entry in entries.Where(e => e.RecordingId == id).SelectMany(e => e.Locations()).Where(e => IsTrackedDirectory(entries, e)))
-                RetireResponses(entry, responses);
-        }
+        // Unified layout does not export raw ASR responses into user folders.
     }
 
     internal static void RetireLegacyCaptureResponses(Recording recording, string internalResponseDirectory,
         IReadOnlyDictionary<string, string> responses)
     {
-        if (recording.Capture?.ResultsDirectory is not { } root || responses.Count == 0 || !Path.IsPathFullyQualified(root)) return;
-        var id = recording.Id.ToString("N");
-        var hash = recording.ContentHash ?? id;
-        if (hash.Length < 8 || !hash[..8].All(Uri.IsHexDigit)) return;
-        // 0.31.7/8 used this single deterministic child for captures with a custom results directory.
-        var invalid = Path.GetInvalidFileNameChars();
-        var name = new string(Path.GetFileNameWithoutExtension(recording.Name).Select(c => invalid.Contains(c) ? '_' : c).ToArray()).TrimEnd(' ', '.');
-        if (string.IsNullOrWhiteSpace(name)) name = "录音";
-        if (name.Length > 80) name = name[..80];
-        var folder = Path.Combine(root, $"{name}-{hash[..8]}-{id[..8]}");
-        lock (Gate)
-        {
-            if (!Directory.Exists(folder) || !Paths.Equals(Path.GetFullPath(folder), PathPolicy.Normalize(folder))
-                || !CanUse(folder, recording.Id, reserved: false)) return;
-            var directory = Path.Combine(folder, Responses);
-            if (!Directory.Exists(directory)) return;
-            var internalRoot = Path.GetFullPath(internalResponseDirectory);
-            foreach (var (filename, source) in responses)
-            {
-                var target = Path.Combine(directory, filename);
-                if (!IsSafeComponent(filename) || Attributes(target) is not { } targetAttributes || !PlainFile(targetAttributes)
-                    || !Path.IsPathFullyQualified(source) || Attributes(source) is not { } sourceAttributes || !PlainFile(sourceAttributes)) continue;
-                var actualSource = PathPolicy.Normalize(source);
-                if (PathPolicy.IsWithinNormalized(actualSource, internalRoot) && Paths.Equals(Path.GetFullPath(source), actualSource)
-                    && !Paths.Equals(target, actualSource) && Digest(target) == Digest(actualSource))
-                    File.Delete(target);
-            }
-            DeleteEmpty(directory);
-        }
+        // No-op under unified layout; legacy directories are isolated in _旧归档待清理.
     }
 
     internal void Purge(Guid id, IReadOnlyDictionary<string, string> responses, TranscriptDocument? legacy)
@@ -272,16 +177,14 @@ internal sealed class TranscriptExportArchive(string dataRoot)
             var matched = entries.Where(e => e.RecordingId == id).ToArray();
             foreach (var tracked in matched)
             {
-                foreach (var entry in tracked.Locations().Where(e => IsTrackedDirectory(entries, e)))
+                foreach (var entry in tracked.Locations())
                 {
-                    var owned = VerifiedFiles(entry, responses, legacy);
-                    if (owned is not null)
-                    {
-                        foreach (var file in owned) File.Delete(file);
-                        DeleteEmpty(Path.Combine(entry.Folder, Responses));
-                        DeleteEmpty(entry.Folder);
-                        DeleteEmpty(Path.GetDirectoryName(entry.Folder)!);
-                    }
+                    var fileName = entry.EffectiveFileName;
+                    var path = Path.Combine(entry.Folder, fileName);
+                    DeleteOwnedFile(path, entry.Digests?.GetValueOrDefault(fileName), entry.PendingWrites?.GetValueOrDefault(fileName));
+                    DeleteEmpty(Path.Combine(entry.Folder, Responses));
+                    DeleteEmpty(entry.Folder);
+                    DeleteEmpty(Path.GetDirectoryName(entry.Folder)!);
                 }
                 entries.Remove(tracked);
             }
@@ -289,40 +192,12 @@ internal sealed class TranscriptExportArchive(string dataRoot)
         }
     }
 
-    private static List<string>? VerifiedFiles(Entry entry, IReadOnlyDictionary<string, string> responses, TranscriptDocument? legacy)
+    private static void DeleteOwnedFile(string path, string? knownDigest, string? pendingDigest)
     {
-        var owned = new List<string>();
-        var digests = entry.Digests ?? LegacyTranscriptDigests(legacy);
-        foreach (var path in Directory.EnumerateFileSystemEntries(entry.Folder))
-        {
-            var name = Path.GetFileName(path);
-            if (name == Responses)
-            {
-                foreach (var response in Directory.EnumerateFileSystemEntries(path))
-                {
-                    if (!OwnedResponse(entry, response, responses)) return null;
-                    owned.Add(response);
-                }
-            }
-            else
-            {
-                if (!Formats.Any(format => format.Name == name)) return null;
-                var digest = Digest(path);
-                if (digests?.GetValueOrDefault(name) != digest && entry.PendingWrites?.GetValueOrDefault(name) != digest) return null;
-                owned.Add(path);
-            }
-        }
-        // Retain the ownership marker until the last removal in case another file is locked.
-        return owned.OrderBy(path => Path.GetFileName(path) == "转写稿.json").ToList();
-    }
-
-    private static Dictionary<string, string>? LegacyTranscriptDigests(TranscriptDocument? document)
-    {
-        if (document is null) return null;
-        var digests = new Dictionary<string, string>();
-        foreach (var (format, name) in Formats)
-            ExportService.Export(document, format, name, (_, text) => digests[name] = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))));
-        return digests;
+        if (Attributes(path) is not { } attr || !PlainFile(attr)) return;
+        var current = Digest(path);
+        if (current == knownDigest || current == pendingDigest)
+            File.Delete(path);
     }
 
     private static string Digest(string path)
@@ -335,85 +210,18 @@ internal sealed class TranscriptExportArchive(string dataRoot)
     {
         if (!Directory.Exists(directory)) return;
         try { Directory.Delete(directory, recursive: false); }
-        catch (IOException) { /* Another file may still use this directory. */ }
+        catch (IOException) { }
         catch (UnauthorizedAccessException) { }
     }
 
-    internal static (string Week, string Stem) GetSuggestedLocation(DateTimeOffset? localStart, string title)
-    {
-        var safeTitle = CleanTitle(title);
-        if (localStart is not { } start) return (UnknownDate, $"{UnknownDate} {safeTitle}");
-        var day = DateOnly.FromDateTime(start.DateTime);
-        var monday = day.AddDays(-((int)day.DayOfWeek + 6) % 7);
-        var sunday = monday.AddDays(Math.Min(6, DateOnly.MaxValue.DayNumber - monday.DayNumber));
-        return (FormattableString.Invariant($"{monday:yyyy-MM-dd}至{sunday:yyyy-MM-dd}"),
-            FormattableString.Invariant($"{start:yyyy-MM-dd HH-mm} {safeTitle}"));
-    }
-
-    private static string CleanTitle(string title)
-    {
-        var safe = new string(title.Select(character =>
-        {
-            var invalid = InvalidCharacters.IndexOf(character);
-            return invalid >= 0 ? FullWidthCharacters[invalid] : char.IsControl(character) ? '_' : character;
-        }).ToArray()).Trim().Trim(' ', '.');
-        const string merged = "（合并录音）";
-        var suffix = safe.EndsWith(merged, StringComparison.Ordinal) ? merged : "";
-        if (suffix.Length > 0) safe = safe[..^suffix.Length].TrimEnd(' ', '.');
-        var limit = MaximumTitleLength - suffix.Length;
-        if (safe.Length > limit)
-            safe = safe[..(char.IsHighSurrogate(safe[limit - 1]) ? limit - 1 : limit)].TrimEnd(' ', '.');
-        return (safe.Length == 0 ? "未命名会议" : safe) + suffix;
-    }
+    internal static (string Week, string Stem) GetSuggestedLocation(DateTimeOffset? localStart, string title) =>
+        (UnifiedArchiveLayout.WeekBucket(localStart), UnifiedArchiveLayout.FolderStem(localStart, title));
 
     private static bool Available(List<Entry> entries, Entry candidate) => !entries.Any(entry =>
         entry.RecordingId != candidate.RecordingId && Paths.Equals(entry.Root, candidate.Root)
         && (Paths.Equals(entry.Week, candidate.Week) && Paths.Equals(entry.Stem, candidate.Stem)
             || entry.PendingMove is { } pending && Paths.Equals(pending.Week, candidate.Week) && Paths.Equals(pending.Stem, candidate.Stem)
             || entry.Preserved?.Any(p => Paths.Equals(p.Week, candidate.Week) && Paths.Equals(p.Stem, candidate.Stem)) == true));
-
-    private static bool CanUse(string folder, Guid recordingId, bool reserved)
-    {
-        if (Attributes(folder) is not { } attributes) return true;
-        if (!PlainDirectory(attributes)) return false;
-
-        var marker = Path.Combine(folder, "转写稿.json");
-        if (Attributes(marker) is not { } ownerFile)
-            return reserved && !Directory.EnumerateFileSystemEntries(folder).Any();
-        if (!PlainFile(ownerFile) || ReadOwner(marker) != recordingId || !IsContainer(Path.Combine(folder, "原始响应")))
-            return false;
-        foreach (var extension in new[] { "txt", "md", "srt" })
-            if (Attributes(Path.Combine(folder, "转写稿." + extension)) is { } file && !PlainFile(file))
-                return false;
-        return true;
-    }
-
-    private static Guid? ReadOwner(string marker)
-    {
-        try
-        {
-            // The export serializes Recording.Id in the opening object, before the potentially long transcript.
-            Span<byte> prefix = stackalloc byte[4096];
-            using var file = new FileStream(marker, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-            var buffered = prefix[..file.ReadAtLeast(prefix, prefix.Length, false)];
-            if (buffered.StartsWith(Encoding.UTF8.Preamble)) buffered = buffered[Encoding.UTF8.Preamble.Length..];
-            var reader = new Utf8JsonReader(buffered, isFinalBlock: false, state: default);
-            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return null;
-            while (reader.Read())
-            {
-                if (reader.CurrentDepth != 1 || reader.TokenType != JsonTokenType.PropertyName || !reader.ValueTextEquals("Recording"u8)) continue;
-                if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return null;
-                while (reader.Read() && reader.CurrentDepth >= 2)
-                    if (reader.CurrentDepth == 2 && reader.TokenType == JsonTokenType.PropertyName && reader.ValueTextEquals("Id"u8))
-                        return reader.Read() && reader.TokenType == JsonTokenType.String && reader.TryGetGuid(out var id) ? id : null;
-                return null;
-            }
-            return null;
-        }
-        catch (JsonException) { return null; }
-        catch (FileNotFoundException) { return null; }
-        catch (DirectoryNotFoundException) { return null; }
-    }
 
     private List<Entry> ReadIndex(Guid id)
     {
@@ -424,26 +232,8 @@ internal sealed class TranscriptExportArchive(string dataRoot)
             var entries = JsonSerializer.Deserialize<List<Entry>>(File.ReadAllText(indexPath));
             if (entries is null || entries.Any(entry => entry is null || string.IsNullOrWhiteSpace(entry.Root)
                 || !Path.IsPathFullyQualified(entry.Root) || entry.RecordingId == Guid.Empty
-                || !IsSafeComponent(entry.Week) || !IsSafeComponent(entry.Stem)
-                || entry.PendingMove is { } move && (!IsSafeComponent(move.Week) || !IsSafeComponent(move.Stem)
-                    || !IsSafeComponent(move.SuggestedStem))
-                || entry.Preserved?.Any(p => p is null || !IsSafeComponent(p.Week) || !IsSafeComponent(p.Stem)) == true))
+                || !IsSafeComponent(entry.Week) || !IsSafeComponent(entry.Stem)))
                 throw new IOException("转写导出索引内容无效。");
-            foreach (var previous in entries.Where(e => e.RecordingId == id && e.PendingMove is not null).ToArray())
-            {
-                var move = previous.PendingMove!;
-                var destination = previous with { Week = move.Week, Stem = move.Stem, SuggestedStem = move.SuggestedStem, PendingMove = null };
-                // A failed or never-started rename leaves the original in place. A completed one
-                // leaves the durable reservation plus the owner's marker at the destination.
-                if (!IsTrackedDirectory(entries, previous) && IsTrackedDirectory(entries, destination))
-                {
-                    entries[entries.IndexOf(previous)] = destination;
-                    if (!Paths.Equals(previous.Week, destination.Week) && IsContainer(Path.GetDirectoryName(previous.Folder)!))
-                        DeleteEmpty(Path.GetDirectoryName(previous.Folder)!);
-                }
-                else previous.PendingMove = null;
-                SaveIndex(entries);
-            }
             return entries;
         }
         catch (JsonException error) { throw new IOException("转写导出索引内容无效。", error); }
@@ -473,6 +263,8 @@ internal sealed class TranscriptExportArchive(string dataRoot)
     private sealed record Entry(string Root, Guid RecordingId, string Week, string Stem)
     {
         public string? SuggestedStem { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? FileName { get; set; }
         public Dictionary<string, string>? Digests { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public Dictionary<string, string>? PendingWrites { get; set; }
@@ -480,7 +272,8 @@ internal sealed class TranscriptExportArchive(string dataRoot)
         public MoveTarget? PendingMove { get; set; }
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public FolderName[]? Preserved { get; set; }
-        [JsonIgnore] public string Folder => Path.Combine(Root, ArchiveName, Week, Stem);
+        [JsonIgnore] public string EffectiveFileName => string.IsNullOrWhiteSpace(FileName) ? "转写稿.md" : FileName;
+        [JsonIgnore] public string Folder => Path.Combine(Root, Week, Stem);
 
         public bool MatchesStem(string stem) => Paths.Equals(SuggestedStem ?? Stem, stem)
             || SuggestedStem is null && Stem.StartsWith(stem + "-", StringComparison.OrdinalIgnoreCase)
@@ -489,7 +282,7 @@ internal sealed class TranscriptExportArchive(string dataRoot)
         public IEnumerable<Entry> Locations()
         {
             yield return this;
-            foreach (var folder in Preserved ?? []) yield return new(Root, RecordingId, folder.Week, folder.Stem);
+            foreach (var folder in Preserved ?? []) yield return new(Root, RecordingId, folder.Week, folder.Stem) { FileName = FileName, Digests = Digests };
         }
     }
     private sealed record MoveTarget(string Week, string Stem, string SuggestedStem);

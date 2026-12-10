@@ -16,7 +16,7 @@ public sealed class AppSettings
     internal event EventHandler? TextConcurrencyChanged;
 
     public List<string> InputDirectories { get; set; } = [];
-    public string OutputDirectory { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "录音助理导出");
+    public string OutputDirectory { get; set; } = Export.UnifiedArchiveLayout.DefaultRootPath;
     public bool Recursive { get; set; } = true;
     public Dictionary<string, bool> InputDirectoryRecursion { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
