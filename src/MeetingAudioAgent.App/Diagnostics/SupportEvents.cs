@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Globalization;
 using System.IO;
 using System.Reflection;
 using System.Text.Json;
@@ -14,7 +13,6 @@ internal static class SupportEvents
 {
     private const string FileName = "support-events.log";
     private const int MaximumEvents = 120;
-    private const int MaximumReadBytes = 256 * 1024;
 
     internal static void Write(string appLogPath, SupportEventSource source, Exception? error, bool enqueue = false)
     {
@@ -29,41 +27,46 @@ internal static class SupportEvents
         else AppLog.Save(path, line);
     }
 
-    internal static IReadOnlyList<SupportEvent> Read(string root)
+    internal static (IReadOnlyList<SupportEvent> Events, object Coverage) Read(string root, CancellationToken ct)
     {
-        var path = Path.Combine(root, FileName);
         var recent = new Queue<SupportEvent>(MaximumEvents);
-        foreach (var candidate in new[] { path + ".1", path })
+        var files = new List<object>();
+        var omitted = 0;
+        var ignored = 0;
+        foreach (var name in new[] { FileName + ".1", FileName })
         {
-            try
+            var window = SupportLogWindow.Read(root, name, ct);
+            files.Add(new { name, window.File.State, window.File.Bytes, window.File.LastModifiedUtc, window.TailOnly });
+            using var reader = new StringReader(window.Text);
+            while (reader.ReadLine() is { } row)
             {
-                using var stream = new FileStream(candidate, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                var size = stream.Length;
-                using var reader = new StreamReader(stream);
-                if (size > MaximumReadBytes)
+                ct.ThrowIfCancellationRequested();
+                SupportEvent? entry = null;
+                if (row.Length <= 4096)
                 {
-                    stream.Seek(size - MaximumReadBytes, SeekOrigin.Begin);
-                    reader.ReadLine();
-                }
-                while (reader.ReadLine() is { } row)
-                {
-                    if (row.Length > 4096) continue;
-                    SupportEvent? entry;
                     try { entry = JsonSerializer.Deserialize<SupportEvent>(row); }
-                    catch (JsonException) { continue; }
-                    if (entry is null || entry.At == default || !Enum.IsDefined(entry.Source)) continue;
-                    if (recent.Count == MaximumEvents) recent.Dequeue();
-                    recent.Enqueue(entry with
-                    {
-                        ExceptionType = SafeType(entry.ExceptionType) ? entry.ExceptionType : null,
-                        Frames = (entry.Frames ?? []).Where(frame => frame is not null
-                            && frame.StartsWith("MeetingAudioAgent.", StringComparison.Ordinal) && IsSymbol(frame)).Take(10).ToArray()
-                    });
+                    catch (JsonException) { }
                 }
+                if (entry is null || entry.At == default || !Enum.IsDefined(entry.Source))
+                {
+                    ignored++;
+                    continue;
+                }
+                if (recent.Count == MaximumEvents)
+                {
+                    recent.Dequeue();
+                    omitted++;
+                }
+                recent.Enqueue(entry with
+                {
+                    At = entry.At.ToUniversalTime(),
+                    ExceptionType = SafeType(entry.ExceptionType) ? entry.ExceptionType : null,
+                    Frames = (entry.Frames ?? []).Where(frame => frame is not null
+                        && frame.StartsWith("MeetingAudioAgent.", StringComparison.Ordinal) && IsSymbol(frame)).Take(10).ToArray()
+                });
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
         }
-        return recent.ToArray();
+        return (recent.OrderBy(item => item.At).ToArray(), new { maximumEvents = MaximumEvents, omitted, ignored, files });
     }
 
     private static string? FrameName(MethodBase? method)

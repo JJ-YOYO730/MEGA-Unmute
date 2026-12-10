@@ -1,81 +1,84 @@
 using System.Globalization;
 using System.IO;
+using System.Text.Json;
 using MeetingAudioAgent.Core.Domain;
-using MeetingAudioAgent.Core.Meetings;
 using MeetingAudioAgent.Core.Settings;
-using MeetingAudioAgent.Core.TextProcessing;
 using Microsoft.Data.Sqlite;
 
 namespace MeetingAudioAgent.App.Diagnostics;
 
-internal static class SupportActivity
+internal static partial class SupportActivity
 {
     private const int StatusLimit = 5_000;
     private const int HistoryLimit = 100;
 
-    internal static object Capture(AppPaths paths) => new
+    internal static object Capture(AppPaths paths, SupportExportIds ids, DateTimeOffset capturedAtUtc, CancellationToken ct) => new
     {
+        capturedAtUtc,
         statusSampleLimit = StatusLimit,
         historyLimit = HistoryLimit,
-        transcription = ReadDatabase(paths.DatabasePath, connection => new
+        transcription = ReadDatabase(paths.DatabasePath, paths.DataRoot, connection => ReadTranscription(connection, paths, ids, ct), ct),
+        minutes = ReadDatabase(paths.MeetingsDatabasePath, paths.DataRoot, connection => ReadMinutes(connection, ids, ct), ct),
+        textRequests = ReadDatabase(Path.Combine(paths.DataRoot, "api-usage.db"), paths.DataRoot,
+            connection => ReadTextRequests(connection, ids, ct), ct),
+        capture = SupportCapture.Read(paths, ids, ct),
+        archives = ReadMinutesArchiveIndex(paths, ids, ct),
+        connectionChecks = new
         {
-            recordingStates = ReadStates<RecordingState>(connection, "recordings"),
-            chunkStates = ReadStates<ChunkState>(connection, "chunks"),
-            attempts = ReadRows(connection, """
-                SELECT json_extract(payload, '$.StartedAt'), json_extract(payload, '$.EndedAt'),
-                       json_extract(payload, '$.State'), json_extract(payload, '$.HttpStatus'),
-                       json_extract(payload, '$.Error')
-                FROM (SELECT payload FROM attempts ORDER BY rowid DESC LIMIT $limit)
-                WHERE json_valid(payload)
-                """, HistoryLimit, row => new
-                {
-                    startedUtc = ReadUtc(row, 0),
-                    endedUtc = ReadUtc(row, 1),
-                    state = ReadEnum<AttemptState>(row, 2),
-                    httpStatus = ReadHttpStatus(row, 3),
-                    failure = ClassifySpeechFailure(row.GetValue(4))
-                }),
-            issues = ReadRows(connection, """
-                SELECT json_extract(payload, '$.State'), json_extract(payload, '$.Error')
-                FROM (SELECT payload FROM chunks ORDER BY rowid DESC LIMIT $limit)
-                WHERE CASE WHEN json_valid(payload)
-                    THEN json_extract(payload, '$.State') IN (4, 5, 6, 7)
-                    ELSE 0 END
-                """, HistoryLimit, row => new
-                {
-                    state = ReadEnum<ChunkState>(row, 0),
-                    failure = ClassifySpeechFailure(row.GetValue(1))
-                })
-        }),
-        minutes = ReadDatabase(paths.MeetingsDatabasePath, connection =>
-            ReadRows(connection, """
-                SELECT kind, state, json_extract(payload, '$.CreatedAtUtc'), json_extract(payload, '$.StageStartedAtUtc')
-                FROM (SELECT kind, state, payload FROM jobs ORDER BY rowid DESC LIMIT $limit)
-                WHERE json_valid(payload)
-                """, HistoryLimit, row => new
-                {
-                    kind = row.GetValue(0) switch { 0L => "Meeting", 1L => "Day", 2L => "MeetingSegment", _ => "Unknown" },
-                    state = ReadEnum<MinutesJobState>(row, 1),
-                    createdUtc = ReadUtc(row, 2),
-                    stageStartedUtc = ReadUtc(row, 3)
-                })),
-        textRequests = ReadDatabase(Path.Combine(paths.DataRoot, "api-usage.db"), connection =>
-            ReadRows(connection, """
-                SELECT purpose, started_utc, elapsed_ms, http_status, outcome
-                FROM text_requests ORDER BY id DESC LIMIT $limit
-                """, HistoryLimit, row => new
-                {
-                    purpose = ReadEnum<TextUsagePurpose>(row, 0),
-                    startedUtc = ReadUtc(row, 1),
-                    elapsedMs = row.GetValue(2) is long elapsed and >= 0 ? (long?)elapsed : null,
-                    httpStatus = ReadHttpStatus(row, 3),
-                    outcome = ReadEnum<ApiRequestOutcome>(row, 4)
-                }))
+            speech = ReadConnectionCheck(paths.DataRoot, "speech-connection.json", ct),
+            text = ReadConnectionCheck(paths.DataRoot, "text-connection.json", ct)
+        },
+        stores = new
+        {
+            transcription = SupportFileProbe.Read(paths.DatabasePath, paths.DataRoot),
+            meetings = SupportFileProbe.Read(paths.MeetingsDatabasePath, paths.DataRoot),
+            speechProfiles = SupportFileProbe.Read(paths.VoicesDatabasePath, paths.DataRoot)
+        }
     };
 
-    private static object ReadDatabase<T>(string path, Func<SqliteConnection, T> read)
+    private static object ReadConnectionCheck(string root, string name, CancellationToken ct)
     {
-        if (!File.Exists(path)) return new { availability = "Missing" };
+        const int maximumBytes = 4_096;
+        ct.ThrowIfCancellationRequested();
+        var path = Path.Combine(root, name);
+        var file = SupportFileProbe.Read(path, root);
+        if (file.State != "Present") return new { availability = file.State };
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var length = stream.Length;
+            if (length > maximumBytes) return new { availability = "TooLarge" };
+            var data = new byte[(int)length];
+            stream.ReadExactly(data);
+            using var json = JsonDocument.Parse(data);
+            var record = json.RootElement;
+            if (record.ValueKind != JsonValueKind.Object || !record.TryGetProperty("Connected", out var connected)
+                || connected.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return new { availability = "Invalid" };
+            var lastSuccess = record.TryGetProperty("LastSuccess", out var success) && success.ValueKind == JsonValueKind.String
+                && success.TryGetDateTimeOffset(out var timestamp) ? (DateTimeOffset?)timestamp.ToUniversalTime() : null;
+            return new
+            {
+                availability = "Available",
+                lastSavedResult = connected.GetBoolean() ? "Connected" : "Failed",
+                lastSuccessUtc = lastSuccess,
+                fileModifiedUtc = file.LastModifiedUtc
+            };
+        }
+        catch (JsonException) { return new { availability = "Invalid" }; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        { return new { availability = "Unavailable" }; }
+    }
+
+    private static object ReadDatabase<T>(string path, string allowedRoot, Func<SqliteConnection, T> read, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var evidence = SupportFileProbe.Read(path, allowedRoot);
+        if (evidence.State != "Present") return new { availability = evidence.State };
+        foreach (var suffix in new[] { "-wal", "-shm", "-journal" })
+        {
+            var state = SupportFileProbe.Read(path + suffix, allowedRoot).State;
+            if (state is not ("Present" or "Missing")) return new { availability = state, sidecar = suffix[1..] };
+        }
         try
         {
             using var connection = new SqliteConnection(new SqliteConnectionStringBuilder
@@ -87,7 +90,8 @@ internal static class SupportActivity
         }
         catch (SqliteException error)
         {
-            return new { availability = error.SqliteErrorCode is 5 or 6 ? "Busy" : "Unavailable", sqliteCode = error.SqliteErrorCode };
+            return new { availability = error.SqliteErrorCode is 5 or 6 ? "Busy" : "Unavailable", sqliteCode = error.SqliteErrorCode,
+                sqliteExtendedCode = error.SqliteExtendedErrorCode };
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
@@ -96,24 +100,29 @@ internal static class SupportActivity
     }
 
     // Table names are fixed at the call sites above.
-    private static object ReadStates<T>(SqliteConnection connection, string table) where T : struct, Enum
+    private static object ReadStates<T>(SqliteConnection connection, string table, CancellationToken ct = default) where T : struct, Enum
     {
         var states = ReadRows(connection, $"""
             SELECT json_extract(payload, '$.State')
             FROM (SELECT payload FROM {table} ORDER BY rowid DESC LIMIT $limit)
             WHERE json_valid(payload)
-            """, StatusLimit, row => ReadEnum<T>(row, 0));
+            """, StatusLimit, row => ReadEnum<T>(row, 0), ct);
         return states.GroupBy(state => state).ToDictionary(group => group.Key, group => group.Count());
     }
 
-    private static List<T> ReadRows<T>(SqliteConnection connection, string sql, int limit, Func<SqliteDataReader, T> project)
+    private static List<T> ReadRows<T>(SqliteConnection connection, string sql, int limit, Func<SqliteDataReader, T> project, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         using var command = connection.CreateCommand();
         command.CommandText = sql;
         command.Parameters.AddWithValue("$limit", limit);
         using var reader = command.ExecuteReader();
         var result = new List<T>();
-        while (reader.Read()) result.Add(project(reader));
+        while (reader.Read())
+        {
+            ct.ThrowIfCancellationRequested();
+            result.Add(project(reader));
+        }
         return result;
     }
 
