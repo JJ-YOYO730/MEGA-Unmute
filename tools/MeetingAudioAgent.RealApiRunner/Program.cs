@@ -255,7 +255,9 @@ internal static class Program
         settings.OutputDirectory = Path.Combine(service.Paths.DataRoot, "automatic-exports");
         settings.Recursive = false; settings.CompletionPolicy = CompletionPolicy.Strict;
         settings.AutoProcessNewRecordings = false; settings.AutoGenerateMinutes = true;
-        settings.Concurrency = 1; settings.MaxRateLimitRetries = 0; settings.TextMaxRateLimitRetries = 0;
+        settings.AsrInFlightLimit = 1;
+        settings.MaxRateLimitRetries = 0;
+        settings.TextMaxRateLimitRetries = 0;
         return settings;
     }
 }
