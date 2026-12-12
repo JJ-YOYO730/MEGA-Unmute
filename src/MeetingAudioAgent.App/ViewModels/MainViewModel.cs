@@ -234,6 +234,7 @@ public sealed record UtteranceRow(Utterance Model, string PersonName, string? Cl
     private string IdentityLabel => Model.IdentitySource switch
     {
         _ when PageSpeakerSource is { } source => source,
+        _ when Model.MeetingPageSuggestion is { } suggestion => suggestion.Status,
         IdentitySource.GroupInherited => "同组继承",
         _ when Model.VoiceRecheckPending => "待补算",
         _ when Model.IsOverlapping && Model.PrincipalSpeakerRanges is { Count: > 0 } && Model.PersonId.HasValue => "重叠发言·主讲",
@@ -251,14 +252,27 @@ public sealed record UtteranceRow(Utterance Model, string PersonName, string? Cl
         MeetingNameConfidence.Medium => "中",
         _ => "低"
     };
-    public string IdentityDisplay => PageSpeakerSource is { } source && Identity == source
-        ? $"{source}\n置信度{PageConfidence}" : Identity;
+    private string MicrophoneNote => MicrophoneState == MicrophoneReviewState.Unconfirmed
+        ? "\n麦克风声音尚未核实为本人。" : "";
+    public string IdentityDisplay => MicrophoneState == MicrophoneReviewState.Hidden ? Identity
+        : PageSpeakerSource is { } source ? $"{source}\n置信度{PageConfidence}"
+        : Model.MeetingPageSuggestion is { } suggestion ? $"{suggestion.Source}\n{suggestion.Status}" : Identity;
     public bool HasVoiceCandidate => VoiceCandidateName is not null && PageSpeakerSource is null;
     public string VoiceCandidateLabel => (Model.IsOverlapping ? "主讲人可能是 " : "可能是 ") + VoiceCandidateName;
     public string SpeakerEvidenceTip
     {
         get
         {
+            if (Model.MeetingPageSuggestion is { } candidate)
+            {
+                var basis = candidate.Kind switch
+                {
+                    MeetingPageSuggestionKind.RecoveredStart => "句首短暂缺少画面，恢复后先读到空白，再读到发言人姓名。",
+                    MeetingPageSuggestionKind.Continuous => "这句话中多次读到同一姓名，与同声道、同组发言的直接标注一致。",
+                    _ => "这句话中多次读到同一姓名，但同组的依据来自句首画面恢复后的提示，请试听核对。"
+                };
+                return $"{candidate.Name} · {candidate.Source} · {candidate.Status}\n{basis}\n仅供本场参考，不用于自动学习声纹。{MicrophoneNote}";
+            }
             if (PageSpeakerSource is { } source)
             {
                 var reason = Model.MeetingPageConfidence switch
@@ -271,7 +285,7 @@ public sealed record UtteranceRow(Utterance Model, string PersonName, string? Cl
                         "两次图像识别读到了相同姓名，但缺少独立佐证。仅标注本场。",
                     _ => "姓名依据不足或存在冲突。仅标注本场，建议核对。"
                 };
-                return $"{PersonName}\n{source} · 姓名置信度{PageConfidence}\n{reason}";
+                return $"{PersonName}\n{source} · 姓名置信度{PageConfidence}\n{reason}{MicrophoneNote}";
             }
             if (Model.ExcludesGroupInheritedAudio) return $"{PersonName}\n人名来自本场同一说话人分组。";
             if (Model.VoiceEvidence is not { } evidence) return PersonName;

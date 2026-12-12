@@ -6,12 +6,13 @@ internal sealed record DingTalkLaneSilence(IReadOnlyList<AudioNonSpeechRange> Mi
 
 internal sealed record MeetingPageSpeakerLabel(string Name, MeetingPageProvider Provider, bool ReliableName)
 {
+    internal MeetingPageSuggestionKind? Suggestion { get; init; }
     internal MeetingNameEvidence Evidence { get; init; }
     internal long TurnStartMs { get; init; }
     internal AudioChannel Lane { get; init; }
     internal Guid? CorroboratingLineId { get; init; }
     internal bool ConflictingSpeaker { get; init; }
-    internal MeetingNameConfidence Confidence => ConflictingSpeaker ? MeetingNameConfidence.Low
+    internal MeetingNameConfidence Confidence => ConflictingSpeaker || Suggestion.HasValue ? MeetingNameConfidence.Low
         : ReliableName || CorroboratingLineId.HasValue ? MeetingNameConfidence.High
         : Evidence != MeetingNameEvidence.None ? MeetingNameConfidence.Medium : MeetingNameConfidence.Low;
 
@@ -22,17 +23,20 @@ internal sealed record MeetingPageSpeakerLabel(string Name, MeetingPageProvider 
         _ => DingTalkSpeakerAlignment.SourceName
     };
 
-    internal Utterance Apply(Utterance line) => line with
-    {
-        DingTalkSpeakerName = Provider == MeetingPageProvider.DingTalk ? Name : null,
-        MeetingPageSpeakerName = Name,
-        MeetingPageSpeakerSource = Source,
-        MeetingPageSpeakerReliable = ReliableName,
-        MeetingPageConfidence = Confidence
-    };
+    internal Utterance Apply(Utterance line) => Suggestion is { } kind
+        ? line with { MeetingPageSuggestion = new(Name, Source, kind) }
+        : line with
+        {
+            MeetingPageSuggestion = null,
+            DingTalkSpeakerName = Provider == MeetingPageProvider.DingTalk ? Name : null,
+            MeetingPageSpeakerName = Name,
+            MeetingPageSpeakerSource = Source,
+            MeetingPageSpeakerReliable = ReliableName,
+            MeetingPageConfidence = Confidence
+        };
 }
 
-internal static class DingTalkSpeakerAlignment
+internal static partial class DingTalkSpeakerAlignment
 {
     internal const string SourceName = "钉钉会议";
     private const int MaximumSampleGapMs = 950;
@@ -75,7 +79,8 @@ internal static class DingTalkSpeakerAlignment
     internal static bool HasResolvedVoice(Utterance line) => line.PersonId.HasValue && !line.VoiceRecheckPending;
 
     internal static IReadOnlyDictionary<Guid, MeetingPageSpeakerLabel> AlignDetailed(Recording recording,
-        IReadOnlyList<Chunk> chunks, IReadOnlyList<Utterance> lines, Func<MeetingPageProvider, bool>? enabled = null, bool learning = false)
+        IReadOnlyList<Chunk> chunks, IReadOnlyList<Utterance> lines, Func<MeetingPageProvider, bool>? enabled = null,
+        bool learning = false, bool includeSuggestions = false)
     {
         var result = new Dictionary<Guid, MeetingPageSpeakerLabel>();
         // A combined recording has its own layout and offset mapping. Until evidence follows that mapping,
@@ -89,6 +94,10 @@ internal static class DingTalkSpeakerAlignment
             .OrderBy(line => line.StartMs).ThenBy(line => line.EndMs).ToArray();
         var turns = BuildTurns(recording.Id, byChunk, timed);
         var (cues, visible) = ReadCues(samples);
+        // Only the transcript opts in. Suggestions never enter corroboration or the learning path.
+        var suggest = includeSuggestions && !learning && enabled?.Invoke(MeetingPageProvider.WeCom) != false
+            && samples.Any(s => s.Available && s.Provider == MeetingPageProvider.WeCom && s.ReliableName);
+        var lateStarts = new Dictionary<Turn, Cue>();
         var proposals = new Dictionary<Turn, List<Cue>>();
         var first = 0;
         foreach (var cue in cues)
@@ -109,9 +118,15 @@ internal static class DingTalkSpeakerAlignment
                 }
                 possible = current;
             }
-            if (ambiguous || possible is null || possible.Lane is null || possible.Start < cue.VisibleFrom
+            if (ambiguous || possible is null || possible.Lane is null
                 || cue.LaneHint is { } laneHint && laneHint != possible.Lane
                 || Overlap(possible.Start, possible.End, cue.Start, cue.End) < MinimumStableCueMs) continue;
+            if (possible.Start < cue.VisibleFrom)
+            {
+                if (suggest && CanRecoverWeComStart(possible, cue, samples))
+                    lateStarts.TryAdd(possible, cue);
+                continue;
+            }
             if (!proposals.TryGetValue(possible, out var evidence))
                 proposals.Add(possible, evidence = []);
             evidence.Add(cue);
@@ -142,6 +157,7 @@ internal static class DingTalkSpeakerAlignment
             }
         }
         CorroborateNames(timed, result);
+        if (suggest) AddWeComSuggestions(result, turns, lateStarts, samples);
         return result;
     }
 
@@ -196,6 +212,14 @@ internal static class DingTalkSpeakerAlignment
 
     private static bool HasConflictingSample(IReadOnlyList<DingTalkSpeakerSample> samples, long start, long end, MeetingPageSpeakerLabel label)
     {
+        for (var i = LowerBound(samples, start); i < samples.Count && samples[i].AtMs < end; i++)
+            if (samples[i] is { Available: true, Name: { } observed } sample
+                && (observed != label.Name || sample.Provider != label.Provider)) return true;
+        return false;
+    }
+
+    private static int LowerBound(IReadOnlyList<DingTalkSpeakerSample> samples, long start)
+    {
         var left = 0;
         var right = samples.Count;
         while (left < right)
@@ -204,11 +228,7 @@ internal static class DingTalkSpeakerAlignment
             if (samples[center].AtMs < start) left = center + 1;
             else right = center;
         }
-
-        for (var i = left; i < samples.Count && samples[i].AtMs < end; i++)
-            if (samples[i] is { Available: true, Name: { } observed } sample
-                && (observed != label.Name || sample.Provider != label.Provider)) return true;
-        return false;
+        return left;
     }
 
     private static List<Turn> BuildTurns(Guid recordingId, IReadOnlyDictionary<Guid, Chunk> chunks, Utterance[] lines)
@@ -254,7 +274,7 @@ internal static class DingTalkSpeakerAlignment
     {
         var cues = new List<Cue>();
         var visible = new List<VisibleSpan>();
-        DingTalkSpeakerSample? previous = null;
+        DingTalkSpeakerSample? previous = null, beforePrevious = null;
         long? visibleFrom = null;
         long? cueStart = null;
         var reliable = false;
@@ -275,7 +295,12 @@ internal static class DingTalkSpeakerAlignment
                 }
                 // A name already visible when first opening a window may belong to earlier audio.
                 // Wait for a transition from a known earlier state before treating it as an onset.
-                if (continuous && sample.Name is not null)
+                // A single blank reading between identical WeCom names can be a flicker.
+                // It must not start a new turn or become independent voice-learning evidence.
+                var flicker = sample.Provider == MeetingPageProvider.WeCom && previous is { Name: null }
+                    && beforePrevious is { Available: true, Provider: MeetingPageProvider.WeCom }
+                    && beforePrevious.Name == sample.Name && previous.AtMs - beforePrevious.AtMs <= MaximumSampleGapMs;
+                if (continuous && sample.Name is not null && !flicker)
                 {
                     cueStart = sample.AtMs;
                     reliable = sample.ReliableName;
@@ -291,6 +316,7 @@ internal static class DingTalkSpeakerAlignment
                 if (lane.HasValue && sample.LaneHint.HasValue && lane != sample.LaneHint) laneConflict = true;
                 lane ??= sample.LaneHint;
             }
+            beforePrevious = previous;
             previous = sample;
         }
         CloseCue();

@@ -68,7 +68,8 @@ public sealed partial class AgentEngine : IAsyncDisposable
     }
 
     internal IReadOnlyDictionary<Guid, MeetingPageSpeakerLabel> GetMeetingPageLabels(Recording recording,
-        IReadOnlyList<Chunk> chunks, IReadOnlyList<Utterance> lines, IReadOnlyList<Utterance>? timingContext = null, bool learning = false)
+        IReadOnlyList<Chunk> chunks, IReadOnlyList<Utterance> lines, IReadOnlyList<Utterance>? timingContext = null,
+        bool learning = false, bool includeSuggestions = false)
     {
         var dingTalk = DingTalkSpeakerLabelsEnabled;
         var otherProviders = MeetingPageSpeakerLabelsEnabled;
@@ -84,7 +85,7 @@ public sealed partial class AgentEngine : IAsyncDisposable
         var timeline = lines.Concat(timingContext.Where(line => !visibleIds.Contains(line.Id))
             .Select(line => line with { IsLocked = true, RawSpeakerId = null })).ToArray();
         return DingTalkSpeakerAlignment.AlignDetailed(recording, chunks, timeline,
-            provider => provider == MeetingPageProvider.DingTalk ? dingTalk : otherProviders, learning);
+            provider => provider == MeetingPageProvider.DingTalk ? dingTalk : otherProviders, learning, includeSuggestions);
     }
 
     private void Changed(Guid? id = null, string? message = null)
@@ -216,7 +217,7 @@ public sealed partial class AgentEngine : IAsyncDisposable
         var names = people.ToDictionary(person => person.Id, person => person.Name);
         var projection = TranscriptSpeechProjection.Build(recording, chunks, raw);
         var visible = speech.Visible(projection.Visible);
-        var labels = GetMeetingPageLabels(recording, chunks, visible, projection.Visible);
+        var labels = GetMeetingPageLabels(recording, chunks, visible, projection.Visible, includeSuggestions: true);
         var speakerNumbers = TranscriptSpeechProjection.NumberUnclusteredSpeakers(projection.All);
         Utterance NumberSpeaker(Utterance line)
         {

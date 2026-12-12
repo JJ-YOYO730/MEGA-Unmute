@@ -82,6 +82,9 @@ public sealed record Utterance(Guid Id, Guid RecordingId, Guid ChunkId, int Inde
     public bool MeetingPageSpeakerReliable { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public MeetingNameConfidence MeetingPageConfidence { get; init; }
+    // Transient display evidence, never a persisted identity or minutes input.
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal MeetingPageSuggestion? MeetingPageSuggestion { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public Contracts.VoiceDecisionEvidence? VoiceEvidence { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]

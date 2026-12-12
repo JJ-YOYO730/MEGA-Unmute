@@ -52,6 +52,7 @@ public partial class RecordingDetailView
         if (PageSpeakerName(line) is { } pageName) return pageName;
         if (line.PersonId is { } person)
             return document.PersonNames.GetValueOrDefault(person) is { } name ? person == selfId ? $"我（{name}）" : name : "人物已删除";
+        if (line.MeetingPageSuggestion is { } candidate) return candidate.DisplayName;
         return line.MeetingSpeakerNumber is { } number ? $"说话人 {number}" : "未知说话人";
     }
 

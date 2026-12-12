@@ -42,6 +42,8 @@ public static class ExportService
                     PersonId = VisiblePerson(line), line.IdentitySource, line.IsLocked,
                     line.IsOverlapping, line.TimingWarning, MeetingPageSpeakerName = Observed(line),
                     MeetingPageSpeakerSource = Observed(line) is null ? null : line.MeetingPageSpeakerSource,
+                    MeetingPageSuggestion = line.MeetingPageSuggestion is { } candidate && line.PersonId is null && Observed(line) is null
+                        ? new { candidate.Name, candidate.Source, candidate.Kind, candidate.Status } : null,
                     DingTalkSpeakerName = Observed(line) == line.DingTalkSpeakerName ? line.DingTalkSpeakerName : null
                 })
             };
@@ -54,11 +56,13 @@ public static class ExportService
         foreach (var u in document.Utterances.OrderBy(u => u.StartMs ?? long.MaxValue).ThenBy(u => u.Index))
         {
             var observed = Observed(u);
-            var speaker = observed ?? (u.PersonId is { } id && document.PersonNames.TryGetValue(id, out var name)
+            var suggestion = observed is null && u.PersonId is null ? u.MeetingPageSuggestion : null;
+            var speaker = observed ?? suggestion?.DisplayName ?? (u.PersonId is { } id && document.PersonNames.TryGetValue(id, out var name)
                 ? name : "未知说话人");
             var identity = u.IdentitySource switch
             {
                 _ when observed is not null => u.MeetingPageSpeakerSource ?? DingTalkSpeakerAlignment.SourceName,
+                _ when suggestion is not null => $"{suggestion.Source}·{suggestion.Status}",
                 IdentitySource.GroupInherited => "重叠·同组继承",
                 _ when u.VoiceRecheckPending => "待补算",
                 _ when u.IsOverlapping && u.PrincipalSpeakerRanges is { Count: > 0 } && u.PersonId.HasValue => "重叠发言·主讲",

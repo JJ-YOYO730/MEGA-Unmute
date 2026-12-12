@@ -23,7 +23,7 @@ public sealed partial class AgentEngine
             var chunks = store.GetChunks(recordingId);
             var projection = TranscriptSpeechProjection.Build(recording, chunks, raw);
             var visible = new TranscriptSpeechFilter(exclusions).Visible(projection.Visible);
-            count = GetMeetingPageLabels(recording, chunks, visible, projection.Visible).Count;
+            count = GetMeetingPageLabels(recording, chunks, visible, projection.Visible, includeSuggestions: true).Count;
             if (recording.Capture is null) return 0;
             if (voice is IMeetingPageVoiceEnrollment enrollment)
                 await enrollment.RevokeMeetingPageSamplesAsync(recordingId, ct).ConfigureAwait(false);

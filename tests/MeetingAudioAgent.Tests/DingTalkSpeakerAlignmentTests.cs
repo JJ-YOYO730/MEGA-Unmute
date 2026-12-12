@@ -10,7 +10,7 @@ using MeetingAudioAgent.Core.Storage;
 
 namespace MeetingAudioAgent.Tests;
 
-public sealed class DingTalkSpeakerAlignmentTests
+public sealed partial class DingTalkSpeakerAlignmentTests
 {
     private const string DisplayName = "现场测试者";
 
