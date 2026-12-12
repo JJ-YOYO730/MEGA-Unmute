@@ -17,6 +17,11 @@ dist/
 **/*.db
 **/*.db-*
 **/*.sqlite*
+# Keep only the pinned NuGet notices even though both package names contain .Sqlite.
+!assets/licenses/Microsoft.Data.Sqlite-*/
+!assets/licenses/Microsoft.Data.Sqlite.Core-*/
+!assets/licenses/Microsoft.Data.Sqlite-*/microsoft.data.sqlite.nuspec
+!assets/licenses/Microsoft.Data.Sqlite.Core-*/microsoft.data.sqlite.core.nuspec
 **/*.exe
 **/*.dll
 **/*.pdb

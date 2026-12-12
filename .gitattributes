@@ -12,6 +12,8 @@
 *.mp3 binary
 # Approved prompt/template hashes cover their original bytes, including CRLF.
 assets/minutes/* -text whitespace=cr-at-eol
+# Carry the upstream NuGet notices without changing their checksums.
+assets/licenses/Microsoft.Data.Sqlite*/*.nuspec -text whitespace=cr-at-eol
 # These files must match the corresponding FFmpeg source-kit records byte for byte.
 assets/licenses/FFmpeg-LGPL-2.1.txt text eol=lf
 assets/licenses/FFmpeg-LICENSE.md text eol=lf

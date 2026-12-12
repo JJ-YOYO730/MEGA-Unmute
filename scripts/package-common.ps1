@@ -196,6 +196,15 @@ function Assert-PackageContent([string]$Directory) {
     }
     $packageVersions = @(Get-Content -LiteralPath (Join-Path $Directory 'package-versions.json') -Raw -Encoding UTF8 | ConvertFrom-Json)
     if ($packageVersions.Count -eq 0) { throw 'NuGet package version metadata is empty.' }
+    foreach ($id in 'Microsoft.Data.Sqlite', 'Microsoft.Data.Sqlite.Core') {
+        $pinned = @($packageVersions | Where-Object { $_.StartsWith($id + '/', [StringComparison]::Ordinal) })
+        if ($pinned.Count -ne 1) { throw "Missing or ambiguous NuGet version for $id" }
+        $version = $pinned[0].Split('/')[1]
+        $notice = "licenses/$id-$version/$($id.ToLowerInvariant()).nuspec"
+        if (-not ($files | Where-Object { $_.path -ceq $notice -and $_.bytes -gt 0 })) {
+            throw "Required NuGet notice missing: $notice"
+        }
+    }
     $model = $files | Where-Object { $_.path -eq 'assets/models/3dspeaker_speech_campplus_sv_zh-cn_16k-common.onnx' }
     if ($model.sha256 -ne 'f682b514c05d947ee3fa91cd6ec6c5c7543479a128373fa29b1faedccd21fd11') { throw 'CAM++ model SHA-256 mismatch.' }
     $modelPin = Get-Content -LiteralPath (Join-Path $Directory 'assets/models/model-manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
