@@ -221,7 +221,11 @@ public partial class MainWindow
                 web.Push("voice-samples", new
                 {
                     id = person.Id,
-                    samples = samples.Select(row => new { row.Model.Id, row.Source, when = PersonTime(row.CreatedAt, zone), row.ModelVersion, row.Provenance, row.Model.IsPaused, row.Model.ReviewReason, row.Model.ReviewHistory, compatible = _services.Voice.IsCompatibleReference(row.Model) }),
+                    learningPaused = person.PageLearningPaused,
+                    canLearn = _services.Voice is IMeetingPageVoiceEnrollment,
+                    samples = samples.Select(row => new { row.Model.Id, row.Model.IsMeetingCandidate,
+                        automatic = row.Model.FromAutomaticMeetingPage, verified = row.Model.LearningProof?.VerifiedBy.HasValue == true,
+                        supplement = row.Model.LearningProof?.IsSupplement == true, row.Source, when = PersonTime(row.CreatedAt, zone), row.ModelVersion, row.Provenance, row.Model.IsPaused, row.Model.ReviewReason, row.Model.ReviewHistory, compatible = _services.Voice.IsCompatibleReference(row.Model) }),
                     playing = Persons.PlayingSampleId
                 });
                 samplesPublished = true;
@@ -380,6 +384,27 @@ public partial class MainWindow
             value.ValueKind == JsonValueKind.String ? value.GetString() : null;
 
         if (!PersonsWebHost.IsVisible) return null;
+        if (method == "reset-learning-preview" && _services.Voice is IMeetingPageVoiceEnrollment preview)
+        {
+            if (_services.IsReviewOnly) throw new InvalidOperationException("离线预览中不能重置模拟。");
+            var name = Arg("name");
+            if (string.IsNullOrWhiteSpace(name) && Arg("scope") != "all")
+                throw new InvalidOperationException("请先选择要重置的模拟记录。");
+            await preview.ResetMeetingPagePreviewAsync(name);
+            return true;
+        }
+        if (method == "learning-log" && _services.Voice is IMeetingPageVoiceEnrollment reader)
+        {
+            var events = await reader.LearningEventsAsync();
+            var zone = MeetingTime.GetTimeZone(_services.Settings.MeetingsTimeZoneId);
+            var titles = ViewModel.Recordings.ToDictionary(row => row.Id, row => row.Name);
+            return events.Select(item => new
+            {
+                when = PersonTime(item.Time, zone), item.Name, item.Platform, item.Result, item.Preview,
+                meeting = titles.GetValueOrDefault(item.RecordingId) ?? "来源录音不可用",
+                item.PairScore, item.ReferenceScore, item.Margin
+            }).ToArray();
+        }
         if (method.StartsWith("voice-tidy", StringComparison.Ordinal)) return await HandleVoiceTidyAsync(method, args);
         var requested = Guid.TryParse(Arg("id"), out var id) ? id : (Guid?)null;
         if (method == "memory-more" && MatchesCurrentPerson() && _webRelationship is { } relationship)
@@ -539,6 +564,11 @@ public partial class MainWindow
                 case "rename" when MatchesCurrentPerson() && person is not null:
                     if (PromptPersonName("修改姓名", person.Name) is not { } newName) return null;
                     await Persons.RenamePersonRecordAsync(person.Id, newName);
+                    break;
+                case "pause-learning" or "resume-learning" when MatchesCurrentPerson() && person is not null
+                    && _services.Voice is IMeetingPageVoiceEnrollment learning:
+                    await learning.PauseLearningAsync(person.Id, method == "pause-learning");
+                    await Persons.ReloadAsync();
                     break;
                 case "save-aliases" when MatchesCurrentPerson() && person is not null:
                     if (!args.TryGetProperty("aliases", out var aliases) || aliases.ValueKind != JsonValueKind.Array)

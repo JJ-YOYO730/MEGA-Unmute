@@ -105,7 +105,11 @@ public sealed partial class SqliteRepository(AppPaths paths)
                 cmd.CommandText = """
                     INSERT INTO recordings(id,hash,config,payload) VALUES($id,$hash,$config,$payload)
                     ON CONFLICT(id) DO UPDATE SET hash=excluded.hash,config=excluded.config,
-                        payload=json_patch(excluded.payload,json_object('CreatedAt',json_extract(recordings.payload,'$.CreatedAt')))
+                        payload=json_patch(
+                            CASE WHEN json_extract(recordings.payload,'$.Capture.MeetingPageSpeakerLabelsRevoked')=1
+                                 THEN json_set(excluded.payload,'$.Capture.MeetingPageSpeakerLabelsRevoked',json('true'))
+                                 ELSE excluded.payload END,
+                            json_object('CreatedAt',json_extract(recordings.payload,'$.CreatedAt')))
                     RETURNING json_quote(json_extract(payload,'$.CreatedAt'))
                     """;
                 cmd.Parameters.AddWithValue("$id", recording.Id.ToString());
@@ -135,7 +139,9 @@ public sealed partial class SqliteRepository(AppPaths paths)
     private void Write<T>(string sql, T item, params (string, object)[] parameters) { lock (gate) { using var c = Open(); using var cmd = c.CreateCommand(); cmd.CommandText = sql; cmd.Parameters.AddWithValue("$payload", JsonSerializer.Serialize(item)); foreach (var (name, value) in parameters) cmd.Parameters.AddWithValue(name, value); cmd.ExecuteNonQuery(); } }
     public IReadOnlyList<Recording> GetRecordings() => Read<Recording>("recordings");
     /// <summary>Read an ordered transcript snapshot without changing any ASR state.</summary>
-    public IReadOnlyList<RecordingTranscriptSnapshot> GetRecordingTranscriptSnapshots()
+    public IReadOnlyList<RecordingTranscriptSnapshot> GetRecordingTranscriptSnapshots() => GetRecordingTranscriptSnapshots(null);
+
+    internal IReadOnlyList<RecordingTranscriptSnapshot> GetRecordingTranscriptSnapshots(Guid? recordingId)
     {
         using var c = Open(); using var tx = c.BeginTransaction(deferred: true);
         IReadOnlyList<T> Rows<T>(string table)
@@ -143,6 +149,11 @@ public sealed partial class SqliteRepository(AppPaths paths)
             using var cmd = c.CreateCommand(); cmd.Transaction = tx;
             var recordingKey = table == "recordings" ? "id" : "recording_id";
             cmd.CommandText = $"SELECT payload FROM {table} WHERE {recordingKey} NOT IN (SELECT recording_id FROM recording_exclusions)";
+            if (recordingId.HasValue)
+            {
+                cmd.CommandText += $" AND {recordingKey}=$id";
+                cmd.Parameters.AddWithValue("$id", recordingId.Value.ToString());
+            }
             using var reader = cmd.ExecuteReader(); var result = new List<T>();
             while (reader.Read()) result.Add(JsonSerializer.Deserialize<T>(reader.GetString(0))!);
             return result;
@@ -156,9 +167,15 @@ public sealed partial class SqliteRepository(AppPaths paths)
         using (var sourceCommand = c.CreateCommand())
         {
             sourceCommand.Transaction = tx; sourceCommand.CommandText = "SELECT recording_id,payload FROM sources WHERE recording_id NOT IN (SELECT recording_id FROM recording_exclusions)";
+            if (recordingId.HasValue)
+            {
+                sourceCommand.CommandText += " AND recording_id=$id";
+                sourceCommand.Parameters.AddWithValue("$id", recordingId.Value.ToString());
+            }
             using var reader = sourceCommand.ExecuteReader();
             while (reader.Read()) sources.Add((Guid.Parse(reader.GetString(0)), JsonSerializer.Deserialize<SourceVersion>(reader.GetString(1))!));
         }
+        var byRecording = sources.ToLookup(item => item.RecordingId, item => item.Source);
         var result = recordings.Select(recording =>
         {
             var orderedChunks = chunksByRecording[recording.Id].OrderBy(chunk => chunk.Index).ToArray();
@@ -166,8 +183,12 @@ public sealed partial class SqliteRepository(AppPaths paths)
             var projection = TranscriptSpeechProjection.Build(recording, orderedChunks, utterancesByRecording[recording.Id].ToArray());
             var orderedLines = filter.Visible(projection.Visible);
             return new RecordingTranscriptSnapshot(recording, orderedChunks, orderedLines,
-                sources.Where(source => source.RecordingId == recording.Id).Select(source => source.Source).ToArray())
-            { SpeakerExclusionVersion = filter.Version };
+                byRecording[recording.Id].ToArray())
+            {
+                SpeakerExclusionVersion = filter.Version,
+                MeetingPageAttributionTimeline = recording.Capture?.DingTalkSpeakerSamples is { Count: > 0 }
+                    ? projection.Visible : null
+            };
         }).ToArray();
         tx.Commit(); return result;
     }
@@ -222,7 +243,12 @@ public sealed partial class SqliteRepository(AppPaths paths)
             using (var cmd = c.CreateCommand())
             {
                 cmd.Transaction = tx;
-                cmd.CommandText = "UPDATE recordings SET payload=$j WHERE id=$id";
+                cmd.CommandText = """
+                    UPDATE recordings SET payload=CASE
+                        WHEN json_extract(payload,'$.Capture.MeetingPageSpeakerLabelsRevoked')=1
+                        THEN json_set($j,'$.Capture.MeetingPageSpeakerLabelsRevoked',json('true'))
+                        ELSE $j END WHERE id=$id
+                    """;
                 cmd.Parameters.AddWithValue("$id", recording.Id.ToString());
                 var state = chunks.All(chunk => chunk.State == ChunkState.Completed) ? RecordingState.Completed : RecordingState.Transcribing;
                 cmd.Parameters.AddWithValue("$j", JsonSerializer.Serialize(recording with

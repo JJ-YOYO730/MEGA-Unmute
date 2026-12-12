@@ -3,7 +3,7 @@ using MeetingAudioAgent.Core.Domain;
 namespace MeetingAudioAgent.Core.Audio;
 
 /// <summary>Marks long, verified quiet intervals on a lane's original sample clock.</summary>
-internal sealed class AudioNonSpeechAnalyzer
+internal sealed class AudioNonSpeechAnalyzer(bool collectDingTalkQuiet = false)
 {
     private const int SampleRate = 16_000;
     private const int FrameSamples = SampleRate / 5;
@@ -13,6 +13,10 @@ internal sealed class AudioNonSpeechAnalyzer
     private long position;
     private long runStart;
     private NoiseSignature? run;
+    private long? shortQuietStart;
+    private List<AudioNonSpeechRange>? shortQuietRanges;
+
+    internal IReadOnlyList<AudioNonSpeechRange> DingTalkQuietRanges => shortQuietRanges ?? [];
 
     internal void Observe(ReadOnlySpan<short> samples)
     {
@@ -21,6 +25,13 @@ internal sealed class AudioNonSpeechAnalyzer
         {
             var frame = samples.Slice(offset, Math.Min(FrameSamples, samples.Length - offset));
             var next = Classify(frame);
+            if (collectDingTalkQuiet)
+            {
+                if (next?.Kind == AudioNonSpeechKind.NearSilence)
+                    shortQuietStart ??= position;
+                else
+                    FinishShortQuiet(endOfAudio: false);
+            }
             if (run is { } previous && (next is null || !previous.SameBackground(next.Value)))
                 FinishRun(endOfAudio: false);
             if (run is null && next is { } signature)
@@ -35,7 +46,20 @@ internal sealed class AudioNonSpeechAnalyzer
     internal IReadOnlyList<AudioNonSpeechRange> Finish()
     {
         FinishRun(endOfAudio: true);
+        FinishShortQuiet(endOfAudio: true);
         return ranges;
+    }
+
+    private void FinishShortQuiet(bool endOfAudio)
+    {
+        if (shortQuietStart is not { } begin) return;
+        shortQuietStart = null;
+        const int guard = SampleRate / 20;
+        if (position - begin < 2 * FrameSamples) return;
+        var start = begin == 0 ? 0 : begin + guard;
+        var end = endOfAudio ? position : position - guard;
+        (shortQuietRanges ??= []).Add(new((start * 1000 + SampleRate - 1) / SampleRate, end * 1000 / SampleRate,
+            AudioNonSpeechKind.NearSilence));
     }
 
     private void FinishRun(bool endOfAudio)

@@ -121,7 +121,7 @@ internal sealed class RecordingDeletionDialog : DangerConfirmationDialog
         if (rows.Count > 3) Details.Children.Add(new TextBlock { Text = $"另有 {rows.Count - 3} 项" });
 
         Details.Children.Add(Paragraph(permanent
-            ? "Unmute 将清除这条录音保存的音频、转写和纪要。"
+            ? "Unmute 将清除这条录音保存的音频、转写和纪要，并移除由它产生的未确认自动声纹。依赖本场验证的自动样本将停用。人工确认的声纹和外部手工修改的文件会保留。"
             : "录音、转写、纪要和待确认建议将移到「最近删除」。\n已确认的跟进会保留。", 12));
         if (!permanent && rows.Any(row => !row.Model.IsImported))
             Details.Children.Add(Paragraph("Unmute 采集的音频将移到 Windows 回收站。", 8));

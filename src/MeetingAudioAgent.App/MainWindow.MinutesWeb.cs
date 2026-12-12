@@ -300,7 +300,7 @@ public partial class MainWindow
             detail = failed ? meeting.Error : null,
             coverage = !meeting.IsComplete ? meeting.CoverageMessage : version?.Artifact.IsProvisional == true ? "分段稿 · 待核对"
                 : version?.IsPartial == true ? "部分转写纪要" : null,
-            archiveStatus = meeting.ArchiveError, notice = Minutes.ReaderNotice,
+            archiveStatus = Minutes.ReaderArchive.Warning, notice = Minutes.ReaderNotice,
             progress, writing, estimate,
             allowPartial = !meeting.IsComplete,
             versionCount = detail.Versions.Count,
@@ -313,7 +313,10 @@ public partial class MainWindow
             actions = new
             {
                 transcript = recording is not null, edit = Minutes.ReaderCanEdit, metadata = true, history = Minutes.ReaderHasHistory,
-                copy = version is not null, export = version is not null, archive = meeting.ArchiveDirectory is not null,
+                copy = version is not null, export = version is not null, archive = Minutes.ReaderArchive.Folder is not null,
+                refreshArchive = Minutes.CanRefreshArchive,
+                locateMinutes = Minutes.ReaderArchive.MinutesFile is not null,
+                locateTranscript = Minutes.ReaderArchive.TranscriptFile is not null,
                 regenerate = Minutes.ReaderCanGenerate && detail.CurrentVersion is not null,
                 generate = Minutes.ReaderCanGenerate && detail.CurrentVersion is null,
                 retry = Minutes.ReaderCanRetry,
@@ -584,7 +587,7 @@ public partial class MainWindow
                 await OpenParticipantTranscriptAsync(detail.Meeting.Id, participants[person]);
                 break;
             case "copy" or "exportHtml" or "exportText" or "openHtml" when Minutes.ReaderVersion is not null:
-            case "archive" or "generate" or "regenerate" or "retry" or "restoreVersion":
+            case "archive" or "locateMinutes" or "locateTranscript" or "refreshArchive" or "generate" or "regenerate" or "retry" or "restoreVersion":
                 if (action is "regenerate" or "retry") Minutes.CloseReaderHistory();
                 var before = Minutes.ReaderNotice;
                 await Minutes.RunReaderActionAsync(action, args.TryGetProperty("allowPartial", out var allow) && allow.ValueKind == JsonValueKind.True);

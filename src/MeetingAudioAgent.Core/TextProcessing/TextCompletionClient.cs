@@ -136,7 +136,11 @@ public sealed class TextCompletionClient : ITextCompletionClient, IDisposable
                     {
                         var throttle = ClassifyThrottle(received);
                         limiter.OnThrottle(throttle);
-                        if (throttle != TextThrottle.QuotaExhausted && attempt < retries)
+                        if (throttle == TextThrottle.QuotaExhausted)
+                            throw new GenerationFailureException("文字服务额度已用尽（HTTP 429）"
+                                + Net.ServiceQuota.ResetHint(received, response.Headers.RetryAfter)
+                                + "。额度恢复后请手动重试失败的整理任务。" + reason);
+                        if (attempt < retries)
                         {
                             var delay = response.Headers.RetryAfter?.Delta
                                 ?? (response.Headers.RetryAfter?.Date is { } date ? date - DateTimeOffset.UtcNow
@@ -183,14 +187,12 @@ public sealed class TextCompletionClient : ITextCompletionClient, IDisposable
             using var document = JsonDocument.Parse(response);
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object) return TextThrottle.Frequency;
+            if (Net.ServiceQuota.IsExhausted(root)) return TextThrottle.QuotaExhausted;
             var container = root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object ? error : root;
             if (!container.TryGetProperty("code", out var code) || code.ValueKind != JsonValueKind.String) return TextThrottle.Frequency;
             var value = code.GetString()!;
             if (value.Contains("Concurrent", StringComparison.OrdinalIgnoreCase) || value.Contains("Concurrency", StringComparison.OrdinalIgnoreCase))
                 return TextThrottle.Concurrency;
-            if (value.Contains("QuotaExceeded", StringComparison.OrdinalIgnoreCase) || value.Contains("TpdRateLimit", StringComparison.OrdinalIgnoreCase)
-                || value is "SetLimitExceeded" or "insufficient_quota")
-                return TextThrottle.QuotaExhausted;
         }
         catch (JsonException) { }
         return TextThrottle.Frequency;

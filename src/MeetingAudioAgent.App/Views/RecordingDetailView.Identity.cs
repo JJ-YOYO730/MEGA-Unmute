@@ -12,9 +12,44 @@ namespace MeetingAudioAgent.App.Views;
 public partial class RecordingDetailView
 {
     private bool _resolvingVoiceCandidate;
+    private bool _revokingPageSpeakerLabels;
+
+    private static string? PageSpeakerName(Utterance line) => line.MeetingPageSpeakerName ?? line.DingTalkSpeakerName;
+
+    private void UpdateRevokePageSpeakerLabels()
+    {
+        RevokePageSpeakerLabelsButton.Visibility = _vm?.IsReviewOnly == false && _document?.HasMeetingPageAttribution == true
+            ? Visibility.Visible : Visibility.Collapsed;
+        RevokePageSpeakerLabelsButton.IsEnabled = !_revokingPageSpeakerLabels;
+    }
+
+    private async void RevokePageSpeakerLabels_Click(object sender, RoutedEventArgs e) => await _run(RevokePageSpeakerLabelsAsync);
+
+    private async Task RevokePageSpeakerLabelsAsync()
+    {
+        if (_revokingPageSpeakerLabels || _vm.IsReviewOnly || _document is not { HasMeetingPageAttribution: true } document) return;
+        var recordingId = document.Recording.Id;
+        var navigation = _navigationRevision;
+        CaptureDraft();
+        _revokingPageSpeakerLabels = true;
+        UpdateRevokePageSpeakerLabels();
+        try
+        {
+            var count = await _vm.Engine.RevokeMeetingPageSpeakerLabelsAsync(recordingId);
+            await RefreshTranscriptAsync(recordingId);
+            if (_navigationRevision == navigation && _document?.Recording.Id == recordingId)
+                UiFeedback.Show(Notice, count > 0 ? $"已撤销本场 {count} 句会议页面自动标注。" : "已撤销本场会议页面自动标注。", StatusTone.Success);
+        }
+        finally
+        {
+            _revokingPageSpeakerLabels = false;
+            UpdateRevokePageSpeakerLabels();
+        }
+    }
 
     private static string TranscriptSpeakerName(TranscriptDocument document, Utterance line, Guid? selfId)
     {
+        if (PageSpeakerName(line) is { } pageName) return pageName;
         if (line.PersonId is { } person)
             return document.PersonNames.GetValueOrDefault(person) is { } name ? person == selfId ? $"我（{name}）" : name : "人物已删除";
         return line.MeetingSpeakerNumber is { } number ? $"说话人 {number}" : "未知说话人";
@@ -23,7 +58,7 @@ public partial class RecordingDetailView
     private async void ResolveVoiceCandidate_Click(object sender, RoutedEventArgs e)
     {
         if (_resolvingVoiceCandidate || _document is not { } document ||
-            sender is not Button { DataContext: UtteranceRow row, Tag: string answer } ||
+            sender is not Button { DataContext: UtteranceRow { HasVoiceCandidate: true } row, Tag: string answer } ||
             row.Model.AdvisoryPersonId is not { } person) return;
         e.Handled = true;
         _resolvingVoiceCandidate = true;
@@ -63,7 +98,8 @@ public partial class RecordingDetailView
             ? $"提到「{mention.KnownName}」" : $"「{mention.SpokenName}」可能指「{mention.KnownName}」"));
         PersonMentionsNotice.Visibility = mentions.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         if (_identitySource is not null && !HasSameIdentitySource(_identitySource)) ClearIdentityReview();
-        var eligible = line is not null && PersonIdentitySuggestions.IsUnnamed(line) && !line.IsOverlapping;
+        var eligible = line is not null && PageSpeakerName(line) is null
+            && PersonIdentitySuggestions.IsUnnamed(line) && !line.IsOverlapping;
         IdentityReviewPanel.Visibility = eligible || _identityReview is not null ? Visibility.Visible : Visibility.Collapsed;
         ReviewIdentityButton.IsEnabled = !_reviewingIdentity && !_assigningPerson && eligible;
         ReviewIdentityButton.Content = _identityReview is not null ? "重新核对" : "猜人";
@@ -88,7 +124,7 @@ public partial class RecordingDetailView
     private async Task ReviewIdentityAsync()
     {
         if (_reviewingIdentity || _document is not { } prior || Sentences.SelectedItem is not UtteranceRow selected
-            || !PersonIdentitySuggestions.IsUnnamed(selected.Model) || selected.Model.IsOverlapping) return;
+            || PageSpeakerName(selected.Model) is not null || !PersonIdentitySuggestions.IsUnnamed(selected.Model) || selected.Model.IsOverlapping) return;
         var includeHistory = ReviewIdentityHistory.IsChecked == true;
         var selectedId = selected.Model.Id;
         var recordingId = selected.Model.RecordingId;
@@ -155,7 +191,7 @@ public partial class RecordingDetailView
     {
         if (_identityReview != report || !candidate.CanSelect || !HasSameIdentitySource(document)
             || _document!.Utterances.FirstOrDefault(line => line.Id == report.UtteranceId) is not { } target
-            || !PersonIdentitySuggestions.IsUnnamed(target)
+            || PageSpeakerName(target) is not null || !PersonIdentitySuggestions.IsUnnamed(target)
             || PersonChoice.Items.Cast<PersonOption>().FirstOrDefault(person => person.Id == candidate.PersonId) is not { } option)
             throw new InvalidOperationException("身份建议已变化，请重新核对。");
         Sentences.UnselectAll();

@@ -5,19 +5,26 @@ public sealed record VoiceStatus(bool Available, string Message, string? ModelVe
 public sealed record PersonProfile(Guid Id, string Name, int SampleCount, string? ModelVersion)
 {
     public string? AliasText { get; init; }
+    public bool PageLearningPaused { get; init; }
 }
 public sealed record VoiceSampleInfo(Guid Id, Guid PersonId, Guid RecordingId, string AudioPath, IReadOnlyList<TimeRange> Ranges, string ModelVersion, string PreprocessingVersion, DateTimeOffset CreatedAt)
 {
     public const string SourceCorrectionReason = "来源归属已人工修正";
     public const string SourceCorrectionPending = "正在按人工纠正范围重建：";
+    public const string MeetingCandidateReason = "候选样本，等待另一场会议验证";
+    public bool IsMeetingCandidate => FromAutomaticMeetingPage && IsPaused && ReviewReason == MeetingCandidateReason;
+    public MeetingLearningProof? LearningProof { get; init; }
+    public const string MeetingPageRevokedReason = "本场会议页面标注已撤销";
     public bool PausedForSourceCorrection => IsPaused && (ReviewReason == SourceCorrectionReason ||
-        ReviewReason.StartsWith(SourceCorrectionPending, StringComparison.Ordinal));
+        ReviewReason.StartsWith(SourceCorrectionPending, StringComparison.Ordinal) ||
+        FromAutomaticMeetingPage && ReviewReason == MeetingPageRevokedReason);
     public IReadOnlyList<VoiceSampleComponent> Components { get; init; } = [];
     public bool IsPaused { get; init; }
     public string ReviewHistory { get; init; } = string.Empty;
     public string ReviewReason { get; init; } = string.Empty;
     public Guid? ChunkId { get; init; }
     public bool FromAssignment { get; init; }
+    public bool FromAutomaticMeetingPage { get; init; }
 }
 public sealed record VoiceMatchRequest(Guid RecordingId, Guid ChunkId, string WavPath, string SpeakerScopeKey, IReadOnlyList<TimeRange> Ranges)
 {
@@ -69,6 +76,7 @@ public sealed record PersonAssignmentResult(int AssignedCount, int SampleCount, 
 
 public sealed record VoiceScopeEmbedding(string SpeakerScopeKey, Guid ChunkId, float[]? Embedding)
 {
+    public Guid? RecordingId { get; init; }
     public Guid? ConfirmedPersonId { get; init; }
     public bool CanCluster { get; init; } = true;
     public bool ClusteringOnly { get; init; }
@@ -92,6 +100,37 @@ public interface IMeetingVoiceService
     /// <summary>Groups and identifies speakers using stored vectors and local profiles, with no audio reads.</summary>
     Task<IReadOnlyList<VoiceClusterMatch>> MatchCachedMeetingAsync(IReadOnlyList<VoiceScopeEmbedding> scopes,
         CancellationToken ct = default);
+}
+
+public sealed record MeetingLearningRequest(string Name, VoiceEnrollmentRequest Primary, VoiceEnrollmentRequest? Witness,
+    Guid? ExpectedPerson, DateTimeOffset Started, DateTimeOffset Ended, bool WriteEnabled)
+{
+    internal Func<bool>? StillEnabled { get; init; }
+    internal Action? ReportConflict { get; init; }
+}
+
+public sealed record MeetingLearningProof(string Platform, DateTimeOffset Started, DateTimeOffset Ended,
+    string[] SourceHashes, string[] ClipHashes, float PairScore, float? ReferenceScore, float? Margin,
+    Guid[] ReferenceSamples, Guid[] ReferenceRecordings, VoiceSampleComponent Primary, VoiceSampleComponent Witness)
+{
+    public Guid? VerifiedBy { get; init; }
+    public MeetingLearningProof? Verification { get; init; }
+    public bool IsSupplement => ReferenceSamples.Length > 0;
+}
+
+public sealed record MeetingLearningEvent(DateTimeOffset Time, Guid RecordingId, string Name, string Platform,
+    string Result, bool Preview, float? PairScore = null, float? ReferenceScore = null, float? Margin = null);
+
+public interface IMeetingPageVoiceEnrollment
+{
+    Task<bool> EvaluateMeetingPageAsync(MeetingLearningRequest request, CancellationToken ct);
+    Task<IReadOnlyList<MeetingLearningEvent>> LearningEventsAsync(CancellationToken ct = default);
+    Task PauseLearningAsync(Guid personId, bool paused, CancellationToken ct = default);
+    Task<int> RevokeMeetingPageSamplesAsync(Guid recordingId, CancellationToken ct);
+    Task<int> PurgeMeetingPageSamplesAsync(Guid recordingId, CancellationToken ct) =>
+        RevokeMeetingPageSamplesAsync(recordingId, ct);
+    Task ResetMeetingPagePreviewAsync(string? name, CancellationToken ct = default) =>
+        throw new NotSupportedException("此声纹服务不支持重置模拟。");
 }
 
 public interface IVoiceService

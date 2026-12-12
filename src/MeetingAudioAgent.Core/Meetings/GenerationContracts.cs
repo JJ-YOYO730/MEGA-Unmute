@@ -12,6 +12,12 @@ public sealed record MeetingLine(string Id, Guid UtteranceId, int ChunkIndex, in
     public string? RecognitionWarning { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? MeetingSpeakerNumber { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DingTalkSpeakerName { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MeetingPageSpeakerName { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MeetingPageSpeakerSource { get; init; }
 }
 
 public sealed record MeetingTranscript(Guid MeetingId, string RecordingName, DateTimeOffset? StartUtc,
@@ -24,6 +30,8 @@ public sealed record MeetingTranscript(Guid MeetingId, string RecordingName, Dat
     public string? SpeakerExclusionVersion { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public bool NoConversationDetected { get; init; }
+    [JsonIgnore]
+    public bool CanRefreshArchive => IsComplete && (Lines.Count > 0 || SpeakerExclusionVersion is not null);
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<MeetingPersonName>? PersonRoster { get; init; }
 }

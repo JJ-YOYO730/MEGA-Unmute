@@ -40,6 +40,10 @@
       <Button x:Name="PlayRecordingButton" Content="试听整场" Click="PlayRecording_Click" Margin="0,0,8,8" IsEnabled="False"/>
       <Button x:Name="StopAudioButton" Content="停止试听" Click="Stop_Click" Style="{DynamicResource Quiet}" Margin="0,0,16,8" IsEnabled="False"/>
       <Button x:Name="RematchButton" Content="重新识别人物" Click="Rematch_Click" Style="{DynamicResource Quiet}" Margin="0,0,24,8" IsEnabled="False" ToolTip="使用本机声音档案重新匹配；人工锁定的人物归属会保留"/>
+      <Button x:Name="RevokePageSpeakerLabelsButton" Content="撤销本场页面标注" Click="RevokePageSpeakerLabels_Click"
+              Style="{DynamicResource Quiet}" Margin="0,0,16,8" Visibility="Collapsed"
+              AutomationProperties.AutomationId="RevokePageSpeakerLabels"
+              ToolTip="撤销本场根据会议页面自动填写的姓名，暂停使用本场自动学习且未复核的声音样本。"/>
       <Button x:Name="RetranscribeButton" Content="重新转写…" Click="Retranscribe_Click" Style="{DynamicResource Quiet}" Margin="0,0,16,8"
               IsEnabled="False" ToolTipService.ShowOnDisabled="True"/>
       <StackPanel x:Name="StampTools" Orientation="Horizontal" Margin="0,0,16,8" Visibility="Collapsed">
@@ -51,7 +55,8 @@
       <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
         <TextBlock Text="导出格式" Style="{DynamicResource FieldLabel}" VerticalAlignment="Center" Margin="0,0,8,0"/>
         <ComboBox x:Name="ExportFormat" Width="115" SelectedIndex="0" AutomationProperties.Name="导出格式" Margin="0,0,8,0">
-          <ComboBoxItem Content="Markdown"/><ComboBoxItem Content="TXT"/><ComboBoxItem Content="SRT 字幕"/><ComboBoxItem Content="JSON"/>
+          <ComboBoxItem Content="Markdown"/><ComboBoxItem Content="TXT"/><ComboBoxItem Content="SRT 字幕"/><ComboBoxItem Content="JSON 分享" ToolTip="仅导出当前显示的文字，已修订的句子不含修订前原文。"/>
+          <ComboBoxItem Content="JSON 含原文" ToolTip="可见语句会同时保留修订前和修订后文字，请核对后再分享。"/>
         </ComboBox>
         <Button x:Name="ExportButton" Content="导出转写" Click="Export_Click" IsEnabled="False"/>
       </StackPanel>
@@ -126,7 +131,7 @@
                 </DataTemplate>
               </DataGridTemplateColumn.CellTemplate>
             </DataGridTemplateColumn>
-            <DataGridTextColumn Header="判断" Binding="{Binding Identity}" Width="76" ElementStyle="{StaticResource TranscriptCellText}"/>
+            <DataGridTextColumn Header="判断" Binding="{Binding IdentityDisplay}" Width="116" ElementStyle="{StaticResource TranscriptCellText}"/>
             <DataGridTemplateColumn Header="" Width="34" CanUserResize="False">
               <DataGridTemplateColumn.CellTemplate>
                 <DataTemplate>

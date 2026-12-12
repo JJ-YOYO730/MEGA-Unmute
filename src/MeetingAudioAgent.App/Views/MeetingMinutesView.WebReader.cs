@@ -98,7 +98,8 @@ public partial class MeetingMinutesView
             case "exportHtml": await ExportAsync(true); break;
             case "exportText": await ExportAsync(false); break;
             case "openHtml": await OpenHtmlAsync(); break;
-            case "archive": await OpenArchiveAsync(); break;
+            case "refreshArchive" when CanRefreshArchive: await RefreshArchiveAsync(); break;
+            case "archive" or "locateMinutes" or "locateTranscript": await OpenArchiveAsync(action); break;
         }
     }
 

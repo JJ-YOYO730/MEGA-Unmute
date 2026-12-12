@@ -27,10 +27,9 @@ public sealed partial class MeetingMinutesCoordinatorTests
 
         await h.Engine.RefreshExportsAsync(id);
 
-        var folder = Path.Combine(h.Settings.OutputDirectory, "原始转写", "2026-11-23至2026-11-29", "2026-11-23 00-03 架构接口评审");
-        Assert.Equal(folder, Path.GetDirectoryName(Assert.Single(Directory.GetFiles(h.Settings.OutputDirectory, "转写稿.json", SearchOption.AllDirectories))));
-        Assert.Equal(new[] { ".json", ".md", ".srt", ".txt" },
-            Directory.GetFiles(folder).Select(Path.GetExtension).Order(StringComparer.Ordinal).ToArray());
+        var folder = Path.Combine(h.Settings.OutputDirectory, "2026-11-23至2026-11-29", "2026-11-23 00-03 架构接口评审");
+        Assert.Equal(Path.Combine(folder, "2026-11-23_架构接口评审_转写稿.md"), TranscriptFile(h));
+        Assert.Equal(".md", Path.GetExtension(Assert.Single(Directory.GetFiles(folder))));
         Assert.Single(Directory.GetDirectories(h.Settings.OutputDirectory));
     }
 
@@ -41,7 +40,7 @@ public sealed partial class MeetingMinutesCoordinatorTests
         var first = h.Seed(RecordingState.Completed, name: "20261117_103400_Meeting_腾讯会议.mp3");
         var second = h.Seed(RecordingState.Completed, name: "20261117_103425_Meeting_腾讯会议.mp3");
         var time = new DateTimeOffset(2026, 11, 17, 10, 34, 0, TimeSpan.FromHours(8));
-        var week = Path.Combine(h.Settings.OutputDirectory, "原始转写", "2026-11-16至2026-11-22");
+        var week = Path.Combine(h.Settings.OutputDirectory, "2026-11-16至2026-11-22");
         var unrelated = Path.Combine(week, "2026-11-17 10-34 接口评审");
         // The metadata changes schedule an export, so the unrelated folder must already own this name.
         Directory.CreateDirectory(unrelated);
@@ -53,22 +52,22 @@ public sealed partial class MeetingMinutesCoordinatorTests
         await h.Minutes.SetMeetingMetadataAsync(second, "接口评审", time.AddSeconds(25), null);
         await h.Engine.RefreshExportsAsync(first);
         await h.Engine.RefreshExportsAsync(second);
-        var originalPaths = Directory.GetFiles(week, "转写稿.json", SearchOption.AllDirectories).Order(StringComparer.Ordinal).ToArray();
+        var originalPaths = Directory.GetFiles(week, "*_转写稿.md", SearchOption.AllDirectories).Order(StringComparer.Ordinal).ToArray();
         Assert.Equal(2, originalPaths.Length);
         await h.Minutes.SetMeetingMetadataAsync(first, "改过会议标题", time, null);
         await h.Engine.RefreshExportsAsync(first);
 
-        var updated = Directory.GetFiles(week, "转写稿.json", SearchOption.AllDirectories);
+        var updated = Directory.GetFiles(week, "*_转写稿.md", SearchOption.AllDirectories);
         Assert.Equal(2, updated.Length);
         Assert.Single(originalPaths.Intersect(updated));
-        Assert.Contains(Path.Combine(week, "2026-11-17 10-34 改过会议标题", "转写稿.json"), updated);
+        Assert.Contains(Path.Combine(week, "2026-11-17 10-34 改过会议标题", "2026-11-17_改过会议标题_转写稿.md"), updated);
         Assert.Equal(new[] { note }, Directory.GetFiles(unrelated));
         Assert.Equal("保留", await File.ReadAllTextAsync(note));
         Assert.Equal(3, Directory.GetDirectories(week).Length);
     }
 
     [Fact]
-    public async Task Automatic_transcripts_reuse_a_migrated_folder_matched_by_the_full_recording_id()
+    public async Task Automatic_transcripts_keep_legacy_marker_and_response_separate_and_record_the_full_id()
     {
         await using var h = new Host();
         var id = h.Seed(RecordingState.Completed, name: "20261117_103400_Meeting_腾讯会议.mp3");
@@ -84,7 +83,12 @@ public sealed partial class MeetingMinutesCoordinatorTests
 
         using var document = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(folder, "转写稿.json")));
         Assert.Equal(id, document.RootElement.GetProperty("Recording").GetProperty("Id").GetGuid());
-        Assert.True(File.Exists(Path.Combine(folder, "转写稿.txt")));
+        Assert.False(File.Exists(Path.Combine(folder, "转写稿.txt")));
+        var current = TranscriptFile(h);
+        Assert.EndsWith("2026-11-17_腾讯会议_转写稿.md", current);
+        Assert.NotEqual(folder, Path.GetDirectoryName(current));
+        var index = JsonNode.Parse(File.ReadAllText(Path.Combine(h.Paths.DataRoot, "transcript-export-index.json")))!.AsArray();
+        Assert.Equal(id, index.Single()!["RecordingId"]!.GetValue<Guid>());
         Assert.Equal("原始导出", await File.ReadAllTextAsync(attachment));
         Assert.Single(Directory.GetFiles(h.Settings.OutputDirectory, "转写稿.json", SearchOption.AllDirectories));
     }
@@ -106,9 +110,9 @@ public sealed partial class MeetingMinutesCoordinatorTests
 
         await h.Engine.RefreshExportsAsync(id);
 
-        var expected = Path.Combine(capture.ResultsDirectory, "原始转写", "2026-11-16至2026-11-22", "2026-11-17 10-34 飞书会议", "转写稿.json");
-        Assert.Equal(expected, Assert.Single(Directory.GetFiles(capture.ResultsDirectory, "转写稿.json", SearchOption.AllDirectories)));
-        Assert.False(Directory.Exists(Path.Combine(defaultRoot, "原始转写")));
+        var expected = Path.Combine(capture.ResultsDirectory, "2026-11-16至2026-11-22", "2026-11-17 10-34 飞书会议", "2026-11-17_飞书会议_转写稿.md");
+        Assert.Equal(expected, Assert.Single(Directory.GetFiles(capture.ResultsDirectory, "*_转写稿.md", SearchOption.AllDirectories)));
+        Assert.False(Directory.Exists(defaultRoot) && Directory.EnumerateFiles(defaultRoot, "*.md", SearchOption.AllDirectories).Any());
     }
 
     [Fact]
@@ -295,7 +299,7 @@ public sealed partial class MeetingMinutesCoordinatorTests
         var version = await StoreLegacyMinutes(h, id, savedTitle, "接口配置评审");
         await h.Engine.RefreshExportsAsync(id);
         var exportRoot = h.Store.GetRecording(id).Capture!.ResultsDirectory;
-        var originalExport = Assert.Single(Directory.GetFiles(exportRoot, "转写稿.json", SearchOption.AllDirectories));
+        var originalExport = Assert.Single(Directory.GetFiles(exportRoot, "*_转写稿.md", SearchOption.AllDirectories));
         await h.Restart();
 
         var detail = await h.Minutes.GetMeetingAsync(id);
@@ -305,7 +309,7 @@ public sealed partial class MeetingMinutesCoordinatorTests
         Assert.False(detail.Meeting.HasExplicitTitle);
         Assert.Null(MeetingTitles.GenericLabel("企业微信-接口配置评审"));
         var newFolder = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(originalExport)!)!, "2026-11-20 14-01 接口配置评审");
-        await Until(() => Task.FromResult(File.Exists(Path.Combine(newFolder, "转写稿.json")) && !File.Exists(originalExport)));
+        await Until(() => Task.FromResult(File.Exists(Path.Combine(newFolder, "2026-11-20_接口配置评审_转写稿.md")) && !File.Exists(originalExport)));
 
         await h.Minutes.UndoTitleBackfillAsync(id);
         var restored = (await h.Minutes.GetMeetingAsync(id)).Meeting;
@@ -469,7 +473,8 @@ public sealed partial class MeetingMinutesCoordinatorTests
         var archived = await h.Minutes.GetMeetingAsync(id);
         var original = archived.CurrentVersion!;
         var html = archived.Meeting.ArchiveTargetPath!;
-        var text = Assert.Single(Directory.GetFiles(archived.Meeting.ArchiveDirectory!, "*.txt", SearchOption.AllDirectories));
+        Assert.Empty(Directory.GetFiles(archived.Meeting.ArchiveDirectory!, "*.txt", SearchOption.AllDirectories));
+        var text = Path.ChangeExtension(html, ".txt");
         File.WriteAllText(text, "手动保留的内容");
         var brief = Assert.Single(await h.Minutes.GetMeetingSummariesAsync());
         Assert.Equal(original.Id, brief.CurrentVersionId);
@@ -511,31 +516,33 @@ public sealed partial class MeetingMinutesCoordinatorTests
         await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveTargetPath is not null);
         var detail = await h.Minutes.GetMeetingAsync(id);
         var html = detail.Meeting.ArchiveTargetPath!;
-        var txt = Assert.Single(Directory.GetFiles(detail.Meeting.ArchiveDirectory!, "*.txt", SearchOption.AllDirectories));
+        Assert.EndsWith("_会议纪要.html", html);
         var preview = await h.Minutes.WriteBrowserPreviewAsync(detail.CurrentVersion!);
         var unrelated = Path.Combine(Path.GetDirectoryName(preview)!, Guid.NewGuid().ToString("N") + ".html");
         File.WriteAllText(unrelated, "保留其他会议");
         await h.Engine.RefreshExportsAsync(id);
-        var transcript = Path.GetDirectoryName(Assert.Single(Directory.GetFiles(h.Settings.OutputDirectory,
-            "转写稿.json", SearchOption.AllDirectories)))!;
+        var markdown = TranscriptFile(h);
+        var transcript = Path.GetDirectoryName(markdown)!;
+        Assert.Equal(Path.GetDirectoryName(html), transcript);
         var userFile = Path.Combine(transcript, "notes.txt");
         if (userEdited)
         {
             File.WriteAllText(userFile, "自己的笔记");
-            File.WriteAllText(txt, "手工修改归档");
+            File.WriteAllText(html, "手工修改归档");
         }
         await h.Engine.DeleteRecordingsAsync([id], recycleImportedAudio: false);
         Assert.True(File.Exists(html));
         Assert.True(File.Exists(preview));
         await h.Engine.PermanentlyDeleteRecordingAsync(id);
-        Assert.False(File.Exists(html));
+        Assert.Equal(userEdited, File.Exists(html));
+        Assert.False(File.Exists(markdown));
         Assert.False(File.Exists(preview));
         Assert.Equal("保留其他会议", File.ReadAllText(unrelated));
         Assert.Equal(userEdited, Directory.Exists(transcript));
-        Assert.Equal(userEdited, File.Exists(txt));
+        Assert.False(File.Exists(Path.ChangeExtension(html, ".txt")));
         if (userEdited)
         {
-            Assert.Equal("手工修改归档", File.ReadAllText(txt));
+            Assert.Equal("手工修改归档", File.ReadAllText(html));
             Assert.Equal("自己的笔记", File.ReadAllText(userFile));
         }
         foreach (var index in new[] { "minutes-archive-index.json", "transcript-export-index.json" })
@@ -1142,29 +1149,30 @@ public sealed partial class MeetingMinutesCoordinatorTests
         await h.Minutes.QueueMeetingAsync(id);
         await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveDirectory is not null);
 
-        var root = Path.Combine(h.Settings.OutputDirectory, "会议纪要");
-        var original = Path.Combine(root, "TXT", "2026-11-23至2026-11-29", "20261123-0015_3s_座舱方案评审.txt");
+        var root = h.Settings.OutputDirectory;
+        var original = Path.Combine(root, "2026-11-23至2026-11-29", "2026-11-23 00-15 座舱方案评审", "2026-11-23_座舱方案评审_会议纪要.html");
         var detail = await h.Minutes.GetMeetingAsync(id);
         Assert.Equal(root, detail.Meeting.ArchiveDirectory);
         Assert.True(File.Exists(original));
         Assert.Equal(Path.GetFileNameWithoutExtension(original), h.Minutes.GetMinutesExportFileStem(detail, detail.CurrentVersion!));
-        Assert.False(Directory.Exists(Path.Combine(capture.ResultsDirectory, "会议纪要")));
+        Assert.False(Directory.Exists(capture.ResultsDirectory) &&
+            Directory.EnumerateFiles(capture.ResultsDirectory, "*.html", SearchOption.AllDirectories).Any());
 
         await h.Minutes.DisposeAsync();
         await h.Start(archiveMinutes: true);
         var movedStart = start.AddDays(-7).AddHours(1);
         await h.Minutes.SetMeetingMetadataAsync(id, "座舱接口评审", movedStart, movedStart.AddMinutes(60));
 
-        var moved = Path.Combine(root, "TXT", "2026-11-16至2026-11-22", "20261116-0115_3s_座舱接口评审.txt");
+        var moved = Path.Combine(root, "2026-11-16至2026-11-22", "2026-11-16 01-15 座舱接口评审", "2026-11-16_座舱接口评审_会议纪要.html");
         Assert.False(File.Exists(original));
         Assert.True(File.Exists(moved));
-        Assert.True(File.Exists(Path.Combine(root, "HTML", "2026-11-16至2026-11-22", "20261116-0115_3s_座舱接口评审.html")));
+        Assert.Single(Directory.GetFiles(root, "*_会议纪要.html", SearchOption.AllDirectories));
         Assert.Equal(1, h.Generator.MeetingRequests);
     }
 
     [Theory]
-    [InlineData("20261126_评审.wav", "20261126", "2026-11-23至2026-11-29")]
-    [InlineData("20261126_000000_评审.wav", "20261126-0000", "2026-11-23至2026-11-29")]
+    [InlineData("20261126_评审.wav", "2026-11-26", "2026-11-23至2026-11-29")]
+    [InlineData("20261126_000000_评审.wav", "2026-11-26 00-00", "2026-11-23至2026-11-29")]
     [InlineData("评审.wav", "日期未知", "日期未知")]
     [InlineData("20261126至20261127_评审.wav", "日期未知", "日期未知")]
     public async Task Minutes_archive_and_manual_export_share_the_start_time_precision(string filename, string stamp, string week)
@@ -1178,14 +1186,16 @@ public sealed partial class MeetingMinutesCoordinatorTests
         await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveTargetPath is not null);
         var detail = await h.Minutes.GetMeetingAsync(id);
 
-        var stem = stamp + "_3s_接口评审";
+        var stem = (stamp == "日期未知" ? "" : "2026-11-26_") + "接口评审_会议纪要";
+        var folder = Path.Combine(h.Settings.OutputDirectory, week, stamp + " 接口评审");
         Assert.Equal(stem, h.Minutes.GetMinutesExportFileStem(detail, detail.CurrentVersion!));
-        Assert.Equal(Path.Combine(h.Settings.OutputDirectory, "会议纪要", "HTML", week, stem + ".html"),
-            detail.Meeting.ArchiveTargetPath);
+        Assert.Equal(Path.Combine(folder, stem + ".html"), detail.Meeting.ArchiveTargetPath);
+        await h.Engine.RefreshExportsAsync(id);
+        Assert.Equal(folder, Path.GetDirectoryName(TranscriptFile(h)));
     }
 
     [Fact]
-    public async Task Minutes_archive_updates_when_the_end_time_supplies_a_new_duration()
+    public async Task Minutes_archive_retains_one_path_when_the_end_time_supplies_a_new_duration()
     {
         await using var h = new Host();
         var id = h.Seed(RecordingState.Completed, name: "20261126_112100_评审.wav");
@@ -1196,27 +1206,28 @@ public sealed partial class MeetingMinutesCoordinatorTests
         await h.Minutes.QueueMeetingAsync(id);
         await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveTargetPath is not null);
         var before = (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveTargetPath!;
-        Assert.Equal("20261126-1121_接口评审.html", Path.GetFileName(before));
+        Assert.Equal("2026-11-26_接口评审_会议纪要.html", Path.GetFileName(before));
 
         await h.Minutes.SetMeetingMetadataAsync(id, "接口评审", start, start.AddMinutes(26).AddSeconds(44));
         var detail = await h.Minutes.GetMeetingAsync(id);
-        Assert.Equal("20261126-1121_27m_接口评审.html", Path.GetFileName(detail.Meeting.ArchiveTargetPath));
-        Assert.False(File.Exists(before));
-        Assert.True(File.Exists(detail.Meeting.ArchiveTargetPath));
-        Assert.Equal("20261126-1121_27m_接口评审", h.Minutes.GetMinutesExportFileStem(detail, detail.CurrentVersion!));
+        Assert.Equal(before, detail.Meeting.ArchiveTargetPath);
+        Assert.Equal(start.AddMinutes(26).AddSeconds(44), detail.Meeting.EndUtc);
+        Assert.True(File.Exists(before));
+        Assert.Equal("2026-11-26_接口评审_会议纪要", h.Minutes.GetMinutesExportFileStem(detail, detail.CurrentVersion!));
 
         h.Store.SaveRecording(h.Store.GetRecording(id) with { DurationMs = 45_000 });
         h.Minutes.NotifySettingsChanged();
-        await Until(async () => Path.GetFileName((await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveTargetPath)
-            == "20261126-1121_45s_接口评审.html");
-        Assert.False(File.Exists(detail.Meeting.ArchiveTargetPath));
+        // Duration becomes visible on the source scan before the archive finishes reconciliation.
+        await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Meeting is { DurationMs: 45_000, ArchiveTargetPath: not null });
+        Assert.Equal(before, (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveTargetPath);
+        Assert.Single(Directory.GetFiles(h.Settings.OutputDirectory, "*_会议纪要.html", SearchOption.AllDirectories));
         Assert.Equal(1, h.Generator.MeetingRequests);
     }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Startup_renames_matching_weekly_minutes_from_the_previous_filename_format(bool olderTemplate)
+    public async Task Startup_copies_matching_weekly_minutes_from_the_previous_filename_format(bool olderTemplate)
     {
         await using var h = new Host();
         var id = h.Seed(RecordingState.Completed, name: "20261126_112100_评审.wav");
@@ -1243,14 +1254,13 @@ public sealed partial class MeetingMinutesCoordinatorTests
         await h.Start(archiveMinutes: true);
         await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveTargetPath is not null);
         var migrated = await h.Minutes.GetMeetingAsync(id);
-        var newHtml = Path.Combine(root, "HTML", week, "20261126-1121_3s_芯片选型.html");
-        var newText = Path.Combine(root, "TXT", week, "20261126-1121_3s_芯片选型.txt");
+        var newHtml = Path.Combine(h.Settings.OutputDirectory, week, "2026-11-26 11-21 芯片选型", "2026-11-26_芯片选型_会议纪要.html");
         Assert.Equal(newHtml, migrated.Meeting.ArchiveTargetPath);
         Assert.Equal(version.Id, migrated.CurrentVersion!.Id);
         Assert.Equal(htmlBytes, await File.ReadAllBytesAsync(newHtml));
-        Assert.Equal(textBytes, await File.ReadAllBytesAsync(newText));
-        Assert.False(File.Exists(html));
-        Assert.False(File.Exists(text));
+        Assert.False(File.Exists(Path.ChangeExtension(newHtml, ".txt")));
+        Assert.Equal(htmlBytes, await File.ReadAllBytesAsync(html));
+        Assert.Equal(textBytes, await File.ReadAllBytesAsync(text));
         Assert.Equal(1, h.Generator.MeetingRequests);
     }
 
@@ -1381,9 +1391,11 @@ public sealed partial class MeetingMinutesCoordinatorTests
 
         var after = await h.Minutes.GetMeetingAsync(meetingId);
         var displayed = after.CurrentVersion!;
-        var archiveText = Path.Combine(h.Settings.OutputDirectory, "会议纪要", "TXT");
-        await Until(() => Task.FromResult(Directory.Exists(archiveText) && Directory.EnumerateFiles(archiveText, "*.txt", SearchOption.AllDirectories)
-            .Any(file => File.ReadAllText(file).Contains("林工确认交付"))));
+        await Until(() => Task.FromResult(Directory.Exists(h.Settings.OutputDirectory)
+            && Directory.EnumerateFiles(h.Settings.OutputDirectory, "*_会议纪要.html", SearchOption.AllDirectories)
+                .Any(file => File.ReadAllText(file) == displayed.Artifact.Html)));
+        Assert.Contains("林工确认交付", ApprovedMinutesTemplate.CurrentPlainText(displayed.Artifact));
+        Assert.DoesNotContain("S01确认交付", ApprovedMinutesTemplate.CurrentPlainText(displayed.Artifact));
         Assert.Equal(savedVersion, displayed.Id);
         Assert.Contains("S01确认交付", new MeetingMinutesRepository(h.Paths).GetVersion(savedVersion)!.Artifact.PlainText);
         Assert.Contains("林工确认交付", Assert.Single((await h.Minutes.GetDayAsync(day)).Highlights).Text);
@@ -1490,6 +1502,7 @@ public sealed partial class MeetingMinutesCoordinatorTests
         public TaskCompletionSource? FinalHold;
         public TaskCompletionSource? DayHold;
         public bool FailNextDay;
+        public Func<MeetingTranscript, GenerationFailureException?>? FinalFailure;
         public readonly ConcurrentQueue<MeetingTranscript> Sources = new();
         public readonly ConcurrentQueue<IReadOnlyList<DayMeetingInput>> DayInputs = new();
         public async Task<MinutesArtifact> GenerateAsync(MeetingTranscript source, TextApiConfiguration configuration,
@@ -1501,6 +1514,7 @@ public sealed partial class MeetingMinutesCoordinatorTests
             {
                 var count = Interlocked.Increment(ref MeetingRequests);
                 if (FailFinalOnce && count == 1) throw new GenerationFailureException("fixture lost response", true);
+                if (FinalFailure?.Invoke(source) is { } failure) throw failure;
                 if (FinalHold is { } hold) await hold.Task;
                 return "saved artifact";
             }, ct);
@@ -1550,5 +1564,173 @@ public sealed partial class MeetingMinutesCoordinatorTests
         public Task MergePersonsAsync(Guid source, Guid target, CancellationToken ct = default) => throw new NotSupportedException();
         public Task DeletePersonAsync(Guid id, CancellationToken ct = default) => throw new NotSupportedException();
         public Task BackupAsync(string path, CancellationToken ct = default) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task Batch_minutes_retry_requires_the_reviewed_failure_and_reuses_saved_extraction()
+    {
+        await using var h = new Host();
+        var target = h.Seed(RecordingState.Completed);
+        var other = h.Seed(RecordingState.Completed);
+        await h.Start();
+        h.Generator.FinalFailure = _ => new("文字服务额度已用尽（HTTP 429）");
+        await h.Minutes.QueueMeetingAsync(target);
+        await h.Minutes.QueueMeetingAsync(other);
+        await Until(async () => (await h.Minutes.GetMeetingSummariesAsync()).Count(m => m.QuotaFailure) == 2);
+        var row = (await h.Minutes.GetMeetingAsync(target)).Meeting;
+        Assert.True(row.CanRetryFailedMinutes);
+        var accepted = new Dictionary<Guid, string> { [target] = row.ProcessingAttempt!, [other] = "stale" };
+        Assert.Equal(1, await h.Minutes.RetryFailedMinutesAsync(accepted));
+        await Until(async () => (await h.Minutes.GetMeetingAsync(target)).Meeting is { QuotaFailure: true } next
+            && next.ProcessingAttempt != row.ProcessingAttempt);
+        Assert.Equal(0, await h.Minutes.RetryFailedMinutesAsync(accepted));
+        h.Generator.FinalFailure = null;
+        accepted[target] = (await h.Minutes.GetMeetingAsync(target)).Meeting.ProcessingAttempt!;
+        Assert.Equal(1, await h.Minutes.RetryFailedMinutesAsync(accepted));
+        await Until(async () => (await h.Minutes.GetMeetingAsync(target)).Status == MinutesJobState.Completed);
+        Assert.Equal(0, await h.Minutes.RetryFailedMinutesAsync(accepted));
+        Assert.True((await h.Minutes.GetMeetingAsync(other)).Meeting.QuotaFailure);
+        Assert.Equal(4, h.Generator.MeetingRequests);
+        Assert.Equal(2, h.Generator.ExtractRequests);
+        Assert.Equal(0, h.Asr.Requests);
+    }
+
+    [Theory]
+    [InlineData("uncertain")]
+    [InlineData("partial")]
+    [InlineData("edit")]
+    [InlineData("model")]
+    public async Task Batch_minutes_retry_excludes_unsafe_or_outdated_inputs(string scenario)
+    {
+        await using var h = new Host();
+        var partial = scenario == "partial";
+        var id = h.Seed(partial ? RecordingState.Partial : RecordingState.Completed, threeChunks: partial);
+        await h.Start();
+        h.Generator.FinalFailure = _ => new("测试失败", uncertain: scenario == "uncertain");
+        await h.Minutes.QueueMeetingAsync(id, allowPartial: partial);
+        await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Status is MinutesJobState.Uncertain or MinutesJobState.Failed);
+        var original = (await h.Minutes.GetMeetingAsync(id)).Meeting;
+        Assert.Equal(scenario is "edit" or "model", original.CanRetryFailedMinutes);
+        Assert.False(original.QuotaFailure);
+        if (scenario == "edit") h.Store.UpdateUtteranceText(h.Store.GetUtterances(id)[0].Id, "用户后来更正的文字");
+        if (scenario == "model") h.Settings.TextApiModel = "different";
+        var accepted = new Dictionary<Guid, string> { [id] = original.ProcessingAttempt! };
+        Assert.Equal(0, await h.Minutes.RetryFailedMinutesAsync(accepted));
+        Assert.Equal(1, h.Generator.MeetingRequests);
+        Assert.Equal(0, h.Asr.Requests);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Hiding_minutes_reports_busy_or_edited_HTML_and_refresh_never_submits(bool edited)
+    {
+        await using var h = new Host();
+        var id = h.Seed(RecordingState.Completed, threeChunks: true);
+        var removed = h.Store.GetChunks(id).OrderBy(chunk => chunk.Index).First();
+        await h.Start(archiveMinutes: true);
+        await h.Minutes.QueueMeetingAsync(id);
+        await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveTargetPath is not null);
+        var html = (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveTargetPath!;
+        if (edited) File.AppendAllText(html, "手工保留的附注");
+        using (var hold = edited ? null : File.Open(html, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            await h.Engine.SetSpeakerExclusionAsync(id, $"chunk:{removed.Id:N}:0", true);
+            var hidden = await h.Minutes.GetMeetingAsync(id);
+            Assert.True(hidden.Meeting.HasHiddenMinutes);
+            Assert.Null(hidden.Meeting.ArchiveTargetPath);
+            Assert.Contains(edited ? "手工修改" : "解除文件占用", hidden.Meeting.ArchiveError);
+            Assert.True(File.Exists(html));
+        }
+        var files = await h.Minutes.RefreshArchiveFilesAsync(id);
+        Assert.Null(files.MinutesFile);
+        Assert.Equal(edited, File.Exists(html));
+        if (edited)
+        {
+            Assert.Contains(html, files.Warning);
+            Assert.EndsWith("手工保留的附注", File.ReadAllText(html));
+            await h.Minutes.DisposeAsync();
+            await h.Start(archiveMinutes: true);
+            await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveError?.Contains(html) == true);
+            File.Delete(html);
+            Assert.Null((await h.Minutes.RefreshArchiveFilesAsync(id)).Warning);
+        }
+        else Assert.Null(files.Warning);
+        Assert.Equal(1, h.Generator.MeetingRequests);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_prior_service_error_is_reviewable_but_never_retryable_under_new_settings(bool uncertain)
+    {
+        await using var h = new Host();
+        var id = h.Seed(RecordingState.Completed);
+        await h.Start();
+        h.Generator.FinalFailure = _ => new(
+            "HTTP 429 You have exceeded the weekly usage quota. Reset at 2026-12-14 00:00:00 +0800 CST. provider-detail",
+            uncertain: uncertain);
+        await h.Minutes.QueueMeetingAsync(id);
+        await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Status is MinutesJobState.Failed or MinutesJobState.Uncertain);
+        var original = (await h.Minutes.GetMeetingAsync(id)).Meeting;
+        Assert.Null(original.PreviousService);
+        var old = new Dictionary<Guid, string> { [id] = original.ProcessingAttempt! };
+        h.Settings.TextApiModel = "replacement";
+        h.Settings.TextApiBaseUrl = "https://current.invalid/v1";
+        var brief = Assert.Single(await h.Minutes.GetMeetingSummariesAsync());
+        var changed = (await h.Minutes.GetMeetingAsync(id)).Meeting;
+        var review = Assert.IsType<PreviousTextAttempt>(brief.PreviousService);
+        Assert.Equal(review, changed.PreviousService);
+        Assert.Contains("current.invalid", review.Destination);
+        Assert.Contains("replacement", review.Destination);
+        Assert.Equal(uncertain, review.Uncertain);
+        Assert.Equal(!uncertain, review.Quota);
+        Assert.Equal(uncertain ? null : (DateTimeOffset?)new DateTimeOffset(2026, 12, 14, 0, 0, 0, TimeSpan.FromHours(8)), review.ResetAt);
+        Assert.Contains("已变更", changed.Error);
+        Assert.DoesNotContain("provider-detail", changed.Error);
+        Assert.False(changed.CanRetryFailedMinutes);
+        Assert.True(changed.RequiresGenerationConfirmation);
+        Assert.Equal(MinutesJobState.NotRequested, changed.Status);
+        Assert.Equal(0, await h.Minutes.RetryFailedMinutesAsync(old));
+        Assert.Equal(1, h.Generator.MeetingRequests);
+        h.Settings.TextApiModel = "changed-during-confirmation";
+        await Assert.ThrowsAsync<InvalidOperationException>(() => h.Minutes.QueueReviewedMeetingAsync(id, review.ReviewKey));
+        Assert.Equal(1, h.Generator.MeetingRequests);
+        h.Generator.FinalFailure = null;
+        var accepted = (await h.Minutes.GetMeetingAsync(id)).Meeting.PreviousService!;
+        await h.Minutes.QueueReviewedMeetingAsync(id, accepted.ReviewKey);
+        await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Status == MinutesJobState.Completed);
+        var complete = Assert.Single(await h.Minutes.GetMeetingSummariesAsync());
+        Assert.Null(complete.PreviousService);
+        Assert.False(complete.RequiresGenerationConfirmation);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => h.Minutes.QueueReviewedMeetingAsync(id, accepted.ReviewKey));
+        Assert.Equal(2, h.Generator.MeetingRequests);
+        Assert.Equal(2, h.Generator.ExtractRequests);
+        Assert.Equal(0, h.Asr.Requests);
+    }
+
+    [Fact]
+    public async Task Changed_service_review_expires_when_the_transcript_changes_or_original_service_is_restored()
+    {
+        await using var h = new Host();
+        var id = h.Seed(RecordingState.Completed);
+        await h.Start();
+        h.Generator.FinalFailure = _ => new("文字服务额度已用尽（HTTP 429）");
+        await h.Minutes.QueueMeetingAsync(id);
+        await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Meeting.QuotaFailure);
+        var model = h.Settings.TextApiModel;
+        h.Settings.TextApiModel = "new";
+        var review = (await h.Minutes.GetMeetingAsync(id)).Meeting.PreviousService!;
+        h.Settings.TextApiModel = model;
+        var restored = (await h.Minutes.GetMeetingAsync(id)).Meeting;
+        Assert.Null(restored.PreviousService);
+        Assert.True(restored.CanRetryFailedMinutes);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => h.Minutes.QueueReviewedMeetingAsync(id, review.ReviewKey));
+        h.Settings.TextApiModel = "new";
+        h.Store.UpdateUtteranceText(h.Store.GetUtterances(id)[0].Id, "更正了原文");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => h.Minutes.QueueReviewedMeetingAsync(id, review.ReviewKey));
+        Assert.Null((await h.Minutes.GetMeetingAsync(id)).Meeting.PreviousService);
+        Assert.Equal(1, h.Generator.MeetingRequests);
+        Assert.Equal(0, h.Asr.Requests);
     }
 }

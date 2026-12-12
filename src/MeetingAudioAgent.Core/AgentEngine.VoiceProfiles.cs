@@ -327,6 +327,7 @@ public sealed partial class AgentEngine
                 .Select(line => onlyUnassigned ? line.PersonId : line.ManualPersonId).OfType<Guid>().Distinct().ToArray();
             return new VoiceScopeEmbedding(group.Key, chunk.Id, vector)
             {
+                RecordingId = chunk.SourceRecordingId ?? chunk.RecordingId,
                 ConfirmedPersonId = names.Length == 1 ? names[0] : null,
                 CanCluster = names.Length <= 1,
                 ClusteringOnly = clusteringOnly,

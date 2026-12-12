@@ -86,8 +86,10 @@ public sealed class AudioService(AppPaths paths, AppSettings settings) : IAudioS
         var stereo = format.Channels == 2;
         using var mixed = stereo && mixedPath is not null ? File.Create(mixedPath) : null;
         if (mixed is not null) WavePcm.WriteHeader(mixed, SampleRate, 1, format.SampleCount);
-        var analyzer = new AudioNonSpeechAnalyzer();
-        var secondAnalyzer = stereo ? new AudioNonSpeechAnalyzer() : null;
+        var trackDingTalk = stereo && canVerifyQuiet && recording.ChannelLayout == CaptureChannelLayout.LeftMicrophoneRightComputer
+            && recording.Capture?.DingTalkSpeakerSamples is { Count: > 0 };
+        var analyzer = new AudioNonSpeechAnalyzer(trackDingTalk);
+        var secondAnalyzer = stereo ? new AudioNonSpeechAnalyzer(trackDingTalk) : null;
         var bytes = new byte[checked((int)Math.Min(format.SampleCount, limit) * format.Channels * 2)];
         var result = new List<Chunk>();
 
@@ -136,13 +138,17 @@ public sealed class AudioService(AppPaths paths, AppSettings settings) : IAudioS
             };
             var start = chunk.StartMs;
             var end = start + chunk.DurationMs;
-            var local = ranges.Where(range => range.StartMs < end && start < range.EndMs)
-                .Select(range => new AudioNonSpeechRange(Math.Max(range.StartMs - start, 0),
-                    Math.Min(range.EndMs - start, chunk.DurationMs), range.Kind)).ToArray();
-            if (local.Length == 0) continue;
+            var local = LocalRanges(ranges, start, end);
+            if (trackDingTalk)
+                chunk = chunk with
+                {
+                    DingTalkLaneSilence = new(LocalRanges(analyzer.DingTalkQuietRanges, start, end),
+                        LocalRanges(secondAnalyzer!.DingTalkQuietRanges, start, end))
+                };
             var empty = local.Any(range => range.Kind == AudioNonSpeechKind.NearSilence
                 && range.StartMs == 0 && range.EndMs == chunk.DurationMs);
-            result[index] = chunk with { NonSpeechRanges = local, State = empty ? ChunkState.Completed : ChunkState.Pending };
+            result[index] = local.Length == 0 ? chunk :
+                chunk with { NonSpeechRanges = local, State = empty ? ChunkState.Completed : ChunkState.Pending };
         }
         return result;
 
@@ -159,6 +165,11 @@ public sealed class AudioService(AppPaths paths, AppSettings settings) : IAudioS
             });
         }
     }
+
+    private static AudioNonSpeechRange[] LocalRanges(IReadOnlyList<AudioNonSpeechRange> ranges, long start, long end) =>
+        ranges.Where(range => range.StartMs < end && start < range.EndMs)
+            .Select(range => new AudioNonSpeechRange(Math.Max(0, range.StartMs - start),
+                Math.Min(range.EndMs, end) - start, range.Kind)).ToArray();
 
     internal static (byte[] Left, byte[] Right) Deinterleave(byte[] bytes, int count)
     {

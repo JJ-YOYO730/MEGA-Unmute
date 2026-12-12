@@ -125,8 +125,19 @@ public partial class PersonsView : System.Windows.Controls.UserControl
     {
         var samples = await Task.Run(() => _vm.Voice.GetSamplesAsync(personId, ct), ct);
         var recordingNames = _vm.Recordings.ToDictionary(row => row.Id, row => row.Name);
+        string Evidence(VoiceSampleInfo sample)
+        {
+            if (sample.LearningProof is not { } proof) return "";
+            var verified = proof.VerifiedBy is { } other && proof.Verification is { } check
+                ? $" · 已由{check.Platform}的「{recordingNames.GetValueOrDefault(other) ?? other.ToString()}」验证，参考相似度 {check.ReferenceScore:F2}" : "";
+            var score = proof.ReferenceScore is { } value ? $" · 参考相似度 {value:F2}" : "";
+            var gap = proof.Margin is { } delta ? $" · 分差 {delta:F2}" : "";
+            return $"{proof.Platform} · 两段相似度 {proof.PairScore:F2}{score}{gap}{verified} · ";
+        }
         return samples.Select(sample => new SampleRow(sample,
-            (sample.IsPaused ? "已暂停 · " + sample.ReviewReason + " · " : "") + (recordingNames.GetValueOrDefault(sample.RecordingId) ?? sample.RecordingId.ToString())
+            (sample.IsPaused ? "已暂停 · " + sample.ReviewReason + " · " : "")
+            + (sample.FromAutomaticMeetingPage ? "会议页面自动学习 · " : "") + Evidence(sample)
+            + (recordingNames.GetValueOrDefault(sample.RecordingId) ?? sample.RecordingId.ToString())
             + " · " + string.Join("、", sample.Ranges.Select(range => $"{range.StartMs / 1000d:0.###}–{range.EndMs / 1000d:0.###} 秒（片内）")))).ToArray();
     }
     private async void Refresh_Click(object sender, RoutedEventArgs e) => await _run(ReloadAsync);

@@ -10,6 +10,10 @@ using Panel = System.Windows.Controls.Panel;
 using RadioButton = System.Windows.Controls.RadioButton;
 using Button = System.Windows.Controls.Button;
 using MeetingAudioAgent.App.Capture;
+using MeetingAudioAgent.App.ViewModels;
+using MeetingAudioAgent.Core.Audio;
+using MeetingAudioAgent.Core.Domain;
+using MeetingAudioAgent.Core.Storage;
 using NAudio.Wave;
 
 namespace MeetingAudioAgent.App;
@@ -108,6 +112,29 @@ internal static class CaptureUiActionsCheck
             checks["device-options-persist"] = persisted.MicrophoneDeviceId == "" && capture.Options.MicrophoneDeviceId == "fixture-mic" && !persisted.RememberMicrophoneDevice && !persisted.FollowMeetingMicrophoneMute && persisted.AutoRecordMeetings;
             await Edit("rememberMicrophoneDevice", true);
             checks["remember-device-persists-id"] = JsonSerializer.Deserialize<RecordingCaptureOptions>(File.ReadAllText(settingsPath))!.MicrophoneDeviceId == "fixture-mic";
+            checks["one-speaker-label-switch"] = await web.EvalAsync(
+                "document.querySelectorAll('[data-capture$=SpeakerLabelsEnabled]').length === 1") == "true";
+            checks["meeting-page-attribution-and-learning-off-by-default"] =
+                await web.EvalAsync("document.querySelector('[data-capture=meetingPageSpeakerLabelsEnabled]').checked || document.querySelector('[data-capture=learnVoiceFromMeetingPage]').checked") == "false";
+            await Edit("meetingPageSpeakerLabelsEnabled", true);
+            checks["attribution-independent-of-learning"] = capture.Options.MeetingPageSpeakerLabelsEnabled
+                && !capture.Options.LearnVoiceFromMeetingPage;
+            await Edit("learnVoiceFromMeetingPage", true);
+            var enabledPageOptions = JsonSerializer.Deserialize<RecordingCaptureOptions>(File.ReadAllText(settingsPath))!;
+            checks["meeting-page-attribution-and-learning-persist"] = enabledPageOptions.MeetingPageSpeakerLabelsEnabled
+                && enabledPageOptions.LearnVoiceFromMeetingPage
+                && capture.Options.MeetingPageSpeakerLabelsEnabled && capture.Options.LearnVoiceFromMeetingPage;
+            checks["learning-starts-in-simulation"] = !enabledPageOptions.WriteMeetingPageVoices;
+            await Edit("writeMeetingPageVoices", true);
+            checks["writing-requires-explicit-opt-in"] = capture.Options.WriteMeetingPageVoices;
+            await Edit("learnVoiceFromMeetingPage", false);
+            checks["disable-resets-writing"] = !capture.Options.WriteMeetingPageVoices;
+            checks["learning-off-keeps-attribution"] = capture.Options.MeetingPageSpeakerLabelsEnabled
+                && !capture.Options.LearnVoiceFromMeetingPage;
+            await Edit("meetingPageSpeakerLabelsEnabled", false);
+            var disabledPageOptions = JsonSerializer.Deserialize<RecordingCaptureOptions>(File.ReadAllText(settingsPath))!;
+            checks["meeting-page-attribution-and-learning-can-be-disabled"] = !disabledPageOptions.MeetingPageSpeakerLabelsEnabled
+                && !disabledPageOptions.LearnVoiceFromMeetingPage;
             checks["recording-settings-not-draft"] = !window.Settings.HasUnsavedChanges;
             checks["recording-setting-switches"] = await web.EvalAsync("$$('input[type=checkbox]').every(input => input.getAttribute('role') === 'switch')") == "true";
             await Edit("autoRecordMeetings", false);
@@ -115,6 +142,7 @@ internal static class CaptureUiActionsCheck
             window.Navigate(AppPage.Today); window.Navigate(AppPage.Settings);
             await WaitWeb("document.querySelector('[data-capture=microphoneDeviceId]').value === 'fixture-mic'");
             checks["settings-reopen-persisted"] = true;
+            await CheckMeetingPageLabelsAsync(window, services, folder, checks, Wait);
             bool HasIdleBrush() => Equals(window.TopRecord.Background, window.FindResource(
                 window.TopRecord.IsMouseOver || window.TopRecord.IsPressed ? "Brush.Button.Primary.Hover" : "Brush.Button.Primary"));
             async Task Snapshot(string name)
@@ -135,9 +163,71 @@ internal static class CaptureUiActionsCheck
         catch (Exception error) { checks[error.ToString()] = false; }
         finally { if (capture.Current.IsRecording) await capture.StopAsync(); }
         var pipChecks = menu is null ? 0 : 3;
-        var passed = checks.Count == 19 + (menu is null ? 0 : 2) + pipChecks && checks.Values.All(v => v);
+        var passed = checks.Count == 27 + (menu is null ? 0 : 2) + pipChecks && checks.Values.All(v => v);
         await File.WriteAllTextAsync(Path.Combine(folder, "ui-actions-capture.json"), JsonSerializer.Serialize(new { passed, checks }, new JsonSerializerOptions { WriteIndented = true }));
         return passed;
+    }
+
+    private static async Task CheckMeetingPageLabelsAsync(MainWindow window, AppServices services, string folder,
+        Dictionary<string, bool> checks, Func<Func<bool>, Task> wait)
+    {
+        var archive = Directory.CreateDirectory(Path.Combine(folder, "page-attribution-fixture")).FullName;
+        var fixtureId = Guid.NewGuid();
+        var path = Path.Combine(archive, $"测试会议-{fixtureId:N}.mp3");
+        const int duration = 4800, rate = 16000;
+        var stereo = new byte[duration * 16 * 4];
+        for (var frame = 400 * 16; frame < 3400 * 16; frame++)
+            BinaryPrimitives.WriteInt16LittleEndian(stereo.AsSpan(frame * 4 + 2), (short)(frame % 2 == 0 ? 2300 : -2300));
+        fixtureId.TryWriteBytes(stereo.AsSpan(stereo.Length - 16));
+        WavePcm.Write(path, new(rate, 2, 16, stereo));
+        const string pageName = "测试参会者";
+        var samples = Enumerable.Range(0, 13).Select(step => new DingTalkSpeakerSample(step * 400, true,
+            step is >= 4 and <= 8 ? pageName : null)
+        {
+            Provider = MeetingPageProvider.Feishu,
+            ReliableName = step is >= 4 and <= 8,
+            LaneHint = AudioChannel.Computer
+        }).ToArray();
+        var minimum = services.Settings.RecordingMinimumSeconds;
+        var speechMinimum = services.Settings.RecordingSpeechMinimumSeconds;
+        services.Settings.RecordingMinimumSeconds = services.Settings.RecordingSpeechMinimumSeconds = 0;
+        try
+        {
+            var start = DateTimeOffset.UtcNow.AddMilliseconds(-duration);
+            var id = await services.Engine.RegisterCapturedRecordingAsync(new CapturedAudio(fixtureId, path, archive,
+                "飞书页面标注测试", start, start.AddMilliseconds(duration), TimeSpan.FromMilliseconds(duration), Interrupted: true)
+            {
+                DingTalkSpeakerSamples = samples
+            });
+            var store = new SqliteRepository(services.Paths);
+            var chunk = (await new AudioService(services.Paths, services.Settings).PrepareAsync(store.GetRecording(id))).Single()
+                with { State = ChunkState.Completed };
+            store.SaveChunk(chunk);
+            var manualPerson = await services.Voice.CreatePersonAsync("手动核对测试");
+            var pageLine = new Utterance(Guid.NewGuid(), id, chunk.Id, 0, "页面标注发言", null, "test-remote", 550, 3200, 550, 3200);
+            var manualLine = new Utterance(Guid.NewGuid(), id, chunk.Id, 1, "人工归属发言", null, "test-other", 3550, 4350, 3550, 4350,
+                ManualPersonId: manualPerson.Id, IdentitySource: IdentitySource.Manual);
+            store.SaveUtterances([pageLine, manualLine]);
+            services.Engine.SetMeetingPageSpeakerLabelsEnabled(true);
+            await window.OpenTranscriptAsync(id);
+            var detail = window.Detail;
+            detail.SelectUtterance(pageLine.Id);
+            checks["meeting-page-speaker-shows-name-and-source"] = detail.RevokePageSpeakerLabelsButton.IsVisible
+                && detail.Sentences.SelectedItem is UtteranceRow { PersonName: pageName, Identity: "飞书会议", HasVoiceCandidate: false };
+            detail.EditedText = "未保存的转写修订";
+            detail.RevokePageSpeakerLabelsButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await wait(() => !detail.RevokePageSpeakerLabelsButton.IsVisible);
+            checks["meeting-page-undo-preserves-draft-and-manual-identity"] = detail.EditedText == "未保存的转写修订"
+                && detail.Sentences.Items.OfType<UtteranceRow>().Any(row => row.Model.Id == manualLine.Id && row.Model.ManualPersonId == manualPerson.Id)
+                && detail.Sentences.Items.OfType<UtteranceRow>().Any(row => row.Model.Id == pageLine.Id && row.Model.MeetingPageSpeakerName is null)
+                && !(await services.Engine.GetTranscriptAsync(id)).HasMeetingPageAttribution;
+        }
+        finally
+        {
+            services.Settings.RecordingMinimumSeconds = minimum;
+            services.Settings.RecordingSpeechMinimumSeconds = speechMinimum;
+            services.Engine.SetMeetingPageSpeakerLabelsEnabled(false);
+        }
     }
 
     private static async Task CheckPipWaveAsync(MainWindow window, AppServices services, string folder,

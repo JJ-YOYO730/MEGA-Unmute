@@ -293,4 +293,21 @@ public class VoiceMatcherTests
         Assert.Equal("s", tooWeak.ClusterKey);
         Assert.Null(tooWeak.Match.PersonId);
     }
+
+    [Theory]
+    [InlineData(.90f, .10f, .90f, .10f, false)]
+    [InlineData(.68f, .30f, .68f, .30f, false)]
+    [InlineData(.10f, .01f, .65f, .10f, true)]
+    public void Meeting_threshold_and_margin_are_the_same_in_decision_and_evidence(
+        float threshold, float margin, float expectedThreshold, float expectedMargin, bool accepts)
+    {
+        var first = Guid.NewGuid();
+        var result = Assert.Single(VoiceMatcher.MatchMeeting([new("speaker", Guid.NewGuid(), [1, 0])],
+            [new(first, "m", "p", [.75f, MathF.Sqrt(1 - .75f * .75f)]),
+             new(Guid.NewGuid(), "m", "p", [.50f, MathF.Sqrt(.75f)])],
+            "m", "p", threshold: threshold, margin: margin)).Match;
+        Assert.Equal(accepts ? first : (Guid?)null, result.PersonId);
+        Assert.Equal(expectedThreshold, result.Evidence!.AutomaticThreshold);
+        Assert.Equal(expectedMargin, result.Evidence.RequiredMargin);
+    }
 }

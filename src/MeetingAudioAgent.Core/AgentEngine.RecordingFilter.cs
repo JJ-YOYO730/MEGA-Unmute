@@ -63,6 +63,7 @@ public sealed partial class AgentEngine
             .ConfigureAwait(false);
         var exclusion = reason is null ? null : RecordingExclusion.Filtered(recording.Id, libraryClock.GetUtcNow(), reason);
         var allow = exclusion is null && next.RecordingFilterChecked;
+        if (allow) next = RebindUnsentSubmission(next);
         store.SaveRecording(allow ? SnapshotAsrVocabulary(next) : next, null, null, exclusion);
         if (!allow) Changed(recording.Id, reason is null ? next.Error : "这条录音已放到已过滤");
         return allow;

@@ -726,8 +726,15 @@ internal sealed class MinutesActionsCheck(MainWindow window, AppServices service
         await MenuActionAsync("openHtml", export: true);
         await WaitAsync(() => Task.FromResult(opened is not null && File.Exists(opened)), "open-local-html");
         Record("local-html-identical", await File.ReadAllTextAsync(opened!) == Detail.CurrentVersion!.Artifact.Html);
-        if (Detail.Meeting.ArchiveDirectory is { } directory && Directory.Exists(directory))
+        if (window.Minutes.ReaderArchive is { Folder: { } directory, MinutesFile: { } html } && Directory.Exists(directory))
         {
+            await MenuActionAsync("locateMinutes");
+            await WaitAsync(() => Task.FromResult(opened == html && File.Exists(html)), "locate-minutes");
+            if (window.Minutes.ReaderArchive.TranscriptFile is { } markdown)
+            {
+                await MenuActionAsync("locateTranscript");
+                await WaitAsync(() => Task.FromResult(opened == markdown && File.Exists(markdown)), "locate-transcript");
+            }
             await MenuActionAsync("archive");
             await WaitAsync(() => Task.FromResult(opened == directory), "open-archive");
         }

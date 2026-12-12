@@ -15,13 +15,37 @@ public static class ExportService
     internal static ExportResult Export(TranscriptDocument document, ExportFormat format, string path, Action<string, string> writeText)
     {
         var warnings = new List<string>(); var output = new StringBuilder(); var written = 0;
-        if (format == ExportFormat.Json)
+        static string? Observed(Utterance line) => line.MeetingPageSpeakerName
+            ?? (!DingTalkSpeakerAlignment.HasResolvedVoice(line) ? line.DingTalkSpeakerName : null);
+        static Guid? VisiblePerson(Utterance line) => Observed(line) is null ? line.PersonId : null;
+        if (format is ExportFormat.Json or ExportFormat.ShareJson)
         {
-            // Diarization can split one source sentence across people. Those shared diagnostic fields
-            // can still contain an excluded voice's exact words even on a visible turn.
-            if (document.Speakers.Any(speaker => speaker.IsExcluded) || document.AllUtterances.Count > document.Utterances.Count)
-                document = document with { Utterances = document.Utterances.Select(line => line with { OriginalSentenceText = null, OriginalWordsJson = null }).ToArray() };
-            writeText(path, JsonSerializer.Serialize(document, ExportJson));
+            // A shareable transcript has its own schema. Never serialize the internal object graph:
+            // a visible line can carry source words spanning a hidden speaker and private diagnostics.
+            var recording = document.Recording;
+            var ids = document.Utterances.Select(VisiblePerson).OfType<Guid>().ToHashSet();
+            var export = new
+            {
+                Recording = new { recording.Id, Name = Path.GetFileName(recording.Name), recording.State, recording.DurationMs,
+                    recording.CompletedChunks, recording.TotalChunks, recording.ChannelLayout },
+                document.MeetingStartUtc, document.MeetingTimeZoneId, document.MicrophoneFilterApplied,
+                Chunks = document.Chunks.Select(chunk => new { chunk.Id, chunk.Index, chunk.State, chunk.StartMs,
+                    chunk.DurationMs, chunk.Channel }),
+                PersonNames = document.PersonNames.Where(person => ids.Contains(person.Key))
+                    .ToDictionary(person => person.Key, person => person.Value),
+                Utterances = document.Utterances.Select(line => new
+                {
+                    line.Id, line.RecordingId, line.ChunkId, line.Index, line.StartMs, line.EndMs,
+                    line.LocalStartMs, line.LocalEndMs,
+                    OriginalText = format == ExportFormat.Json || line.EditedText is null ? line.OriginalText : null,
+                    line.EditedText, line.DisplayText, line.RawSpeakerId, line.MeetingSpeakerNumber,
+                    PersonId = VisiblePerson(line), line.IdentitySource, line.IsLocked,
+                    line.IsOverlapping, line.TimingWarning, MeetingPageSpeakerName = Observed(line),
+                    MeetingPageSpeakerSource = Observed(line) is null ? null : line.MeetingPageSpeakerSource,
+                    DingTalkSpeakerName = Observed(line) == line.DingTalkSpeakerName ? line.DingTalkSpeakerName : null
+                })
+            };
+            writeText(path, JsonSerializer.Serialize(export, ExportJson));
             return new(path, document.Utterances.Count, warnings);
         }
         if (format == ExportFormat.Markdown) output.AppendLine("# " + document.Recording.Name).AppendLine().AppendLine($"状态：{document.Recording.State}").AppendLine();
@@ -29,9 +53,12 @@ public static class ExportService
             output.AppendLine("会议开始 " + startTime.ToString("yyyy-MM-dd HH:mm:ss zzz", CultureInfo.InvariantCulture)).AppendLine();
         foreach (var u in document.Utterances.OrderBy(u => u.StartMs ?? long.MaxValue).ThenBy(u => u.Index))
         {
-            var speaker = u.PersonId is { } id && document.PersonNames.TryGetValue(id, out var name) ? name : "未知说话人";
+            var observed = Observed(u);
+            var speaker = observed ?? (u.PersonId is { } id && document.PersonNames.TryGetValue(id, out var name)
+                ? name : "未知说话人");
             var identity = u.IdentitySource switch
             {
+                _ when observed is not null => u.MeetingPageSpeakerSource ?? DingTalkSpeakerAlignment.SourceName,
                 IdentitySource.GroupInherited => "重叠·同组继承",
                 _ when u.VoiceRecheckPending => "待补算",
                 _ when u.IsOverlapping && u.PrincipalSpeakerRanges is { Count: > 0 } && u.PersonId.HasValue => "重叠发言·主讲",

@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using MeetingAudioAgent.Core.Assistant;
+using MeetingAudioAgent.Core.Contracts;
 using MeetingAudioAgent.Core.Domain;
 using MeetingAudioAgent.Core.Intake;
 using MeetingAudioAgent.Core.Meetings;
@@ -189,12 +190,9 @@ public sealed partial class AgentEngine
             }
             if (entry.Visibility == RecordingVisibility.Filtered)
             {
+                // Restore is a local operation. Only a separate, explicit submission may send this audio.
                 recording = recording with { RecordingFilterChecked = true, Error = null,
-                    State = store.GetChunks(recording.Id).Count == 0 && settings.AutoProcessNewRecordings
-                        && (recording.AutoEligible || recording.Capture is { Interrupted: false }
-                            && store.GetSources(recording.Id).Any(source => IsManagedSource(recording, source)))
-                        ? RecordingState.Queued : RecordingState.Ready };
-                if (recording.State == RecordingState.Queued) recording = SnapshotAsrVocabulary(recording);
+                    AutoEligible = false, State = RecordingState.Ready };
             }
             restorations.Add((recording, null));
         }
@@ -273,7 +271,7 @@ public sealed partial class AgentEngine
     }
 
     private static bool IsManagedSource(Recording recording, SourceVersion source) =>
-        source.CapturedByUnmute || recording.Capture is not null && source.Id == recording.Id;
+        !source.ImportedContentAlias && (source.CapturedByUnmute || recording.Capture is not null && source.Id == recording.Id);
 
     private void RecycleRecordingSources(RecordingExclusion entry, IReadOnlySet<string> protectedSources)
     {
@@ -407,6 +405,23 @@ public sealed partial class AgentEngine
     {
         store.SaveRecordingExclusions(entries.Select(entry => entry with { Purging = true }).ToArray());
         var ids = entries.Select(entry => entry.RecordingId).ToHashSet();
+        // Purging is durable. Drain any enrollment already using the old evidence before
+        // deleting its source. Replaying an interrupted purge safely repeats this step.
+        if (voice is IMeetingPageVoiceEnrollment learning)
+        {
+            await personAssignmentGate.WaitAsync(ct).ConfigureAwait(false);
+            var changed = false;
+            try
+            {
+                foreach (var id in ids)
+                    changed |= await learning.PurgeMeetingPageSamplesAsync(id, ct).ConfigureAwait(false) > 0;
+            }
+            finally
+            {
+                personAssignmentGate.Release();
+                if (changed) QueueHistoricalVoiceWork();
+            }
+        }
         var retained = store.GetRecordings().Where(recording => !ids.Contains(recording.Id)).ToArray();
         var shared = retained.Select(recording => recording.SnapshotPath).OfType<string>()
             .Concat(store.GetRecordingExclusions().Values.Where(entry => !ids.Contains(entry.RecordingId))

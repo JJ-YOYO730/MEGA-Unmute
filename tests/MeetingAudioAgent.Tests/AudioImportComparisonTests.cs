@@ -86,7 +86,8 @@ public sealed class AudioImportComparisonTests : IDisposable
         var captured = Assert.Single(store.GetRecordings(), recording => recording.Capture is not null);
         Assert.Equal(first.Id, captured.Id);
         Assert.Equal(started, captured.Capture!.StartedAt);
-        Assert.Equal(Path.Combine(archive, "转写与纪要"), captured.Capture.ResultsDirectory);
+        Assert.Equal(archive, captured.Capture.ResultsDirectory);
+        Assert.True(Assert.Single(await engine.GetRecordingsAsync(), item => item.Id == captured.Id).IsImported);
         Assert.Equal(CaptureChannelLayout.LeftMicrophoneRightComputer, captured.ChannelLayout);
         Assert.Equal(RecordingState.Ready, captured.State);
         var untrusted = Assert.Single(store.GetRecordings(), item => store.GetSources(item.Id).Any(s => s.Path == wrong.Path));

@@ -1,6 +1,9 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
+using MeetingAudioAgent.Core.Domain;
 using MeetingAudioAgent.Core.Export;
+using MeetingAudioAgent.Core.Intake;
 using NAudio.Wave;
 
 namespace MeetingAudioAgent.App.Capture;
@@ -12,6 +15,9 @@ internal sealed record CaptureJournalEntry(
     bool Automatic, CaptureFileState State = CaptureFileState.Recording, CaptureReport? Report = null,
     string? Reason = null, bool Interrupted = false, string? TargetPath = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<DingTalkSpeakerSample>? DingTalkSpeakerSamples { get; init; }
+
     internal string FinalPath
     {
         get
@@ -31,6 +37,7 @@ internal sealed record CaptureJournalEntry(
 internal sealed class CaptureArchive(string stateDirectory)
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+    private readonly string _dataRoot = Path.GetDirectoryName(Path.GetFullPath(stateDirectory)) ?? stateDirectory;
     private readonly string _journalDirectory = Path.Combine(stateDirectory, "capture-journal");
     private readonly string _metadataDirectory = Path.Combine(stateDirectory, "capture-metadata");
 
@@ -40,27 +47,38 @@ internal sealed class CaptureArchive(string stateDirectory)
     internal CaptureJournalEntry Prepare(string root, string title, string? meetingProcess, DateTimeOffset startedAt, bool automatic)
     {
         if (!Path.IsPathFullyQualified(root)) throw new IOException("请选择一个有效的录音归档文件夹。");
-        var fullRoot = Path.GetFullPath(root);
+        var fullRoot = PathPolicy.Normalize(root);
         var local = startedAt.ToLocalTime();
         var week = UnifiedArchiveLayout.WeekBucket(local);
         var baseFolder = UnifiedArchiveLayout.FolderStem(local, title);
         var fileName = UnifiedArchiveLayout.RawAudioFileName(local, title, ".mp3");
-        var targetPath = ResolveUniqueFinalPath(fullRoot, week, baseFolder, fileName);
-        var entry = new CaptureJournalEntry(Guid.NewGuid(), fullRoot, title, meetingProcess, startedAt, automatic, TargetPath: targetPath);
-        Directory.CreateDirectory(Path.GetDirectoryName(entry.FinalPath)!);
-        Directory.CreateDirectory(_metadataDirectory);
-        Save(entry);
-        return entry;
-    }
-
-    private static string ResolveUniqueFinalPath(string root, string week, string baseFolder, string fileName)
-    {
-        for (var n = 1; ; n++)
+        var bucket = Path.Combine(fullRoot, week);
+        if (!StringComparer.OrdinalIgnoreCase.Equals(PathPolicy.Normalize(bucket), bucket) || File.Exists(bucket))
+            throw new IOException("录音周目录不可用，请检查归档目录。");
+        var id = Guid.NewGuid();
+        lock (MeetingArchiveFolders.Gate)
         {
-            var folder = n == 1 ? baseFolder : $"{baseFolder}-{n:00}";
-            var candidate = Path.Combine(root, week, folder, fileName);
-            if (!File.Exists(candidate) && !File.Exists(candidate + ".partial") && !File.Exists(candidate + ".repaired"))
-                return candidate;
+            string stem;
+            try
+            {
+                var layout = new MeetingArchiveFolders(_dataRoot, fullRoot, id, captureJournal: _journalDirectory);
+                stem = layout.Candidates(week, baseFolder).First();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // A busy text index must not make us lose the start of the meeting.
+                stem = $"{baseFolder}-{id.ToString("N")[..10]}";
+            }
+            var folder = Path.Combine(bucket, stem);
+            if (Directory.Exists(folder) && Directory.EnumerateFileSystemEntries(folder).Any() ||
+                !StringComparer.OrdinalIgnoreCase.Equals(PathPolicy.Normalize(folder), folder))
+                throw new IOException("录音归档位置已改变，请检查保存目录。");
+            var entry = new CaptureJournalEntry(id, fullRoot, title, meetingProcess, startedAt, automatic,
+                TargetPath: Path.Combine(folder, fileName));
+            Directory.CreateDirectory(folder);
+            Directory.CreateDirectory(_metadataDirectory);
+            Save(entry);
+            return entry;
         }
     }
 
@@ -71,10 +89,12 @@ internal sealed class CaptureArchive(string stateDirectory)
         return entry;
     }
 
-    internal void DiscardUnopened(CaptureJournalEntry entry)
+    internal bool DiscardUnopened(CaptureJournalEntry entry)
     {
-        if (!File.Exists(entry.PartialPath) && !File.Exists(entry.FinalPath) && !File.Exists(entry.RepairedPath))
-            File.Delete(JournalPath(entry.Id));
+        if (File.Exists(entry.PartialPath) || File.Exists(entry.FinalPath) || File.Exists(entry.RepairedPath))
+            return false;
+        try { File.Delete(JournalPath(entry.Id)); return true; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
     }
 
     internal CaptureJournalEntry Seal(CaptureJournalEntry entry, CaptureReport report, bool interrupted)
@@ -92,6 +112,16 @@ internal sealed class CaptureArchive(string stateDirectory)
         var stagedFile = entry.Interrupted ? entry.RepairedPath : entry.PartialPath;
         var published = File.Exists(entry.FinalPath);
         var availablePath = published ? entry.FinalPath : stagedFile;
+        var receiptPath = ReceiptPath(entry);
+        // A previously published file can only be resumed after our atomic move. Do not
+        // mistake an unrelated file that appeared at the destination for our own recording.
+        if (published && (File.Exists(stagedFile) || !File.Exists(receiptPath)))
+            throw new IOException("录音目标已被其他文件占用，已保留原文件和暂存录音。请移走同名文件后重试。");
+        if (!StringComparer.OrdinalIgnoreCase.Equals(PathPolicy.Normalize(availablePath), Path.GetFullPath(availablePath)))
+            throw new IOException("录音保存路径发生变化，请核对归档目录。");
+        if (!published && !File.Exists(receiptPath) && PortableCaptureTag.HasMarker(stagedFile, staged: true))
+            await PortableCaptureTag.SealAsync(stagedFile, entry.Id, entry.StartedAt, endedAt,
+                entry.Report.Duration, entry.Interrupted, ct).ConfigureAwait(false);
         long fileLength;
         string sha256;
         using (var source = new FileStream(availablePath, FileMode.Open, FileAccess.Read, FileShare.Read,
@@ -104,7 +134,6 @@ internal sealed class CaptureArchive(string stateDirectory)
 
         ct.ThrowIfCancellationRequested();
         // Store the receipt in internal metadata directory so user folders stay clean.
-        var receiptPath = ReceiptPath(entry);
         Directory.CreateDirectory(_metadataDirectory);
         if (File.Exists(receiptPath))
         {
@@ -119,7 +148,10 @@ internal sealed class CaptureArchive(string stateDirectory)
         if (!published) File.Move(stagedFile, entry.FinalPath);
 
         return new(entry.Id, entry.FinalPath, entry.ArchiveRoot, entry.Title, entry.MeetingProcess,
-            entry.StartedAt, endedAt, entry.Report.Duration, entry.Interrupted);
+            entry.StartedAt, endedAt, entry.Report.Duration, entry.Interrupted)
+        {
+            DingTalkSpeakerSamples = entry.DingTalkSpeakerSamples
+        };
     }
 
     internal void Acknowledge(CaptureJournalEntry entry)
@@ -188,7 +220,7 @@ internal sealed class CaptureArchive(string stateDirectory)
         var ready = entry.State == CaptureFileState.ReadyToRegister;
         var final = ready && File.Exists(entry.FinalPath);
         var staged = ready && entry.Interrupted ? entry.RepairedPath : entry.PartialPath;
-        var path = final ? entry.FinalPath : staged;
+        var path = final && !File.Exists(staged) ? entry.FinalPath : staged;
         bool hasAudio;
         try { hasAudio = new FileInfo(path).Length > 0; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { hasAudio = false; }

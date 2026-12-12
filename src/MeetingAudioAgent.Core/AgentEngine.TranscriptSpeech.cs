@@ -36,7 +36,15 @@ public sealed partial class AgentEngine
         NotifyVoiceAdvisoriesChanged(recordingId);
         if (enableHistoricalVoiceBackfill) QueueHistoricalVoiceWork();
         Changed(recordingId);
-        await WriteAutomaticExportsAsync(recordingId, ct).ConfigureAwait(false);
+        await RefreshSpeakerScopeAsync(recordingId, ct).ConfigureAwait(false);
+    }
+
+    private async Task RefreshSpeakerScopeAsync(Guid recordingId, CancellationToken ct)
+    {
+        await WriteAutomaticExportsAsync(recordingId, ct, reconcileEarlierCopies: true).ConfigureAwait(false);
+        if (meetingsForLibrary is { } coordinator &&
+            await coordinator.ReconcileSpeakerScopeAsync(recordingId, ct).ConfigureAwait(false) is { } warning)
+            Changed(recordingId, warning);
     }
 
     public async Task<int> MarkMeetingNoiseAsync(Guid recordingId, IReadOnlySet<Guid> seedIds, TranscriptAssignmentScope scope,
@@ -69,7 +77,7 @@ public sealed partial class AgentEngine
     {
         NotifyVoiceAdvisoriesChanged(recordingId);
         Changed(recordingId);
-        if (reconcileSources) await WriteAutomaticExportsAsync(recordingId, ct).ConfigureAwait(false);
+        if (reconcileSources) await RefreshSpeakerScopeAsync(recordingId, ct).ConfigureAwait(false);
     }
 
     public string? GetContinuationPreviewPath(Guid recordingId)

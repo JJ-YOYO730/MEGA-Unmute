@@ -13,12 +13,19 @@ internal sealed class CapturePreferences(AppPaths paths, AppSettings settings)
     public RecordingCaptureOptions Load()
     {
         if (File.Exists(_path))
-            return JsonSerializer.Deserialize<RecordingCaptureOptions>(File.ReadAllText(_path))
+        {
+            using var document = JsonDocument.Parse(File.ReadAllText(_path));
+            var options = document.RootElement.Deserialize<RecordingCaptureOptions>()
                 ?? throw new InvalidDataException("本机录音设置为空。");
+            // Older profiles had separate switches. Keep attribution on if either was enabled.
+            if (document.RootElement.TryGetProperty("DingTalkSpeakerLabelsEnabled", out var dingTalk) && dingTalk.ValueKind == JsonValueKind.True)
+                return options with { MeetingPageSpeakerLabelsEnabled = true };
+            return options;
+        }
 
         var root = settings.InputDirectories.FirstOrDefault(Directory.Exists)
             ?? MeetingAudioAgent.Core.Export.UnifiedArchiveLayout.DefaultRootPath;
-        return new RecordingCaptureOptions { ArchiveRoot = root, AutoRecordMeetings = false };
+        return new RecordingCaptureOptions { ArchiveRoot = root, AutoRecordMeetings = true };
     }
 
     public void Save(RecordingCaptureOptions options)

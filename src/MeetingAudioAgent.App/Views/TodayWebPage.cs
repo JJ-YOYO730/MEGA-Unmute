@@ -407,7 +407,7 @@ internal sealed class TodayWebPage : IDisposable
         int segmentCount = 0, IReadOnlyList<MeetingSummary>? children = null)
     {
         var legacy = CanReorganize(m);
-        var tone = legacy || m.Status is MinutesJobState.Failed or MinutesJobState.Uncertain ? "warn"
+        var tone = legacy || m.PreviousService is not null || m.Status is MinutesJobState.Failed or MinutesJobState.Uncertain ? "warn"
             : m.Status is MinutesJobState.Queued or MinutesJobState.Generating || IsTranscribing(m.SourceState) ? "run"
             : m.HasMinutes && !m.IsProvisionalMinutes ? "ok" : "none";
         object? problem = null;

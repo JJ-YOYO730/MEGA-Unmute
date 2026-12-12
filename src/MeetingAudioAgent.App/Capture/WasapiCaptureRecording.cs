@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using MeetingAudioAgent.Core.Intake;
 using NAudio.Lame;
 using NAudio.Wave;
 
@@ -212,12 +213,16 @@ internal sealed class WasapiCaptureRecording
         return new(Report, failure, openedStage);
     }
 
-    internal static LameMP3FileWriter OpenEncoder(Stream output) => new(output, new(CaptureTimeline.SampleRate, 16, 2),
-        new LameConfig
-        {
-            BitRate = 192, OutputSampleRate = CaptureTimeline.SampleRate,
-            Mode = MPEGMode.Stereo, ForceMS = false, WriteVBRTag = false
-        });
+    internal static LameMP3FileWriter OpenEncoder(Stream output)
+    {
+        PortableCaptureTag.WritePlaceholder(output);
+        return new(output, new(CaptureTimeline.SampleRate, 16, 2),
+            new LameConfig
+            {
+                BitRate = 192, OutputSampleRate = CaptureTimeline.SampleRate,
+                Mode = MPEGMode.Stereo, ForceMS = false, WriteVBRTag = false
+            });
+    }
 
     private bool HasAudioSources => _microphone is not null || _computer is not null;
 

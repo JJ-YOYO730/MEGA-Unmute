@@ -6,11 +6,13 @@ namespace MeetingAudioAgent.Voice;
 
 internal sealed partial class VoiceRepository : IDisposable
 {
-    private const string SampleColumns = "id,person_id,recording_id,file_name,ranges_json,model_version,preprocessing_version,created_at,chunk_id," +
-        "CASE WHEN json_valid(quality_json) THEN COALESCE(json_extract(quality_json,'$.FromAssignment'),0) ELSE 0 END,is_paused,review_reason," +
+    private static readonly string SampleColumns = "id,person_id,recording_id,file_name,ranges_json,model_version,preprocessing_version,created_at,chunk_id," +
+        "CASE WHEN json_valid(quality_json) THEN COALESCE(json_extract(quality_json,'$.FromAssignment'),0) ELSE 0 END," +
+        $"CASE WHEN {SampleIsActiveSql()} THEN 0 ELSE 1 END,review_reason," +
         "CASE WHEN json_valid(quality_json) THEN json_extract(quality_json,'$.Components') END," +
         "(SELECT group_concat(entry,char(10)) FROM (SELECT occurred_at || ' · ' || json_extract(details_json,'$.Reason') AS entry" +
-        " FROM identity_changes WHERE related_id=voice_samples.id AND kind='sample_reviewed' ORDER BY occurred_at DESC))";
+        " FROM identity_changes WHERE related_id=voice_samples.id AND kind='sample_reviewed' ORDER BY occurred_at DESC)),user_confirmed," +
+        "CASE WHEN json_valid(quality_json) THEN json_extract(quality_json,'$.LearningProof') END";
     private readonly SqliteConnection db;
     private readonly string samplesDirectory;
     public VoiceRepository(string databasePath,string samplesDirectory)
@@ -64,14 +66,17 @@ internal sealed partial class VoiceRepository : IDisposable
         using var q = db.CreateCommand();
         q.CommandText = """
             SELECT p.id, p.name, COUNT(s.id),
-                CASE WHEN COUNT(DISTINCT s.model_version)=1 THEN MAX(s.model_version) ELSE NULL END, a.aliases
+                CASE WHEN COUNT(DISTINCT s.model_version)=1 THEN MAX(s.model_version) ELSE NULL END, a.aliases,
+                COALESCE((SELECT kind='page_learning_paused' FROM identity_changes
+                    WHERE person_id=p.id AND kind IN ('page_learning_paused','page_learning_resumed')
+                    ORDER BY rowid DESC LIMIT 1),0)
             FROM persons p LEFT JOIN voice_samples s ON p.id=s.person_id LEFT JOIN person_aliases a ON p.id=a.person_id
             GROUP BY p.id, p.name, a.aliases ORDER BY p.name, p.id
             """;
         using var r = q.ExecuteReader(); var list = new List<PersonProfile>();
         while (r.Read()) list.Add(new(Guid.Parse(r.GetString(0)), r.GetString(1), r.GetInt32(2), r.IsDBNull(3) ? null : r.GetString(3))
         {
-            AliasText = r.IsDBNull(4) ? null : r.GetString(4)
+            AliasText = r.IsDBNull(4) ? null : r.GetString(4), PageLearningPaused = r.GetBoolean(5)
         });
         return list;
     }
@@ -160,21 +165,38 @@ internal sealed partial class VoiceRepository : IDisposable
                 ReviewHistory = reader.IsDBNull(13) ? string.Empty : reader.GetString(13),
                 Components = reader.IsDBNull(12) ? [] : JsonSerializer.Deserialize<VoiceSampleComponent[]>(reader.GetString(12)) ?? [],
                 ChunkId = Guid.Parse(reader.GetString(8)),
-                FromAssignment = reader.GetInt64(9) != 0
+                FromAssignment = reader.GetInt64(9) != 0,
+                FromAutomaticMeetingPage = reader.GetInt64(14) == 0,
+                LearningProof = reader.IsDBNull(15) ? null : JsonSerializer.Deserialize<MeetingLearningProof>(reader.GetString(15))
             });
         }
         return samples;
     }
-    public IReadOnlyList<VoiceVector> Vectors()
+    public IReadOnlyList<VoiceVector> Vectors(bool includeCandidates = false)
     {
-        using var q = db.CreateCommand(); q.CommandText = "SELECT person_id,model_version,preprocessing_version,embedding,dimensions,id FROM voice_samples WHERE is_paused=0";
+        using var q = db.CreateCommand();
+        q.CommandText = $"""
+            SELECT person_id,model_version,preprocessing_version,embedding,dimensions,id,user_confirmed,recording_id,
+                CASE WHEN user_confirmed=0 AND json_valid(quality_json) THEN json_extract(quality_json,'$.LearningProof') END,
+                source_hash,review_reason FROM voice_samples WHERE {SampleIsActiveSql()}
+                OR ($candidates AND user_confirmed=0 AND is_paused=1 AND review_reason=$waiting)
+            """;
+        q.Parameters.AddWithValue("$candidates", includeCandidates);
+        q.Parameters.AddWithValue("$waiting", VoiceSampleInfo.MeetingCandidateReason);
         using var r = q.ExecuteReader(); var vectors = new List<VoiceVector>();
         while(r.Read())
         {
             var bytes = (byte[])r[3]; var dimensions = r.GetInt32(4);
             if (dimensions <= 0 || bytes.Length != dimensions*4) throw new InvalidOperationException("人物声音向量损坏，请删除该样本或从备份恢复。");
             var values = new float[dimensions]; Buffer.BlockCopy(bytes,0,values,0,bytes.Length);
-            vectors.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),r.GetString(2),values) { SampleId = Guid.Parse(r.GetString(5)) });
+            vectors.Add(new(Guid.Parse(r.GetString(0)),r.GetString(1),r.GetString(2),values)
+            {
+                SampleId = Guid.Parse(r.GetString(5)),
+                AutomaticMeetingRecordingId = r.GetInt64(6) == 0 ? Guid.Parse(r.GetString(7)) : null,
+                SourceRecordingId = Guid.Parse(r.GetString(7)), SourceHash = r.GetString(9),
+                Learning = r.IsDBNull(8) ? null : JsonSerializer.Deserialize<MeetingLearningProof>(r.GetString(8)),
+                Candidate = !r.GetBoolean(6) && r.GetString(10) == VoiceSampleInfo.MeetingCandidateReason
+            });
         }
         return vectors;
     }
@@ -194,23 +216,36 @@ internal sealed partial class VoiceRepository : IDisposable
         Buffer.BlockCopy(data, 0, vector, 0, data.Length);
         return vector.Any(value => value != 0) && vector.All(float.IsFinite) ? vector : null;
     }
-    public void Add(VoiceSampleInfo info,Guid chunkId,string sourcePath,float[] vector,SelectedVoice quality,string hash)
+    public void Add(VoiceSampleInfo info,Guid chunkId,string sourcePath,float[] vector,SelectedVoice quality,string hash,
+        string? automaticPersonName = null)
     {
-        EnsurePerson(info.PersonId); var blob = new byte[vector.Length*4]; Buffer.BlockCopy(vector,0,blob,0,blob.Length);
+        if (automaticPersonName is null) EnsurePerson(info.PersonId);
+        else automaticPersonName = ValidateName(automaticPersonName);
+        if (info.FromAutomaticMeetingPage || automaticPersonName is not null) AllowAutomaticMeetingPageSamples();
+        var automatic = info.FromAutomaticMeetingPage || automaticPersonName is not null;
+        var blob = new byte[vector.Length*4]; Buffer.BlockCopy(vector,0,blob,0,blob.Length);
         Mutate(tx =>
         {
-            Execute("INSERT INTO voice_samples(id,person_id,recording_id,chunk_id,file_name,source_path,ranges_json,model_version,preprocessing_version,created_at,quality_json,embedding,dimensions,source_hash) VALUES($id,$person,$recording,$chunk,$file,$source,$ranges,$model,$preprocess,$at,$quality,$embedding,$dim,$hash)",tx,
+            if (automaticPersonName is not null)
+            {
+                Execute("INSERT INTO persons(id,name,created_at) VALUES($id,$name,$at)", tx, ("$id",info.PersonId.ToString()),
+                    ("$name",automaticPersonName),("$at",info.CreatedAt.ToString("O")));
+                History("meeting_page_person_created",info.PersonId,info.RecordingId,tx,new { Name=automaticPersonName });
+            }
+            Execute("INSERT INTO voice_samples(id,person_id,recording_id,chunk_id,file_name,source_path,ranges_json,model_version,preprocessing_version,created_at,quality_json,embedding,dimensions,source_hash,user_confirmed) VALUES($id,$person,$recording,$chunk,$file,$source,$ranges,$model,$preprocess,$at,$quality,$embedding,$dim,$hash,$confirmed)",tx,
                 ("$id",info.Id.ToString()),("$person",info.PersonId.ToString()),("$recording",info.RecordingId.ToString()),("$chunk",chunkId.ToString()),
                 ("$file",Path.GetFileName(info.AudioPath)),("$source",sourcePath),("$ranges",JsonSerializer.Serialize(info.Ranges)),("$model",info.ModelVersion),
-                ("$preprocess",info.PreprocessingVersion),("$at",info.CreatedAt.ToString("O")),("$quality",JsonSerializer.Serialize(new { quality.Rms,quality.EffectiveVoiceMs,quality.ClippedRatio,info.FromAssignment,info.Components })),("$embedding",blob),("$dim",vector.Length),("$hash",hash));
-            if (info.IsPaused) Execute("UPDATE voice_samples SET is_paused=1,review_reason=$reason WHERE id=$id", tx, ("$reason",info.ReviewReason),("$id",info.Id.ToString()));
-            History("sample_registered",info.PersonId,info.Id,tx,new { UserConfirmed=true,RecordingId=info.RecordingId,ChunkId=chunkId,SourceSha256=hash,info.FromAssignment,info.IsPaused,info.ReviewReason });
+                ("$preprocess",info.PreprocessingVersion),("$at",info.CreatedAt.ToString("O")),("$quality",JsonSerializer.Serialize(new { quality.Rms,quality.EffectiveVoiceMs,quality.ClippedRatio,info.FromAssignment,info.Components,info.LearningProof })),("$embedding",blob),("$dim",vector.Length),("$hash",hash),("$confirmed",!automatic));
+            if (automatic || info.IsPaused)
+                Execute("UPDATE voice_samples SET is_paused=1,review_reason=$reason WHERE id=$id", tx,
+                    ("$reason", info.IsPaused ? info.ReviewReason : AutomaticActiveReason), ("$id",info.Id.ToString()));
+            History("sample_registered",info.PersonId,info.Id,tx,new { UserConfirmed=!automatic,RecordingId=info.RecordingId,ChunkId=chunkId,SourceSha256=hash,info.FromAssignment,info.IsPaused,info.ReviewReason });
         });
     }
     public void RemoveSample(Guid sampleId)
     {
         var info = Samples().SingleOrDefault(x => x.Id == sampleId) ?? throw new InvalidOperationException("声音样本不存在。");
-        WithStagedDeletes([info.AudioPath],() => Mutate(tx => { Execute("DELETE FROM voice_samples WHERE id=$id",tx,("$id",sampleId.ToString())); History("sample_removed",info.PersonId,sampleId,tx); MarkReviewPending(tx, info.PersonId); }));
+        WithStagedDeletes([info.AudioPath],() => Mutate(tx => { Execute("DELETE FROM voice_samples WHERE id=$id",tx,("$id",sampleId.ToString())); History("sample_removed",info.PersonId,sampleId,tx); PauseOrphanedSupplements(tx); MarkReviewPending(tx, info.PersonId); }));
     }
     public void Merge(Guid source,Guid target)
     {
@@ -224,6 +259,8 @@ internal sealed partial class VoiceRepository : IDisposable
             if (!string.IsNullOrEmpty(from.AliasText))
                 SaveAliases(target, PersonAliases.Format(PersonAliases.Split(to.AliasText ?? "")
                     .Concat(PersonAliases.Split(from.AliasText)).ToArray()), tx);
+            if (from.PageLearningPaused)
+                History("page_learning_paused", target, null, tx);
             Execute("UPDATE voice_samples SET person_id=$target WHERE person_id=$source", tx, ("$target", target.ToString()), ("$source", source.ToString()));
             Execute("DELETE FROM persons WHERE id=$id", tx, ("$id", source.ToString()));
             History("merged", source, target, tx, new { SourceName = from.Name, TargetName = to.Name });

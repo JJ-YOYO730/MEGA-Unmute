@@ -33,9 +33,9 @@ public sealed class ApiModelCatalog(AppSettings settings, SettingsService creden
         var key = ReadKey(draftApiKey, () =>
         {
             if (!credentials.HasApiKey) return null;
-            if (!IsSameSpeechEndpoint(settings.ApiBaseUrl, baseUrl))
-                throw new ApiModelCatalogException("转写服务地址已改变，请为当前地址重新填写 API 密钥。");
-            return credentials.LoadApiKey();
+            if (!IsSameSpeechEndpoint(settings.ApiBaseUrl, baseUrl) || workspace.Trim() != settings.Workspace.Trim())
+                throw new ApiModelCatalogException("转写服务地址或工作空间已改变，请重新填写 API 密钥。");
+            return credentials.LoadApiKey(baseUrl, workspace);
         });
 
         var path = inference.AbsolutePath.TrimEnd('/');

@@ -136,6 +136,8 @@ public partial class MainWindow
         var menu = new ContextMenu { PlacementTarget = button, Placement = PlacementMode.Bottom };
         if (row.Model.Visibility != RecordingVisibility.Library)
             Add(row.Model.Visibility == RecordingVisibility.Filtered ? "恢复到录音库" : "恢复", () => RestoreRecordingAsync(row.Id));
+        if (row.Model.Visibility == RecordingVisibility.Filtered)
+            Add("恢复并转写", () => RestoreAndTranscribeAsync(row.Id));
         if (row.Model.Visibility == RecordingVisibility.RecentlyDeleted)
             Add("彻底删除", () => PurgeRecordingWithConfirmationAsync(row.Id));
         else
@@ -205,6 +207,16 @@ public partial class MainWindow
             else await Minutes.RefreshAsync();
         }
         SetStatus(reason, StatusTone.Warning);
+    }
+
+    private async Task RestoreAndTranscribeAsync(Guid id)
+    {
+        EnsureProcessingAvailable();
+        if (ViewModel.Engine.GetRecordingVisibility(id) != RecordingVisibility.Filtered)
+            throw new InvalidOperationException("已过滤列表已更新，请重新选择。");
+        if (!CheckAsrRecoveryConfiguration()) return;
+        await RestoreRecordingAsync(id);
+        await StartRecordingsAsync([id]);
     }
 
     private Task RestoreRecordingAsync(Guid id) => RestoreRecordingsAsync([id], undo: false);

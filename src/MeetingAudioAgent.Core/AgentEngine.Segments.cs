@@ -12,16 +12,16 @@ public sealed partial class AgentEngine
 {
     public async Task<IReadOnlyList<RecordingContinuation>> GetContinuationSuggestionsAsync(CancellationToken ct = default)
     {
-        var recordings = store.GetLibraryRecordings();
-        var included = recordings.SelectMany(recording => recording.SegmentRecordingIds ?? []).ToHashSet();
+        var listing = store.GetLibraryListing(ct);
+        var included = listing.SelectMany(item => item.Metadata.SegmentRecordingIds ?? []).ToHashSet();
         var candidates = new List<RecordingContinuations.Part>();
-        foreach (var recording in recordings)
+        foreach (var (recording, sources) in listing)
         {
             ct.ThrowIfCancellationRequested();
             if (included.Contains(recording.Id) || recording.SegmentRecordingIds is not null
                 || recording.State is not (RecordingState.Ready or RecordingState.Completed) || recording.ContentHash is null)
                 continue;
-            if (store.GetSources(recording.Id).FirstOrDefault() is { } source
+            if (sources.FirstOrDefault() is { } source
                 && RecordingContinuations.Identify(recording, source.Path, settings.MeetingsTimeZoneId) is { } part)
                 candidates.Add(part);
         }

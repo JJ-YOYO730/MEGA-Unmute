@@ -237,13 +237,61 @@ function openMore(group) {
 }
 $('#personMoreClose').onclick = () => personMoreDialog.close();
 
-function renderSamples(samples) {
+$('#learningClose').onclick = () => $('#learningDialog').close();
+$('#learningOpen').onclick = showLearningEvents;
+async function showLearningEvents() {
+  const body = $('#learningList');
+  body.textContent = '正在读取…';
+  if (!$('#learningDialog').open) $('#learningDialog').showModal();
+  try {
+    const events = await bridge.call('learning-log', {});
+    const metric = (label, n) => Number.isFinite(n) ? ' · ' + label + ' ' + n.toFixed(2) : '';
+    const seen = new Set();
+    const reset = (item, index) => {
+      if (!item.preview || readOnly || seen.has(item.name)) return '';
+      seen.add(item.name);
+      return '<button type="button" class="btn plain sm" data-reset-preview="' + index + '">重置此人模拟</button>';
+    };
+    body.innerHTML = (events || []).map((e, index) => `<section class="tidy-card">
+      <strong>${e.preview ? '模拟 · ' : ''}${esc(e.name)} · ${esc(e.result)}</strong>
+      <p class="muted">${esc(e.when)} · ${esc(e.platform)} · ${esc(e.meeting)}</p>
+      <p class="muted">${metric('两段相似度', e.pairScore) + metric('参考相似度', e.referenceScore) + metric('分差', e.margin)}</p>
+      ${reset(e, index)}
+    </section>`).join('') || '<p class="muted">暂无记录。开启自动标注与声纹学习后，转写完成时会评估符合条件的发言。</p>';
+    if (!readOnly) {
+      body.insertAdjacentHTML('beforeend', '<p class="muted">重置只清除本次启动的模拟样本、冲突和记录，不改变人物档案及正式声纹。</p><button type="button" class="btn plain sm" data-reset-preview="all">重置全部模拟</button>');
+      for (const button of body.querySelectorAll('[data-reset-preview]')) {
+        button.onclick = async () => {
+          const key = button.dataset.resetPreview;
+          if (button.dataset.armed !== '1') {
+            button.dataset.armed = '1';
+            button.textContent = key === 'all' ? '确认重置全部模拟' : '确认重置此人模拟';
+            return;
+          }
+          button.disabled = true;
+          try {
+            await bridge.call('reset-learning-preview', key === 'all' ? { scope: 'all' } : { name: events[Number(key)].name });
+            if ($('#learningDialog').open) await showLearningEvents();
+          } catch (error) { button.disabled = false; button.textContent = error.message; }
+        };
+      }
+    }
+  } catch (error) { body.textContent = error.message; }
+}
+
+function renderSamples(samples, state) {
+  const usable = samples.filter(s => !s.isPaused && s.compatible);
+  const manual = usable.filter(s => !s.automatic).length;
+  const status = manual ? '人工确认' : usable.some(s => s.verified) ? '跨场已验证'
+    : samples.some(s => s.isMeetingCandidate) ? '等待跨场验证' : usable.length ? '已有声音样本' : '暂无可用声纹';
   $('#voiceSamples').innerHTML = `<div class="sample-toolbar"><h2>声音样本（共 ${samples.length}，可参与匹配 ${samples.filter(s => !s.isPaused && s.compatible).length}）</h2>
     ${!readOnly ? '<button class="btn plain sm" data-person-action="backup">备份声音资料</button>' : ''}</div>`
+    + `<div class="people-actions"><strong>${status}</strong><span class="muted">人工 ${manual} 份 · 自动 ${usable.length - manual} 份</span>
+        ${!readOnly && state.canLearn ? `<button class="btn text sm" data-person-action="${state.learningPaused ? 'resume-learning' : 'pause-learning'}">${state.learningPaused ? '恢复自动学习' : '暂停自动学习'}</button>` : ''}</div>`
     + (samples.length ? samples.map(sample => `<section class="sample-row" data-sample-id="${esc(sample.id)}">
         <h2>${esc(sample.when || '注册时间未确认')}</h2>
         <p class="muted">${esc(sample.source)}</p>
-        ${sample.isPaused ? '<strong>已暂停使用</strong>' : ''} ${esc(sample.reviewReason || '')}
+        ${sample.isMeetingCandidate ? '<strong>候选 · </strong>' : sample.isPaused ? '<strong>已暂停使用</strong>' : sample.supplement ? '<strong>自动补样 · </strong>' : ''} ${esc(sample.reviewReason || '')}
         <p data-corrections hidden></p>
         <details class="muted"><summary>样本详情</summary><p>本地模型版本 ${esc(sample.modelVersion)}</p><p>${esc(sample.source)}</p><p style="white-space:pre-line">${esc(sample.provenance)}</p>${sample.reviewHistory ? `<p style="white-space:pre-line">复核记录<br>${esc(sample.reviewHistory)}</p>` : ''}</details>
         <div class="people-actions"><button class="btn tint sm" data-person-action="play-sample">试听</button>
@@ -288,7 +336,7 @@ bridge.on('my-promises', state => {
 bridge.on('voice-samples', state => {
   if (state.id !== selected) return;
   loadedSamplesFor = state.id;
-  renderSamples(state.samples);
+  renderSamples(state.samples, state);
   const quickVoice = $('#quickVoice');
   quickVoice.hidden = showingMe || !state.samples.length;
   quickVoice.dataset.sampleId = state.samples[0]?.id || '';

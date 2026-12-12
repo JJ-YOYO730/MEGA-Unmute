@@ -36,10 +36,11 @@ public partial class RecordingDetailView
         _speechOptionsRecording = recording.Id;
         _lastSpeechFilter = filter?.Enabled ?? recording.MicrophoneSelfOnlyRequested;
         SpeechOptionsPane.IsEnabled = true;
-        // Channel layout is known from Unmute's own capture; no manual confirmation is offered any more.
-        ConfirmChannelLayout.Visibility = Visibility.Collapsed;
-        ConfirmChannelLayout.IsEnabled = false;
-        FilterMicrophone.IsEnabled = SaveSpeechOptions.IsEnabled = editable;
+        // Imported audio with no verified receipt stays mixed until a person confirms the sources.
+        var canConfirm = !_vm.IsReviewOnly && !known && recording.CanConfigureMicrophoneFilter && recording.IsImported;
+        ConfirmChannelLayout.Visibility = canConfirm ? Visibility.Visible : Visibility.Collapsed;
+        ConfirmChannelLayout.IsEnabled = canConfirm;
+        FilterMicrophone.IsEnabled = SaveSpeechOptions.IsEnabled = editable || canConfirm;
         ViewFullSpeech.IsEnabled = document.AllUtterances.Count > 0 || document.NonSpeechRanges.Count > 0;
         FilterRemedy.Content = filter?.Action;
         FilterRemedy.Visibility = filter?.Action is null ? Visibility.Collapsed : Visibility.Visible;
@@ -51,7 +52,9 @@ public partial class RecordingDetailView
             ? "开始转写前可设置。在『我的跟进』确认『这是我』，并在人物页核对本人声音样本。"
             : "本场已开始处理，可在这里查看完整转写和原时间轴。");
         if (document.NonSpeechRanges.Count > 0) status += $" 识别到 {document.NonSpeechRanges.Count} 段长静音或稳定背景声。";
-        SpeechStatus.Text = document.MicrophoneFilterSafetyReason ?? status;
+        SpeechStatus.Text = canConfirm
+            ? "没有可核验的声道信息。确认左右来源并保存后可分轨转写、核对回声及过滤麦克风。不确定时请保留混合转写。"
+            : document.MicrophoneFilterSafetyReason ?? status;
         var unconfirmed = document.MicrophoneReview.Values.Count(value => value == MicrophoneReviewState.Unconfirmed);
         var hidden = document.MicrophoneReview.Count - unconfirmed;
         if (document.MicrophoneReview.Count == 0) _reviewingMicrophone = false;
@@ -124,6 +127,11 @@ public partial class RecordingDetailView
     private async void SaveSpeechOptions_Click(object sender, RoutedEventArgs e) => await _run(async () =>
     {
         if (_document is not { } document || !SaveSpeechOptions.IsEnabled) return;
+        if (ConfirmChannelLayout.IsEnabled && ConfirmChannelLayout.IsChecked != true && FilterMicrophone.IsChecked == true)
+        {
+            UiFeedback.Show(Notice, "仅保留本人需要先确认左右声道。若来源不确定，请关闭麦克风过滤。", StatusTone.Warning);
+            return;
+        }
         await _vm.Engine.ConfigureMicrophoneFilterAsync(document.Recording.Id,
             FilterMicrophone.IsChecked == true, ConfirmChannelLayout.IsChecked == true);
         await _vm.RefreshAsync();

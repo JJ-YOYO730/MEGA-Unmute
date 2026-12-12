@@ -358,11 +358,11 @@ public partial class MainWindow : Window
 
     private void UpdateAutomaticRunState()
     {
-        var voice = ViewModel.Settings.AutoProcessNewRecordings;
-        var text = ViewModel.Settings.AutoGenerateMinutes;
-        AutomaticRun.IsChecked = voice == text ? voice : null;
+        var status = ViewModel.SettingsService.AutomaticState(ViewModel.Settings, ViewModel.Engine.IsPaused, _services.IsReviewOnly);
+        AutomaticRun.IsChecked = status.Enabled;
+        AutomaticRun.Content = status.Label;
         AutomaticRun.IsEnabled = !_services.IsReviewOnly && !_isImporting;
-        AutomaticRun.ToolTip = voice == text ? "新录音结束后，自动转写并生成纪要。" : voice ? "已开启自动转写。" : "已开启自动生成纪要。";
+        AutomaticRun.ToolTip = status.Details;
     }
     private async void AutomaticRun_Click(object sender, RoutedEventArgs e) => await RunAsync(() =>
     {
@@ -377,8 +377,7 @@ public partial class MainWindow : Window
         var next = service.Load();
         try
         {
-            if (enabled && (string.IsNullOrWhiteSpace(next.ApiBaseUrl) || string.IsNullOrWhiteSpace(next.Model) || !service.HasApiKey
-                || string.IsNullOrWhiteSpace(next.TextApiBaseUrl) || string.IsNullOrWhiteSpace(next.TextApiModel) || !service.HasTextApiKey))
+            if (enabled && (!service.SpeechConfigured(next) || !service.TextConfigured(next)))
             {
                 SetStatus("在设置中保存语音转写和文字整理的接口配置后，即可开启自动运行。", StatusTone.Warning);
                 return false;
@@ -554,7 +553,7 @@ public partial class MainWindow : Window
         EnsureProcessingAvailable();
         var ids = ViewModel.Recordings.Where(row => requested.Contains(row.Id) && CanStart(row)).Select(x => x.Id).ToArray();
         if (ids.Length == 0) return;
-        if (string.IsNullOrWhiteSpace(ViewModel.Settings.ApiBaseUrl) || !ViewModel.SettingsService.HasApiKey) { Navigate(AppPage.Settings); SetStatus("请填写转写服务地址与密钥，保存后回到全部录音开始。", StatusTone.Warning); return; }
+        if (string.IsNullOrWhiteSpace(ViewModel.Settings.ApiBaseUrl) || !ViewModel.SettingsService.HasMatchingSpeechKey(ViewModel.Settings)) { Navigate(AppPage.Settings); SetStatus("请填写转写服务地址与密钥，保存后回到全部录音开始。", StatusTone.Warning); return; }
         await ViewModel.Engine.EnqueueAsync(ids);
         await ViewModel.RefreshAsync();
         SetStatus($"已将 {ids.Length} 项录音加入转写队列。" + (ViewModel.Engine.IsPaused ? "队列已暂停，请恢复转写后继续。" : "处理期间可以继续查看其他会议。"), StatusTone.Success);
@@ -597,7 +596,7 @@ public partial class MainWindow : Window
                 && endpoint.Scheme == Uri.UriSchemeHttps && endpoint.UserInfo.Length == 0
                 && endpoint.Query.Length == 0 && endpoint.Fragment.Length == 0
                 && !string.IsNullOrWhiteSpace(ViewModel.Settings.Model)
-                && !string.IsNullOrWhiteSpace(ViewModel.SettingsService.LoadApiKey())) return true;
+                && ViewModel.SettingsService.HasMatchingSpeechKey(ViewModel.Settings)) return true;
         }
         catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException) { }
         Navigate(AppPage.Settings);
@@ -626,6 +625,7 @@ public partial class MainWindow : Window
 
     private void UpdatePauseState()
     {
+        UpdateAutomaticRunState();
         var paused = ViewModel.Engine.IsPaused;
         PauseButton.Content = paused ? "恢复转写" : "暂停转写";
         var rows = ViewModel.Recordings;

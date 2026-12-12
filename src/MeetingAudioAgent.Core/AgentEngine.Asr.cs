@@ -6,6 +6,7 @@ using MeetingAudioAgent.Core.Contracts;
 using MeetingAudioAgent.Core.Domain;
 using MeetingAudioAgent.Core.Intake;
 using MeetingAudioAgent.Core.Settings;
+using MeetingAudioAgent.Core.Storage;
 
 namespace MeetingAudioAgent.Core;
 
@@ -51,9 +52,11 @@ public sealed partial class AgentEngine
                 var wait = AsrIdleWait;
                 if (!paused)
                 {
-                    var recordings = store.GetLibraryRecordings();
-                    if (preparation is null && recordings.FirstOrDefault(recording => recording.State == RecordingState.Queued) is { } next)
-                        preparation = Task.Run(() => PrepareRecordingAsync(next));
+                    var recordings = store.GetAsrWorkRecordings();
+                    if (preparation is null && recordings.FirstOrDefault(recording => recording.State == RecordingState.Queued) is { } next
+                        && store.FindRecording(next.Id) is { State: RecordingState.Queued, CombinedRecordingId: null } queued
+                        && store.GetRecordingExclusion(next.Id) is null)
+                        preparation = Task.Run(() => PrepareRecordingAsync(queued));
                     wait = StageReadyRequests(recordings);
                 }
                 asrInFlight = active.Count != 0 || preparation is not null;
@@ -78,9 +81,12 @@ public sealed partial class AgentEngine
     private static bool CanSend(Recording recording, Chunk chunk) => CanProcess(recording)
         && (recording.State != RecordingState.Uncertain || chunk.ManualRetryRequested);
 
-    internal static TimeSpan? GetAsrRequestDelay(Recording recording, Chunk chunk, DateTimeOffset now)
+    internal static TimeSpan? GetAsrRequestDelay(Recording recording, Chunk chunk, DateTimeOffset now) =>
+        CanProcess(recording) ? GetAsrRequestDelay(recording.State, chunk, now) : null;
+
+    private static TimeSpan? GetAsrRequestDelay(RecordingState state, Chunk chunk, DateTimeOffset now)
     {
-        if (chunk.State != ChunkState.Pending || !CanSend(recording, chunk)) return null;
+        if (chunk.State != ChunkState.Pending || state == RecordingState.Uncertain && !chunk.ManualRetryRequested) return null;
         return chunk.NextAttemptAtUtc is { } due && due > now ? due - now : TimeSpan.Zero;
     }
 
@@ -97,7 +103,7 @@ public sealed partial class AgentEngine
         lifetime.Token.ThrowIfCancellationRequested();
     }
 
-    private TimeSpan StageReadyRequests(IReadOnlyList<Recording> recordings)
+    private TimeSpan StageReadyRequests(IReadOnlyList<SqliteRepository.AsrWorkItem> recordings)
     {
         var now = DateTimeOffset.UtcNow;
         var networkDelay = Interlocked.Read(ref networkRetryTicks) - now.UtcTicks;
@@ -109,7 +115,7 @@ public sealed partial class AgentEngine
             2 * AppSettings.AsrDefaultInFlightLimit - active.Count);
         if (Volatile.Read(ref networkFailures) >= 3) capacity = Math.Min(capacity, 1);
         if (capacity <= 0) return AsrIdleWait;
-        var eligible = recordings.Where(CanProcess).ToDictionary(recording => recording.Id);
+        var eligible = recordings.Where(item => item.State != RecordingState.Queued).ToDictionary(item => item.Id, item => item.State);
         foreach (var id in lastScheduled.Keys.Where(id => !eligible.ContainsKey(id)).ToArray()) lastScheduled.Remove(id);
         if (eligible.Count == 0) return AsrIdleWait;
 
@@ -117,8 +123,8 @@ public sealed partial class AgentEngine
         var ready = new List<Chunk>();
         foreach (var chunk in store.GetPendingAsrChunks())
         {
-            if (active.ContainsKey(chunk.Id) || !eligible.TryGetValue(chunk.RecordingId, out var recording)
-                || GetAsrRequestDelay(recording, chunk, now) is not { } delay) continue;
+            if (active.ContainsKey(chunk.Id) || !eligible.TryGetValue(chunk.RecordingId, out var state)
+                || GetAsrRequestDelay(state, chunk, now) is not { } delay) continue;
             if (delay == TimeSpan.Zero) ready.Add(chunk);
             else if (delay < wait) wait = delay;
         }
@@ -187,6 +193,16 @@ public sealed partial class AgentEngine
             if (!recording.RecordingFilterChecked && !await ScreenLegacyAsrJobAsync(recording.Id).ConfigureAwait(false)) return;
             var config = recording.ProcessingConfigJson is { } json ? JsonSerializer.Deserialize<ProcessingConfig>(json) : null;
             var request = new AsrRequest(chunk, config);
+            void BeginAttempt()
+            {
+                var checkpoint = new Attempt(Guid.NewGuid(), chunk.Id, store.GetAttempts(chunk.Id).Count + 1,
+                    AttemptState.InFlight, DateTimeOffset.UtcNow,
+                    RawResponsePath: Path.Combine(paths.ResponsesDirectory, Guid.NewGuid().ToString("N") + ".json"));
+                // Commit before the first byte may reach the remote service. Waiting work has no attempt row.
+                store.SaveAsrCheckpoint(chunk with { State = ChunkState.Requesting, Error = null, NextAttemptAtUtc = null }, checkpoint);
+                attempt = checkpoint;
+            }
+
             Task<AsrResponse?> Submit(Func<Task<AsrResponse>> send) => asrPacer.SendAsync(() =>
             {
                 if (paused || lifetime.IsCancellationRequested || DateTimeOffset.UtcNow.UtcTicks < Interlocked.Read(ref networkRetryTicks)) return null;
@@ -202,19 +218,14 @@ public sealed partial class AgentEngine
                 }
                 if (paused || lifetime.IsCancellationRequested || DateTimeOffset.UtcNow.UtcTicks < Interlocked.Read(ref networkRetryTicks)) return null;
 
-                var checkpoint = new Attempt(Guid.NewGuid(), chunk.Id, store.GetAttempts(chunk.Id).Count + 1,
-                    AttemptState.InFlight, DateTimeOffset.UtcNow,
-                    RawResponsePath: Path.Combine(paths.ResponsesDirectory, Guid.NewGuid().ToString("N") + ".json"));
-                // Commit before the first byte may reach the remote service. Waiting work has no attempt row.
-                store.SaveAsrCheckpoint(chunk with { State = ChunkState.Requesting, Error = null, NextAttemptAtUtc = null }, checkpoint);
-                attempt = checkpoint;
+                if (asr is not DashScopeClient) BeginAttempt();
                 var response = send();
                 Changed(recording.Id);
                 return response;
             }, lifetime.Token);
 
             var response = asr is DashScopeClient dashScope
-                ? await dashScope.TranscribeScheduledAsync(request, Submit, lifetime.Token).ConfigureAwait(false)
+                ? await dashScope.TranscribeScheduledAsync(request, Submit, lifetime.Token, BeginAttempt).ConfigureAwait(false)
                 : await Submit(() => asr.TranscribeAsync(request, lifetime.Token)).ConfigureAwait(false);
             work.AwaitingResponse = false;
             WakePump(); // frees a preparation slot before this work finishes
@@ -239,7 +250,7 @@ public sealed partial class AgentEngine
             var failed = current with { State = ChunkState.ConfigurationError, Error = ex.Message, NextAttemptAtUtc = null, ManualRetryRequested = false };
             if (attempt is null) store.SaveChunk(failed);
             else store.SaveAsrCheckpoint(failed, attempt with { State = AttemptState.Failed, EndedAt = DateTimeOffset.UtcNow, Error = ex.Message });
-            Pause();
+            // Invalid job-specific snapshots must not stop other recordings. HTTP 401/403 still pause the queue.
             RefreshRecording(chunk.RecordingId);
         }
         catch (OperationCanceledException) when (attempt is null && lifetime.IsCancellationRequested) { }
@@ -410,7 +421,9 @@ public sealed partial class AgentEngine
         {
             var rejection = AsrRequestPacer.Classify(response);
             var maxRetries = settings.MaxRateLimitRetries;
-            var status = $"HTTP {response.StatusCode}";
+            var status = response.StatusCode == 429 && rejection == AsrRejectionKind.None
+                ? "语音服务额度已用尽（HTTP 429）" + Net.ServiceQuota.ResetHint(response.RawJson, null)
+                    + "，待额度恢复后重试失败片段" : $"HTTP {response.StatusCode}";
             var detail = rejection switch
             {
                 AsrRejectionKind.Concurrency => "服务并发限流",
@@ -453,6 +466,8 @@ public sealed partial class AgentEngine
     private async Task PublishAsrResultAsync(Chunk chunk, CancellationToken ct)
     {
         var stateAfterResponse = RefreshRecording(chunk.RecordingId);
+        if (stateAfterResponse == RecordingState.Completed)
+            await TryEnrollMeetingPageVoicesAsync(chunk.RecordingId, ct).ConfigureAwait(false);
         if (chunk.Channel == AudioChannel.Mixed && stateAfterResponse == RecordingState.Transcribing)
             ScheduleTranscriptExport(chunk.RecordingId);
         else

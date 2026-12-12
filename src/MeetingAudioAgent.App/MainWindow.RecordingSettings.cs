@@ -32,6 +32,12 @@ public partial class MainWindow
                 "microphoneDeviceId" => options with { MicrophoneDeviceId = value.GetString() ?? "" },
                 "rememberMicrophoneDevice" => options with { RememberMicrophoneDevice = value.GetBoolean() },
                 "followMeetingMicrophoneMute" => options with { FollowMeetingMicrophoneMute = value.GetBoolean() },
+                "meetingPageSpeakerLabelsEnabled" => options with { MeetingPageSpeakerLabelsEnabled = value.GetBoolean(),
+                    WriteMeetingPageVoices = value.GetBoolean() && options.WriteMeetingPageVoices },
+                "learnVoiceFromMeetingPage" => options with { LearnVoiceFromMeetingPage = value.GetBoolean(),
+                    WriteMeetingPageVoices = value.GetBoolean() && options.WriteMeetingPageVoices },
+                "writeMeetingPageVoices" => options with { WriteMeetingPageVoices = value.GetBoolean()
+                    && options.LearnVoiceFromMeetingPage && options.MeetingPageSpeakerLabelsEnabled },
                 _ => throw new ArgumentException("未知录音设置。")
             });
         }

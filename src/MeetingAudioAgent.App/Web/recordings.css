@@ -127,3 +127,14 @@ body.compact .day-h { padding: 8px 4px; }
 .state.ok { background: none; padding: 0; color: var(--ink-3); font-weight: 400; }
 .state.ok .i { display: none; }
 .state.ok::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--success-ink); margin-right: 6px; flex: none; }
+
+.switch.waiting i { background: var(--warning-ink); }
+.switch.waiting { color: var(--warning-ink); }
+.minutes-failures { flex-wrap: wrap; }
+.minutes-failures .grow { flex: 1 1 260px; min-width: 0; overflow-wrap: anywhere; }
+.minutes-retry { display: flex; gap: 8px; flex-wrap: wrap; }
+.minutes-failures small { margin-top: 2px; }
+@media (max-width: 680px) {
+  .minutes-failures { gap: 8px; }
+  .minutes-failures .grow { flex-basis: 100%; }
+}

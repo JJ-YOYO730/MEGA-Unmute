@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json.Nodes;
+using MeetingAudioAgent.Core.Domain;
 
 namespace MeetingAudioAgent.Core.Meetings;
 
@@ -33,7 +34,17 @@ public sealed class MinutesReaderSpeakers
         while (reserved.Contains(nextNumber)) nextNumber++;
     }
 
-    public string Display(MeetingLine line) => ConfirmedName(line) ?? NumberedName(IdentityKey(line));
+    public string Display(MeetingLine line)
+    {
+        if (ConfirmedName(line) is { } confirmed) return confirmed;
+        var observed = line.MeetingPageSpeakerName ?? line.DingTalkSpeakerName;
+        return observed is not null
+            ? $"{observed} · {line.MeetingPageSpeakerSource ?? DingTalkSpeakerAlignment.SourceName}"
+            : DisplayParticipant(line);
+    }
+
+    // A per-line platform observation must not rename an entire acoustic speaker group.
+    internal string DisplayParticipant(MeetingLine line) => ConfirmedName(line) ?? NumberedName(IdentityKey(line));
 
     public string[] ExcerptNames(MinutesVersion version, JsonObject data, MeetingTranscript? frozenSource)
     {

@@ -39,7 +39,8 @@ public sealed partial class MeetingMinutesCoordinator
                     {
                         var settingsChanged = Interlocked.Exchange(ref settingsChangePending, 0) != 0;
                         var current = new SourceMonitorSnapshot(sourceVersion, people, Zone, Configuration,
-                            settings.AutoGenerateMinutes, credentials.HasTextApiKey, settings.OutputDirectory);
+                            settings.AutoGenerateMinutes, credentials.HasTextApiKey, settings.OutputDirectory,
+                            engine.DingTalkSpeakerLabelsEnabled, engine.MeetingPageSpeakerLabelsEnabled);
                         scanned = settingsChanged || backgroundError is not null || !current.Matches(previous);
                         changed = settingsChanged || backgroundError is not null;
                         if (scanned)
@@ -61,7 +62,7 @@ public sealed partial class MeetingMinutesCoordinator
                                 .Where(entry => !excluded.Contains(entry.Key))
                                 .Select(entry => repository.GetMeeting(entry.Key)).OfType<StoredMeeting>();
                             foreach (var meeting in candidates)
-                                changed |= ReconcileArchive(meeting, backgroundScan: true);
+                                changed |= ReconcileArchive(meeting, backgroundScan: true, startup: previous is null && !settingsChanged);
                         }
                         // Keep the pre-read version so that a commit during this scan triggers the next one.
                         previous = current;
@@ -95,11 +96,14 @@ public sealed partial class MeetingMinutesCoordinator
     }
 
     private sealed record SourceMonitorSnapshot(long Version, IReadOnlyDictionary<Guid, string> PersonNames,
-        string Zone, TextApiConfiguration Configuration, bool AutoGenerate, bool HasCredential, string OutputDirectory)
+        string Zone, TextApiConfiguration Configuration, bool AutoGenerate, bool HasCredential, string OutputDirectory,
+        bool DingTalkLabelsEnabled, bool MeetingPageLabelsEnabled)
     {
         internal bool Matches(SourceMonitorSnapshot? other) => other is not null && Version == other.Version
             && Zone == other.Zone && Configuration == other.Configuration && AutoGenerate == other.AutoGenerate
             && HasCredential == other.HasCredential && OutputDirectory == other.OutputDirectory
+            && DingTalkLabelsEnabled == other.DingTalkLabelsEnabled
+            && MeetingPageLabelsEnabled == other.MeetingPageLabelsEnabled
             && PersonNames.Count == other.PersonNames.Count
             && PersonNames.All(person => other.PersonNames.TryGetValue(person.Key, out var name) && name == person.Value);
     }

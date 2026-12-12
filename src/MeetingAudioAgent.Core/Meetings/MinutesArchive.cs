@@ -8,14 +8,26 @@ using MeetingAudioAgent.Core.Intake;
 
 namespace MeetingAudioAgent.Core.Meetings;
 
-internal sealed class MinutesArchive(string dataRoot)
+internal sealed partial class MinutesArchive(string dataRoot)
 {
     private const string ArchiveName = "会议纪要";
     private const string InvalidFileCharacters = "\\/:*?\"<>|";
     private const string DirectoryDigest = "directory";
-    private static readonly object Gate = new();
+    private static object Gate => MeetingArchiveFolders.Gate;
     private static readonly StringComparer FileNames = StringComparer.OrdinalIgnoreCase;
-    private readonly string indexPath = Path.Combine(dataRoot, "minutes-archive-index.json");
+    private string indexPath => Path.Combine(dataRoot, "minutes-archive-index.json");
+
+    internal IEnumerable<MeetingArchiveFolders.Slot> Reservations()
+    {
+        foreach (var entry in ReadIndex().Where(e => e.Current.Location.FileName is not null))
+        {
+            var current = entry.Current.Location;
+            yield return new(entry.MeetingId, entry.Root, current.Week, current.Stem, entry.Requested.Stem, true);
+            foreach (var old in entry.Retired)
+                yield return new(entry.MeetingId, entry.Root, old.Location.Week, old.Location.Stem, old.Location.Stem, false);
+        }
+    }
+
 
     internal static string GetDirectory(string outputDirectory, string recordingName, Guid meetingId)
     {
@@ -30,8 +42,23 @@ internal sealed class MinutesArchive(string dataRoot)
         return Path.Combine(Path.GetFullPath(outputDirectory), ArchiveName, $"{stem}_{meetingId:N}");
     }
 
+    // An unchanged, already indexed version may predate the shared folder scheme.
+    // A startup scan should leave it at its verified location. An explicit refresh, title
+    // change, or a new version can then reconcile this meeting without touching other IDs.
+    internal string? ExistingLocation(string outputDirectory, MinutesVersion version)
+    {
+        var root = ArchiveRoot(outputDirectory);
+        lock (Gate)
+        {
+            var entry = FindEntry(ReadIndex(), root, version.MeetingId);
+            if (entry is null || entry.Retired.Length != 0 || entry.Current.Before != default
+                || entry.Current.Digests.Html != ArchiveContent.For(version).Digests.Html) return null;
+            return ReadDigests(root, entry.Current.Location).Html == entry.Current.Digests.Html ? root : null;
+        }
+    }
+
     internal string? Save(string outputDirectory, DateOnly? meetingDay, string title, MinutesVersion version,
-        TimeOnly? startTime = null, long? durationMs = null)
+        TimeOnly? startTime = null, long? durationMs = null, IEnumerable<string>? ownedRaw = null)
     {
         if (version.IsPartial)
             return null;
@@ -43,9 +70,7 @@ internal sealed class MinutesArchive(string dataRoot)
         {
             var entries = ReadIndex();
             var previous = FindEntry(entries, root, version.MeetingId);
-            if (previous is null && FindExistingHtml(entries, root, requested, content.Digests, version.MeetingId) is { } old)
-                previous = new(root, version.MeetingId, old, new(old, content.Digests, default), []);
-            return StoreHtml(entries, root, version.MeetingId, requested, previous, content);
+            return StoreHtml(entries, root, version.MeetingId, requested, previous, content, ownedRaw);
         }
     }
 
@@ -61,18 +86,21 @@ internal sealed class MinutesArchive(string dataRoot)
         {
             var entries = ReadIndex();
             var previous = FindEntry(entries, root, version.MeetingId);
+            if (previous?.Hidden == true) return null;
             if (previous is not null)
             {
                 if (!Directory.Exists(root) || !IsPlainPath(root)) return null;
                 if (SameLocation(previous.Current.Location, requested)
                     && previous.Current.Before == default && previous.Retired.Length == 0
-                    && File.Exists(HtmlPath(root, previous.Current.Location)))
+                    && File.Exists(HtmlPath(root, previous.Current.Location))
+                    && IsPlainPath(HtmlPath(root, previous.Current.Location)))
                     return root;
 
                 foreach (var source in previous.Retired.Prepend(previous.Current))
                     if (ReadOwnedHtml(root, source) is { } bytes)
                         return StoreHtml(entries, root, version.MeetingId, requested, previous, bytes);
-                return root;
+                var prior = HtmlPath(root, previous.Current.Location);
+                return File.Exists(prior) && IsPlainPath(prior) ? root : null;
             }
 
             var digests = ArchiveContent.For(version).Digests;
@@ -86,7 +114,11 @@ internal sealed class MinutesArchive(string dataRoot)
                     match = FindExistingHtml(entries, root, requested, saved, version.MeetingId);
                 }
             }
-            if (match is null) return null;
+            if (match is null)
+            {
+                var source = FindLegacyContent(entries, root, version, meetingDay, startTime, legacyDirectory, savedArtifact);
+                return source is null ? null : StoreHtml(entries, root, version.MeetingId, requested, null, source);
+            }
             var target = new ArchiveTarget(match, digests, default);
             return ReadOwnedHtml(root, target) is { } owned
                 ? StoreHtml(entries, root, version.MeetingId, requested, new(root, version.MeetingId, match, target, []), owned)
@@ -95,9 +127,9 @@ internal sealed class MinutesArchive(string dataRoot)
     }
 
     private string StoreHtml(List<ArchiveEntry> entries, string root, Guid id, ArchiveLocation requested,
-        ArchiveEntry? previous, ArchiveContent content)
+        ArchiveEntry? previous, ArchiveContent content, IEnumerable<string>? ownedRaw = null)
     {
-        var location = SelectLocation(entries, root, requested, content.Digests, previous, id);
+        var location = SelectLocation(entries, root, requested, content.Digests, previous, id, ownedRaw);
         var existing = ReadDigests(root, location);
         if (!CanUse(existing, content.Digests, TrackedTarget(previous, location), previous is null))
             throw new IOException("会议纪要归档文件已被其他程序修改。");
@@ -114,7 +146,9 @@ internal sealed class MinutesArchive(string dataRoot)
         retired.RemoveAll(target => SameLocation(target.Location, location));
 
         var target = new ArchiveTarget(location, content.Digests, existing);
-        var pending = new ArchiveEntry(root, id, requested, target, retired.ToArray());
+        var edited = previous?.Edited?.Where(item => !SameLocation(item, location) && File.Exists(HtmlPath(root, item)))
+            .ToList() ?? [];
+        var pending = new ArchiveEntry(root, id, requested, target, retired.ToArray()) { Edited = edited.ToArray() };
         WriteEntry(entries, previous, pending);
         WriteIfChanged(HtmlPath(root, location), content.Html, content.Digests.Html!, existing.Html);
         if (retired.Count > 0 && ReadDigests(root, location).Html != content.Digests.Html)
@@ -123,11 +157,12 @@ internal sealed class MinutesArchive(string dataRoot)
         {
             var oldPath = HtmlPath(root, old.Location);
             DeleteIfOwned(oldPath, old.Digests.Html, old.Before.Html);
+            if (File.Exists(oldPath)) edited.Add(old.Location);
             DeleteEmpty(Path.GetDirectoryName(oldPath)!);
             if (!FileNames.Equals(old.Location.Week, location.Week))
                 DeleteEmpty(Path.Combine(root, old.Location.Week));
         }
-        WriteEntry(entries, pending, pending with { Current = target with { Before = default }, Retired = [] });
+        WriteEntry(entries, pending, pending with { Current = target with { Before = default }, Retired = [], Edited = edited.Distinct().ToArray() });
         return root;
     }
 
@@ -141,40 +176,97 @@ internal sealed class MinutesArchive(string dataRoot)
         return content.Digests.Html == target.Digests.Html ? content : null;
     }
 
+    internal (string? FilePath, string? DirectoryPath, string? Warning) Inspect(Guid id, string directory)
+    {
+        lock (Gate)
+        {
+            var target = ResolveTargetPath(directory, id);
+            if (target is null) return (null, null, "纪要归档目录不可用，请检查保存位置。");
+            if (!File.Exists(target)) return (null, target, "纪要文件缺失，可打开归档目录核对。");
+            var folder = Path.GetDirectoryName(target);
+            var entry = FindEntry(ReadIndex(), Path.GetFullPath(directory), id);
+            if (entry is null) return (target, folder, null);
+            if (ReadDigest(target) != entry.Current.Digests.Html)
+                return (null, folder, "纪要文件已被外部修改，请核对归档目录。");
+            var edited = entry.Edited?.Select(location => HtmlPath(entry.Root, location)).FirstOrDefault(File.Exists);
+            var warning = edited is not null ? $"已保留手工修改的旧纪要，可能含已排除的内容。请核对 {edited}"
+                : entry.Retired.Length > 0 ? "旧纪要待清理，请解除文件占用。" : null;
+            return (target, folder, warning);
+        }
+    }
+
     internal string? ResolveTargetPath(string directory, Guid meetingId)
     {
         if (!Directory.Exists(directory) || !IsPlainPath(directory)) return null;
         string? html = null;
         lock (Gate)
         {
-            if (FindEntry(ReadIndex(), Path.GetFullPath(directory), meetingId) is { } entry)
+            if (FindEntry(ReadIndex(), Path.GetFullPath(directory), meetingId) is { Hidden: false } entry)
                 html = HtmlPath(entry.Root, entry.Current.Location);
         }
         if (html is null)
             html = Path.Combine(directory, ArchiveName + ".html");
         if (File.Exists(html) && IsPlainPath(html)) return html;
+        if (FileNames.Equals(Path.GetFileName(html), ArchiveName + ".html") &&
+            File.Exists(Path.ChangeExtension(html, ".txt")) && IsPlainPath(Path.ChangeExtension(html, ".txt")))
+            return Path.ChangeExtension(html, ".txt");
         var folder = Path.GetDirectoryName(html);
         if (folder is not null && Directory.Exists(folder) && IsPlainPath(folder)) return folder;
+        if (folder is not null && Path.GetDirectoryName(folder) is { } bucket && Directory.Exists(bucket) &&
+            IsPlainPath(bucket) && PathPolicy.IsWithin(bucket, directory)) return bucket;
         return directory;
     }
 
-    internal void Retire(Guid meetingId)
+    // An exclusion hides the managed file immediately. Keep a reference to manual
+    // copies across refresh/restart, without retaining authority to delete them.
+    // A permanent library purge forgets these references as well.
+    internal string? Retire(Guid meetingId, bool rememberEdits = false)
     {
         lock (Gate)
         {
             var entries = ReadIndex();
             var removed = entries.FindAll(entry => entry.MeetingId == meetingId);
-            if (removed.Count == 0) return;
+            if (removed.Count == 0) return null;
+            string? kept = null;
             foreach (var entry in removed)
+            {
+                entries.Remove(entry);
+                var edited = (entry.Edited ?? []).Where(loc => File.Exists(HtmlPath(entry.Root, loc))).ToList();
+                if (edited.Count > 0) kept ??= HtmlPath(entry.Root, edited[0]);
+                var legacy = new List<ArchiveTarget>();
                 foreach (var target in entry.Retired.Prepend(entry.Current))
                 {
+                    if (target.Location.FileName is null)
+                    {
+                        var (html, text) = LegacyPair(entry.Root, target.Location);
+                        DeleteIfOwned(text, target.Digests.Text, target.Before.Text);
+                        DeleteIfOwned(html, target.Digests.Html, target.Before.Html);
+                        if (File.Exists(html) || File.Exists(text))
+                        {
+                            kept ??= File.Exists(html) ? html : text;
+                            legacy.Add(new(target.Location, default, default));
+                        }
+                        continue;
+                    }
                     var htmlPath = HtmlPath(entry.Root, target.Location);
                     DeleteIfOwned(htmlPath, target.Digests.Html, target.Before.Html);
+                    if (File.Exists(htmlPath))
+                    {
+                        kept ??= htmlPath;
+                        edited.Add(target.Location);
+                    }
                     DeleteEmpty(Path.GetDirectoryName(htmlPath)!);
                     DeleteEmpty(Path.Combine(entry.Root, target.Location.Week));
                 }
-            entries.RemoveAll(entry => entry.MeetingId == meetingId);
+                if (!rememberEdits) continue;
+                if (edited.Count > 0)
+                    entries.Add(entry with { Current = new(edited[0], default, default), Retired = [],
+                        Edited = edited.Distinct().ToArray(), Hidden = true });
+                else if (legacy.Count > 0)
+                    entries.Add(entry with { Current = legacy[0], Retired = legacy.Skip(1).ToArray(), Hidden = true });
+            }
             AtomicFile.WriteAllText(indexPath, JsonSerializer.Serialize(entries));
+            return kept;
         }
     }
 
@@ -216,41 +308,36 @@ internal sealed class MinutesArchive(string dataRoot)
             UnifiedArchiveLayout.FolderStem(meetingDay, startTime, title),
             UnifiedArchiveLayout.MinutesFileName(meetingDay, title));
 
-    private static ArchiveLocation SelectLocation(List<ArchiveEntry> entries, string root, ArchiveLocation requested,
-        ArchiveDigests content, ArchiveEntry? previous, Guid meetingId)
+    private ArchiveLocation SelectLocation(List<ArchiveEntry> entries, string root, ArchiveLocation requested,
+        ArchiveDigests content, ArchiveEntry? previous, Guid meetingId, IEnumerable<string>? ownedRaw)
     {
         var weekDir = Path.Combine(root, requested.Week);
-        if (!IsPlainPath(weekDir))
-            throw new IOException("会议纪要归档目录已被链接占用。");
-
-        if (previous is not null && MatchesRequest(previous.Current.Location, requested)
-            && CanWrite(entries, root, previous.Current.Location, content, previous, meetingId))
-            return previous.Current.Location;
-
-        if (CanWrite(entries, root, requested, content, previous, meetingId))
-            return requested;
-
-        for (var number = 2; ; number++)
+        if (!IsPlainPath(weekDir) || File.Exists(weekDir))
+            throw new IOException("会议纪要归档目录已被文件或链接占用。");
+        var folders = new MeetingArchiveFolders(dataRoot, root, meetingId, ownedRaw);
+        foreach (var stem in folders.Candidates(requested.Week, requested.Stem))
         {
-            var collision = requested with { Stem = FormattableString.Invariant($"{requested.Stem}-{number:00}") };
-            if (CanWrite(entries, root, collision, content, previous, meetingId))
-                return collision;
+            var location = requested with { Stem = stem };
+            if (previous is not null && SameLocation(previous.Requested, requested) &&
+                FileNames.Equals(previous.Current.Location.Stem, stem) &&
+                CanWrite(entries, root, previous.Current.Location, content, previous, meetingId))
+                return previous.Current.Location;
+            if (CanWrite(entries, root, location, content, previous, meetingId)) return location;
+            // A user-edited HTML remains beside this meeting. It must never force its text into another meeting.
+            if (previous is null || !FileNames.Equals(previous.Current.Location.Stem, stem)) continue;
+            for (var n = 2; n <= 10000; n++)
+            {
+                var alternative = location with { FileName = MeetingArchiveFolders.NumberedFile(requested.EffectiveFileName, n) };
+                if (CanWrite(entries, root, alternative, content, previous, meetingId)) return alternative;
+            }
         }
+        throw new IOException("无法安全分配纪要归档目录。");
     }
 
-    private static bool MatchesRequest(ArchiveLocation location, ArchiveLocation requested)
-    {
-        if (!FileNames.Equals(location.Week, requested.Week)) return false;
-        if (!FileNames.Equals(location.EffectiveFileName, requested.EffectiveFileName)) return false;
-        if (FileNames.Equals(location.Stem, requested.Stem)) return true;
-        return location.Stem.StartsWith(requested.Stem + "-", StringComparison.OrdinalIgnoreCase)
-            && int.TryParse(location.Stem.AsSpan(requested.Stem.Length + 1), NumberStyles.None, CultureInfo.InvariantCulture, out var suffix)
-            && suffix >= 2;
-    }
-
-    private static ArchiveLocation? FindExistingHtml(List<ArchiveEntry> entries, string root, ArchiveLocation requested,
+    private ArchiveLocation? FindExistingHtml(List<ArchiveEntry> entries, string root, ArchiveLocation requested,
         ArchiveDigests content, Guid meetingId) =>
-        IsAvailable(entries, root, requested, meetingId) && ReadDigests(root, requested).Html == content.Html
+        new MeetingArchiveFolders(dataRoot, root, meetingId).CanUse(requested.Week, requested.Stem, allowUntracked: true)
+        && IsAvailable(entries, root, requested, meetingId) && ReadDigests(root, requested).Html == content.Html
             ? requested
             : null;
 
@@ -280,7 +367,7 @@ internal sealed class MinutesArchive(string dataRoot)
         && FileNames.Equals(left.EffectiveFileName, right.EffectiveFileName);
 
     private static ArchiveEntry? FindEntry(List<ArchiveEntry> entries, string root, Guid meetingId) =>
-        entries.Find(entry => entry.MeetingId == meetingId && FileNames.Equals(entry.Root, root));
+        entries.Find(entry => entry.Current.Location.FileName is not null && entry.MeetingId == meetingId && FileNames.Equals(entry.Root, root));
 
     private List<ArchiveEntry> ReadIndex()
     {
@@ -288,10 +375,11 @@ internal sealed class MinutesArchive(string dataRoot)
         {
             if (!IsPlainPath(indexPath)) throw new IOException("会议纪要归档索引路径已被链接占用。");
             var entries = JsonSerializer.Deserialize<List<ArchiveEntry>>(File.ReadAllText(indexPath));
-            if (entries is null || entries.Any(entry => entry is null || string.IsNullOrWhiteSpace(entry.Root)
+            if (entries is null || entries.Any(entry => entry is null || entry.MeetingId == Guid.Empty || string.IsNullOrWhiteSpace(entry.Root)
                 || !Path.IsPathFullyQualified(entry.Root) || !FileNames.Equals(Path.GetFullPath(entry.Root), entry.Root)
                 || entry.Requested is null || entry.Current is null
                 || entry.Retired is null || !IsSafeLocation(entry.Requested) || !IsSafeLocation(entry.Current.Location)
+                || entry.Edited?.Any(item => !IsSafeLocation(item)) == true
                 || entry.Retired.Any(old => old is null || !IsSafeLocation(old.Location))))
                 throw new IOException("会议纪要归档索引内容无效。");
             return entries;
@@ -303,7 +391,7 @@ internal sealed class MinutesArchive(string dataRoot)
 
     private static bool IsSafeLocation(ArchiveLocation? location) => location is not null
         && IsSafeComponent(location.Week) && IsSafeComponent(location.Stem)
-        && (location.FileName is null || IsSafeComponent(location.FileName));
+        && (location.FileName is null || IsSafeComponent(location.FileName) && location.FileName.EndsWith(".html", StringComparison.OrdinalIgnoreCase));
 
     private static bool IsSafeComponent(string? segment) => !string.IsNullOrWhiteSpace(segment) && segment is not ("." or "..")
         && segment == segment.TrimEnd(' ', '.')
@@ -368,7 +456,7 @@ internal sealed class MinutesArchive(string dataRoot)
 
     private static void DeleteEmpty(string directory)
     {
-        if (!Directory.Exists(directory)) return;
+        if (!Directory.Exists(directory) || !IsPlainPath(directory)) return;
         try { Directory.Delete(directory, recursive: false); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
@@ -380,7 +468,13 @@ internal sealed class MinutesArchive(string dataRoot)
     }
     private readonly record struct ArchiveDigests(string? Html, string? Text);
     private sealed record ArchiveTarget(ArchiveLocation Location, ArchiveDigests Digests, ArchiveDigests Before);
-    private sealed record ArchiveEntry(string Root, Guid MeetingId, ArchiveLocation Requested, ArchiveTarget Current, ArchiveTarget[] Retired);
+    private sealed record ArchiveEntry(string Root, Guid MeetingId, ArchiveLocation Requested, ArchiveTarget Current, ArchiveTarget[] Retired)
+    {
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public ArchiveLocation[]? Edited { get; init; }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool Hidden { get; init; }
+    }
     private sealed record ArchiveContent(byte[] Html, ArchiveDigests Digests)
     {
         internal static ArchiveContent FromBytes(byte[] html) => new(html, new(Convert.ToHexString(SHA256.HashData(html)), null));

@@ -83,8 +83,9 @@ public sealed partial class AgentEngine
         var chunks = store.GetChunks(recordingId);
         var (raw, exclusions) = store.ReadTranscriptSpeech(recordingId);
         var projection = TranscriptSpeechProjection.Build(recording, chunks, raw);
-        var visible = new TranscriptSpeechFilter(exclusions).Visible(projection.Visible)
-            .Select(line => line.Id).ToHashSet();
+        var visibleLines = new TranscriptSpeechFilter(exclusions).Visible(projection.Visible);
+        var pageLabels = GetMeetingPageLabels(recording, chunks, visibleLines, projection.Visible);
+        var visible = visibleLines.Where(line => !pageLabels.ContainsKey(line.Id)).Select(line => line.Id).ToHashSet();
         var byChunk = raw.ToLookup(line => line.ChunkId);
         var available = chunks.Where(chunk => chunk.State == ChunkState.Completed && chunk.Sha256.Length == 64
             && File.Exists(chunk.WavPath)).ToDictionary(chunk => chunk.Id);

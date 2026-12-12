@@ -39,7 +39,7 @@
 .person-copy { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .person-meta { display: block; color: var(--ink-3); font-size: 13px; }
 .people-toolbar { display: flex; justify-content: space-between; align-items: center; gap: 4px; }
-.people-list { list-style: none; max-height: max(144px, calc(100vh - 304px)); overflow: auto; margin: 8px 0; padding: 4px; }
+.people-list { list-style: none; max-height: max(144px, calc(100vh - 352px)); overflow: auto; margin: 8px 0; padding: 4px; }
 .people-list button {
   display: flex; align-items: center; gap: 12px; width: 100%; min-height: 40px;
   border-radius: var(--r-ctl); padding: 4px 8px; text-align: left; overflow-wrap: anywhere;
@@ -201,6 +201,9 @@ button.person-fact-title:hover { color: var(--link); }
 .me-badges { justify-content: flex-start; column-gap: 28px; }
 .voice-tidy-entry { display: flex; align-items: center; gap: 8px; width: 100%; margin: 6px 0; padding: 8px 10px; border: 1px solid var(--sep);
   border-radius: 8px; background: var(--canvas); color: var(--ink); font: inherit; cursor: pointer; text-align: left; }
+#learningList { overflow-wrap: anywhere; }
+#learningList p { margin: 4px 0 0; }
+#learningList p:empty { display: none; }
 .voice-tidy-entry:hover { background: var(--fill); }
 .voice-tidy-entry span { flex: 1; }
 .voice-tidy-entry b { min-width: 20px; padding: 0 6px; border-radius: 10px; background: var(--accent); color: #fff; font-size: 12px; text-align: center; }

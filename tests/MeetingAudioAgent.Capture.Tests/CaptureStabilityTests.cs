@@ -9,7 +9,57 @@ public sealed class CaptureStabilityTests : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "MeetingAudioAgent.Capture.Tests", Guid.NewGuid().ToString("N"));
 
+    [Fact]
+    public void NewProfileEnablesMeetingAutomationAndHonorsSavedOptOuts()
+    {
+        var paths = new AppPaths(_root);
+        var service = new SettingsService(paths);
+        var settings = service.Load();
+        var capture = new CapturePreferences(paths, settings);
+        var options = capture.Load();
+        Assert.True(options.AutoRecordMeetings);
+        Assert.True(settings.AutoProcessNewRecordings);
+        Assert.True(settings.AutoGenerateMinutes);
+        Assert.False(options.MeetingPageSpeakerLabelsEnabled);
+        Assert.False(options.LearnVoiceFromMeetingPage);
+        Assert.False(options.WriteMeetingPageVoices);
+
+        settings.AutoProcessNewRecordings = false;
+        settings.AutoGenerateMinutes = false;
+        service.Save(settings);
+        capture.Save(options with { AutoRecordMeetings = false });
+        Assert.False(capture.Load().AutoRecordMeetings);
+        Assert.False(service.Load().AutoProcessNewRecordings);
+        Assert.False(service.Load().AutoGenerateMinutes);
+    }
+
     [Theory]
+    [InlineData(false, false, false)]
+    [InlineData(true, false, true)]
+    [InlineData(false, true, true)]
+    [InlineData(true, true, true)]
+    public void LegacySpeakerSwitchesMergeAndCanBeTurnedOff(bool dingTalk, bool otherPlatforms, bool expected)
+    {
+        Directory.CreateDirectory(_root);
+        var path = Path.Combine(_root, "capture-settings.json");
+        File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(new
+        {
+            DingTalkSpeakerLabelsEnabled = dingTalk,
+            MeetingPageSpeakerLabelsEnabled = otherPlatforms,
+            LearnVoiceFromMeetingPage = true
+        }));
+        var preferences = new CapturePreferences(new AppPaths(_root), new AppSettings());
+        var options = preferences.Load();
+        Assert.Equal(expected, options.MeetingPageSpeakerLabelsEnabled);
+        Assert.True(options.LearnVoiceFromMeetingPage);
+        Assert.False(options.WriteMeetingPageVoices);
+        preferences.Save(options with { MeetingPageSpeakerLabelsEnabled = false });
+        Assert.False(preferences.Load().MeetingPageSpeakerLabelsEnabled);
+        Assert.DoesNotContain("DingTalkSpeakerLabelsEnabled", File.ReadAllText(path));
+    }
+
+    [Theory]
+    [InlineData("app")]
     [InlineData("app.20261010-032122-176Z")]
     [InlineData("app.20261126-023316-435Z")]
     public void TrustsRegularFeishuExecutablesAcrossVersions(string version)
@@ -23,8 +73,13 @@ public sealed class CaptureStabilityTests : IDisposable
     {
         const string version = "app.20261126-023316-435Z";
         CreateExecutable(version);
+        CreateExecutable("app");
         foreach (var spoof in new[]
         {
+            Path.Combine(_root, "Feishu", "app", "nested", "Feishu.exe"),
+            Path.Combine(_root, "Feishu", "app", "Other.exe"),
+            Path.Combine(_root, "Feishu", "app ", "Feishu.exe"),
+            Path.Combine(_root, "Feishu", "application", "Feishu.exe"),
             Path.Combine("Feishu", version, "Feishu.exe"),
             Path.Combine(_root, "Feishu-copy", version, "Feishu.exe"),
             Path.Combine(_root, "other", "..", "Feishu", version, "Feishu.exe"),
@@ -41,12 +96,14 @@ public sealed class CaptureStabilityTests : IDisposable
     }
 
     [Theory]
-    [InlineData(0)]
-    [InlineData(1)]
-    [InlineData(2)]
-    public void RejectsReparsePointsAtEveryFeishuPathLevel(int level)
+    [InlineData("app", 0)]
+    [InlineData("app", 1)]
+    [InlineData("app", 2)]
+    [InlineData("app.20261126-023316-435Z", 0)]
+    [InlineData("app.20261126-023316-435Z", 1)]
+    [InlineData("app.20261126-023316-435Z", 2)]
+    public void RejectsReparsePointsAtEveryFeishuPathLevel(string version, int level)
     {
-        const string version = "app.20261126-023316-435Z";
         var executable = CreateExecutable(version);
         var segments = new[] { Path.Combine(_root, "Feishu"), Path.Combine(_root, "Feishu", version), executable };
         Assert.False(WindowsMeetingMute.IsTrustedFeishuExecutable(executable, _root, path =>

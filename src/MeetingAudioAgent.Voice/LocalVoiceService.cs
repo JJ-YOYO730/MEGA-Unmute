@@ -8,7 +8,7 @@ using MeetingAudioAgent.Core.Settings;
 namespace MeetingAudioAgent.Voice;
 
 /// <summary>Returns local identity suggestions only. The Core engine owns manual assignments and lock protection.</summary>
-public sealed partial class LocalVoiceService : IVoiceService, IMeetingVoiceService, IDisposable
+public sealed partial class LocalVoiceService : IVoiceService, IMeetingVoiceService, IMeetingPageVoiceEnrollment, IDisposable
 {
     private readonly AppPaths paths;
     private readonly AppSettings settings;
@@ -33,6 +33,13 @@ public sealed partial class LocalVoiceService : IVoiceService, IMeetingVoiceServ
     public Task MergePersonsAsync(Guid sourcePersonId,Guid targetPersonId,CancellationToken ct = default) => Run(() => repository.Merge(sourcePersonId,targetPersonId),ct);
     public Task DeletePersonAsync(Guid personId,CancellationToken ct = default) => Run(() => repository.Delete(personId),ct);
 
+    private VoiceVector[] ReferencesFor(HashSet<Guid> recordings)
+    {
+        var eligible = repository.Vectors().Where(v => !recordings.Any(v.FromMeeting)).ToArray();
+        var present = eligible.Select(v => v.SampleId).ToHashSet();
+        return eligible.Where(v => v.Learning?.ReferenceSamples.All(present.Contains) != false).ToArray();
+    }
+
     public Task<VoiceMatchResult> MatchAsync(VoiceMatchRequest request,CancellationToken ct = default) => Run(() =>
     {
         if (request.ClusteringOnly) return new VoiceMatchResult(null, null, null, "短发言仅用于会议内分组。");
@@ -40,7 +47,7 @@ public sealed partial class LocalVoiceService : IVoiceService, IMeetingVoiceServ
         {
             var status = Status(ct);
             if (!status.Available) return new VoiceMatchResult(null,null,null,status.Message) { RetryableFailure = true };
-            var vectors = repository.Vectors();
+            var vectors = ReferencesFor([request.RecordingId]);
             if (!vectors.Any(vector => vector.ModelVersion == ModelManifest.Version && vector.PreprocessingVersion == PreprocessingVersion))
                 return new VoiceMatchResult(null,null,null,"没有相同模型及预处理版本的已确认人物样本。");
             using var source = new FileStream(request.WavPath, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -107,8 +114,13 @@ public sealed partial class LocalVoiceService : IVoiceService, IMeetingVoiceServ
     }, ct);
 
     public Task<IReadOnlyList<VoiceClusterMatch>> MatchCachedMeetingAsync(IReadOnlyList<VoiceScopeEmbedding> scopes,
-        CancellationToken ct = default) => Run(() => VoiceMatcher.MatchMeeting(scopes, repository.Vectors(),
-            ModelManifest.Version, PreprocessingVersion, ct), ct);
+        CancellationToken ct = default) => Run(() =>
+    {
+        var recordings = scopes.Select(scope => scope.RecordingId).OfType<Guid>().ToHashSet();
+        var references = ReferencesFor(recordings);
+        return VoiceMatcher.MatchMeeting(scopes, references, ModelManifest.Version, PreprocessingVersion, ct,
+            settings.VoiceMatchThreshold, settings.VoiceMatchMargin);
+    }, ct);
 
     public Task<VoiceSampleInfo> RegisterSampleAsync(VoiceEnrollmentRequest request,CancellationToken ct = default) =>
         Run(() => RegisterSample(request, ct).Sample, ct);
@@ -159,8 +171,18 @@ public sealed partial class LocalVoiceService : IVoiceService, IMeetingVoiceServ
                 !sample.PausedForSourceCorrection &&
                 sample.Ranges.Any(prior => ranges.Any(range => Overlaps(prior, range)))))
             throw new InvalidOperationException("这段声音已归档给另一位人物，请到「人物」页核对归属。");
-        var enrolled = ReusableSamples(request, existing).Where(sample => !(sample.PausedForSourceCorrection && sample.Id == request.ReplacingPausedSampleId)).ToArray();
+        var enrolled = ReusableSamples(request, existing)
+            .Where(sample => !(sample.PausedForSourceCorrection &&
+                (sample.Id == request.ReplacingPausedSampleId || sample.FromAutomaticMeetingPage &&
+                    sample.ReviewReason == VoiceSampleInfo.MeetingPageRevokedReason))).ToArray();
         var covering = enrolled.Where(sample => sample.Ranges.Any(prior => ranges.Any(range => Overlaps(prior, range)))).ToArray();
+        foreach (var sample in covering.Where(sample => sample.FromAutomaticMeetingPage && (!sample.IsPaused || sample.IsMeetingCandidate)
+            && sample.Ranges.All(prior => ranges.Any(range => !range.IsOverlapping && range.StartMs <= prior.StartMs
+                && range.EndMs >= prior.EndMs))))
+        {
+            repository.ConfirmMeetingPageSample(sample);
+            covering[Array.IndexOf(covering, sample)] = sample with { FromAutomaticMeetingPage = false, IsPaused = false, ReviewReason = "" };
+        }
         var reused = covering.Where(sample => !sample.IsPaused).Select(sample => sample.Id).ToArray();
         ranges = UnenrolledRanges(ranges, covering);
         if (ranges.Count == 0 && covering.Length > 0)

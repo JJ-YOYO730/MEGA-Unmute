@@ -5,4 +5,4 @@ public enum ChunkState { Pending, Requesting, ResponseSaved, Completed, Failed, 
 public enum AttemptState { InFlight, ResponseSaved, Completed, Failed, Uncertain }
 public enum IdentitySource { Unknown, Suggested, Manual, GroupInherited }
 public enum CompletionPolicy { Stable, Strict }
-public enum ExportFormat { Txt, Markdown, Srt, Json }
+public enum ExportFormat { Txt, Markdown, Srt, Json, ShareJson }

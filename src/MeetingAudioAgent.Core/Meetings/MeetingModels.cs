@@ -5,6 +5,9 @@ namespace MeetingAudioAgent.Core.Meetings;
 public enum MinutesJobState { NotRequested, Queued, Generating, Completed, Failed, Uncertain }
 public enum MeetingStartTimeSource { Unknown, Filename, Manual, Capture }
 
+internal sealed record PreviousTextAttempt(bool Uncertain, bool Quota, DateTimeOffset? ResetAt,
+    string Destination, string ReviewKey);
+
 public sealed record MeetingSummary(Guid Id, string Title, string RecordingName,
     DateTimeOffset? StartUtc, DateTimeOffset? EndUtc, long? DurationMs, bool IsComplete,
     string CoverageMessage, MinutesJobState Status, bool NeedsUpdate, bool HasMinutes,
@@ -15,7 +18,19 @@ public sealed record MeetingSummary(Guid Id, string Title, string RecordingName,
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public string? ArchiveTargetPath { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal string? TranscriptOutputRoot { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal bool HasExcludedSpeakers { get; init; }
     public bool RequiresGenerationConfirmation { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal PreviousTextAttempt? PreviousService { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool CanRetryFailedMinutes { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool QuotaFailure => Status == MinutesJobState.Failed && Net.ServiceQuota.IsQuotaNotice(Error);
+    [System.Text.Json.Serialization.JsonIgnore]
+    public DateTimeOffset? QuotaResetAt => QuotaFailure ? Net.ServiceQuota.MessageResetAt(Error) : null;
     public string? MinutesPresentationVersion { get; init; }
     public ProcessingEstimate? Progress { get; init; }
     public bool HasHiddenMinutes { get; init; }
@@ -71,6 +86,8 @@ public sealed record RecordingTranscriptSnapshot(Recording Recording, IReadOnlyL
 {
     public string? SpeakerExclusionVersion { get; init; }
     public bool HasSpeakerExclusions => SpeakerExclusionVersion is not null;
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal IReadOnlyList<Utterance>? MeetingPageAttributionTimeline { get; init; }
 }
 
 public sealed record MeetingSourceSnapshot(RecordingTranscriptSnapshot Recording,
@@ -83,6 +100,8 @@ internal sealed record StoredMeeting(Guid Id, string RecordingName, string? User
 {
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public CaptureMetadata? Capture { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsCombinedRecording { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public MeetingTitleBackfill? TitleBackfill { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -102,6 +121,8 @@ internal sealed record MinutesJob(Guid Id, MinutesJobKind Kind, string Target, s
 {
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public DateTimeOffset? StageStartedAtUtc { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal string AttemptKey => $"{Id:N}:{(StageStartedAtUtc ?? CreatedAtUtc).UtcTicks}";
     public int? OwnerProcessId { get; init; }
     public long? OwnerProcessStartTicks { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]

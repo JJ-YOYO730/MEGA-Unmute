@@ -1,4 +1,6 @@
 using MeetingAudioAgent.Core.Meetings;
+using MeetingAudioAgent.Core.Domain;
+using MeetingAudioAgent.Core.Export;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
@@ -12,7 +14,8 @@ public sealed class MinutesArchiveTests : IDisposable
     private static readonly DateOnly MeetingDay = new(2026, 11, 17);
     private readonly DirectoryInfo output = Directory.CreateTempSubdirectory("minutes-archive-");
     private string DataRoot => Path.Combine(output.FullName, "app-data");
-    private string ArchiveRoot => Path.Combine(output.FullName, "会议纪要");
+    private string ArchiveRoot => output.FullName;
+    private string LegacyRoot => Path.Combine(ArchiveRoot, "会议纪要");
     private MinutesArchive OpenArchive() => new(DataRoot);
 
     [Theory]
@@ -23,20 +26,21 @@ public sealed class MinutesArchiveTests : IDisposable
     [InlineData(7_500_000, "2h5m")]
     [InlineData(59_500 * 60L, "1h")]
     [InlineData(60_000, "1m")]
-    public void File_stems_use_meeting_time_duration_and_safe_title(long duration, string label)
+    public void File_stems_are_stable_when_duration_changes_and_legacy_labels_never_leak(long duration, string label)
     {
-        Assert.Equal($"20261126-1121_{label}_功放国产化与 A50／A51 芯片选型",
-            MinutesArchive.FileStem(new(2026, 11, 26), new(11, 21, 59), duration, "功放国产化与 A50/A51 芯片选型"));
+        var stem = MinutesArchive.FileStem(new(2026, 11, 26), new(11, 21, 59), duration, "功放国产化与 A50/A51 芯片选型");
+        Assert.Equal("2026-11-26_功放国产化与 A50／A51 芯片选型_会议纪要", stem);
+        Assert.DoesNotContain("_" + label + "_", stem);
     }
 
     [Fact]
     public void File_stems_preserve_date_precision_and_omit_unknown_duration()
     {
-        Assert.Equal("20261126_测试", MinutesArchive.FileStem(new(2026, 11, 26), null, null, "测试"));
-        Assert.Equal("20261126-0000_测试", MinutesArchive.FileStem(new(2026, 11, 26), TimeOnly.MinValue, -1, "测试"));
-        Assert.Equal("日期未知_测试", MinutesArchive.FileStem(null, new(11, 21), 0, "测试"));
-        Assert.Equal("日期未知_45s_未命名会议", MinutesArchive.FileStem(null, null, 45_000, " . "));
-        Assert.False(char.IsHighSurrogate(MinutesArchive.FileStem(null, null, null, new string('a', 63) + "🧑")[^1]));
+        Assert.Equal("2026-11-26_测试_会议纪要", MinutesArchive.FileStem(new(2026, 11, 26), null, null, "测试"));
+        Assert.Equal("2026-11-26_测试_会议纪要", MinutesArchive.FileStem(new(2026, 11, 26), TimeOnly.MinValue, -1, "测试"));
+        Assert.Equal("测试_会议纪要", MinutesArchive.FileStem(null, new(11, 21), 0, "测试"));
+        Assert.Equal("未命名会议_会议纪要", MinutesArchive.FileStem(null, null, 45_000, " . "));
+        Assert.Equal(new string('a', 63) + "_会议纪要", MinutesArchive.FileStem(null, null, null, new string('a', 63) + "🧑"));
     }
 
     [Theory]
@@ -48,7 +52,7 @@ public sealed class MinutesArchiveTests : IDisposable
         var archive = OpenArchive();
         var oldWeek = hasTime ? Week : "日期未知";
         var oldStem = (hasTime ? "2026-11-17" : "日期未知") + "_会议";
-        var newStem = (hasTime ? "20261117-1121" : "20261117") + "_1h_会议";
+        var newStem = hasTime ? "2026-11-17 11-21 会议" : "2026-11-17 会议";
         var oldHtml = HtmlPath(oldWeek, oldStem);
         var oldTxt = TextPath(oldWeek, oldStem);
         Directory.CreateDirectory(Path.GetDirectoryName(oldHtml)!);
@@ -61,21 +65,22 @@ public sealed class MinutesArchiveTests : IDisposable
         var digests = new { Html = Convert.ToHexString(SHA256.HashData(html)), Text = Convert.ToHexString(SHA256.HashData(txt)) };
         Directory.CreateDirectory(DataRoot);
         var index = Path.Combine(DataRoot, "minutes-archive-index.json");
-        File.WriteAllText(index, JsonSerializer.Serialize(new[] { new { Root = ArchiveRoot, MeetingId = version.MeetingId, Requested = oldLocation,
+        File.WriteAllText(index, JsonSerializer.Serialize(new[] { new { Root = LegacyRoot, MeetingId = version.MeetingId, Requested = oldLocation,
             Current = new { Location = oldLocation, Digests = digests, Before = new { Html = (string?)null, Text = (string?)null } }, Retired = Array.Empty<object>() } }));
 
         Assert.Equal(ArchiveRoot, archive.Find(output.FullName, MeetingDay, "会议", version,
             startTime: hasTime ? new TimeOnly(11, 21) : null, durationMs: 3_600_000));
-        Assert.Equal(html, File.ReadAllBytes(HtmlPath(Week, newStem)));
-        Assert.Equal(txt, File.ReadAllBytes(TextPath(Week, newStem)));
-        Assert.False(File.Exists(oldHtml));
-        Assert.False(File.Exists(oldTxt));
+        Assert.Equal(html, File.ReadAllBytes(Published(Week, newStem, "会议")));
+        Assert.Equal(html, File.ReadAllBytes(oldHtml));
+        Assert.Equal(txt, File.ReadAllBytes(oldTxt));
+        Assert.Empty(Directory.GetFiles(Path.Combine(ArchiveRoot, Week), "*.txt", SearchOption.AllDirectories));
         using var saved = JsonDocument.Parse(File.ReadAllText(index));
         var entry = saved.RootElement[0];
         Assert.Equal(oldWeek, entry.GetProperty("Requested").GetProperty("Week").GetString());
         Assert.Equal(oldStem, entry.GetProperty("Requested").GetProperty("Stem").GetString());
-        Assert.Equal(newStem, entry.GetProperty("Current").GetProperty("Location").GetProperty("Stem").GetString());
-        Assert.Equal(HtmlPath(Week, newStem), archive.ResolveTargetPath(ArchiveRoot, version.MeetingId));
+        var current = saved.RootElement[1];
+        Assert.Equal(newStem, current.GetProperty("Current").GetProperty("Location").GetProperty("Stem").GetString());
+        Assert.Equal(Published(Week, newStem, "会议"), archive.ResolveTargetPath(ArchiveRoot, version.MeetingId));
     }
 
     [Fact]
@@ -83,16 +88,14 @@ public sealed class MinutesArchiveTests : IDisposable
     {
         var version = Version(Guid.NewGuid(), "旧稿");
         var archive = OpenArchive();
-        archive.Save(output.FullName, null, "会议", version);
-        File.Delete(Path.Combine(DataRoot, "minutes-archive-index.json")); // Simulate an unindexed older weekly export.
-        var collision = HtmlPath(Week, "20261117_45s_会议");
+        CreateLegacy("日期未知", "日期未知_会议", version);
+        var collision = Published(Week, "2026-11-17 会议", "会议");
         Directory.CreateDirectory(Path.GetDirectoryName(collision)!);
         File.WriteAllText(collision, "用户文件");
         Assert.Equal(ArchiveRoot, archive.Find(output.FullName, MeetingDay, "会议", version, durationMs: 45_000));
-        var stem = "20261117_45s_会议_" + version.MeetingId.ToString("N")[..8];
-        AssertContent(Week, stem, version);
+        AssertPublished(Week, "2026-11-17 会议-02", "会议", version);
         Assert.Equal("用户文件", File.ReadAllText(collision));
-        Assert.False(File.Exists(HtmlPath("日期未知", "日期未知_会议")));
+        AssertContent("日期未知", "日期未知_会议", version);
     }
 
     [Fact]
@@ -109,9 +112,8 @@ public sealed class MinutesArchiveTests : IDisposable
         var archive = OpenArchive();
         Assert.Equal(ArchiveRoot, archive.Find(output.FullName, MeetingDay, "发布确认", displayed,
             startTime: new(11, 21), durationMs: 45_000, savedArtifact: stored.Artifact));
-        AssertContent(Week, "20261117-1121_45s_发布确认", stored);
-        Assert.False(File.Exists(HtmlPath(Week, oldStem)));
-        Assert.False(File.Exists(TextPath(Week, oldStem)));
+        AssertPublished(Week, "2026-11-17 11-21 发布确认", "发布确认", stored);
+        AssertContent(Week, oldStem, stored);
     }
 
     [Fact]
@@ -120,13 +122,15 @@ public sealed class MinutesArchiveTests : IDisposable
         var version = Version(Guid.NewGuid(), "旧模板");
         var archive = OpenArchive();
         archive.Save(output.FullName, null, "原题", version);
-        var html = HtmlPath("日期未知", "日期未知_原题");
-        var text = TextPath("日期未知", "日期未知_原题");
+        var html = Published("日期未知", "日期未知 原题", "原题");
+        var text = Path.ChangeExtension(html, ".txt");
         File.WriteAllText(text, "手工修订");
+        File.WriteAllText(html, "手工 HTML");
         Assert.Equal(ArchiveRoot, archive.Find(output.FullName, MeetingDay, "新题", version, startTime: new(9, 30), durationMs: 60_000));
         Assert.Equal(html, archive.ResolveTargetPath(ArchiveRoot, version.MeetingId));
         Assert.Equal("手工修订", File.ReadAllText(text));
-        Assert.False(File.Exists(HtmlPath(Week, "20261117-0930_1m_新题")));
+        Assert.Equal("手工 HTML", File.ReadAllText(html));
+        Assert.False(File.Exists(Published(Week, "2026-11-17 09-30 新题", "新题")));
     }
 
     [Theory]
@@ -137,22 +141,21 @@ public sealed class MinutesArchiveTests : IDisposable
         var version = Version(Guid.NewGuid(), "纪要");
         var archive = OpenArchive();
         archive.Save(output.FullName, null, "旧标题", version);
-        const string stem = "20261117-1121_1h_新标题";
-        Directory.CreateDirectory(Path.GetDirectoryName(HtmlPath(Week, stem))!);
-        Directory.CreateDirectory(Path.GetDirectoryName(TextPath(Week, stem))!);
-        File.Copy(HtmlPath("日期未知", "日期未知_旧标题"), HtmlPath(Week, stem));
-        File.Copy(TextPath("日期未知", "日期未知_旧标题"), TextPath(Week, stem));
+        const string stem = "2026-11-17 11-21 新标题";
+        var unowned = Published(Week, stem, "新标题");
+        Directory.CreateDirectory(Path.GetDirectoryName(unowned)!);
+        File.Copy(Published("日期未知", "日期未知 旧标题", "旧标题"), unowned);
         var time = new TimeOnly(11, 21);
         if (existingOnly) archive.Find(output.FullName, MeetingDay, "新标题", version, startTime: time, durationMs: 3_600_000);
         else archive.Save(output.FullName, MeetingDay, "新标题", version, time, 3_600_000);
 
-        var managed = stem + "_" + version.MeetingId.ToString("N")[..8];
-        Assert.Equal(HtmlPath(Week, managed), archive.ResolveTargetPath(ArchiveRoot, version.MeetingId));
-        AssertContent(Week, managed, version);
+        var managed = stem + "-02";
+        Assert.Equal(Published(Week, managed, "新标题"), archive.ResolveTargetPath(ArchiveRoot, version.MeetingId));
+        AssertPublished(Week, managed, "新标题", version);
         archive.Retire(version.MeetingId);
-        AssertContent(Week, stem, version);
-        Assert.False(File.Exists(HtmlPath(Week, managed)));
-        Assert.False(File.Exists(HtmlPath("日期未知", "日期未知_旧标题")));
+        AssertPublished(Week, stem, "新标题", version);
+        Assert.False(File.Exists(Published(Week, managed, "新标题")));
+        Assert.False(File.Exists(Published("日期未知", "日期未知 旧标题", "旧标题")));
     }
 
     [Theory]
@@ -161,15 +164,7 @@ public sealed class MinutesArchiveTests : IDisposable
     public void Date_only_find_requires_one_verified_match_across_legacy_week_buckets(bool ambiguous)
     {
         var version = Version(Guid.NewGuid(), "旧稿");
-        void CreatePair(string week, string stem)
-        {
-            var html = HtmlPath(week, stem);
-            var text = TextPath(week, stem);
-            Directory.CreateDirectory(Path.GetDirectoryName(html)!);
-            Directory.CreateDirectory(Path.GetDirectoryName(text)!);
-            File.WriteAllText(html, version.Artifact.Html);
-            File.WriteAllText(text, version.Artifact.PlainText);
-        }
+        void CreatePair(string week, string stem) => CreateLegacy(week, stem, version);
         const string oldName = "日期未知_原手工标题_abcd1234";
         CreatePair("日期未知", oldName);
         if (ambiguous) CreatePair(Week, "2026-11-17_第二份");
@@ -184,8 +179,8 @@ public sealed class MinutesArchiveTests : IDisposable
         else
         {
             Assert.Equal(ArchiveRoot, found);
-            AssertContent(Week, "20261117_45s_新题", version);
-            Assert.False(File.Exists(HtmlPath("日期未知", oldName)));
+            AssertPublished(Week, "2026-11-17 新题", "新题", version);
+            AssertContent("日期未知", oldName, version);
         }
     }
 
@@ -195,9 +190,9 @@ public sealed class MinutesArchiveTests : IDisposable
     public async Task Reparse_target_is_never_written_or_deleted(bool leaf)
     {
         var version = Version(Guid.NewGuid(), "纪要");
-        const string stem = "20261117-1121_1h_会议";
-        var html = HtmlPath(Week, stem);
-        var link = leaf ? html : Path.GetDirectoryName(html)!;
+        const string stem = "2026-11-17 11-21 会议";
+        var html = Published(Week, stem, "会议");
+        var link = leaf ? html : Path.Combine(ArchiveRoot, Week);
         var external = Directory.CreateDirectory(Path.Combine(output.FullName, "unrelated")).FullName;
         var sentinel = Path.Combine(external, "user.txt");
         File.WriteAllText(sentinel, "用户原件");
@@ -213,7 +208,7 @@ public sealed class MinutesArchiveTests : IDisposable
             if (leaf)
             {
                 archive.Save(output.FullName, MeetingDay, "会议", version, new(11, 21), 3_600_000);
-                AssertContent(Week, stem + "_" + version.MeetingId.ToString("N")[..8], version);
+                AssertPublished(Week, stem + "-02", "会议", version);
                 archive.Retire(version.MeetingId);
             }
             else Assert.Throws<IOException>(() => archive.Save(output.FullName, MeetingDay, "会议", version, new(11, 21), 3_600_000));
@@ -224,20 +219,20 @@ public sealed class MinutesArchiveTests : IDisposable
     }
 
     [Fact]
-    public void Complete_versions_update_one_pair_in_format_and_week_folders()
+    public void Complete_versions_update_one_html_in_the_meeting_folder()
     {
         var meetingId = Guid.NewGuid();
         var original = Version(meetingId, "待确认");
         var archive = OpenArchive();
 
         Assert.Equal(ArchiveRoot, archive.Save(output.FullName, MeetingDay, "飞书会议", original));
-        AssertContent(Week, "20261117_飞书会议", original);
+        AssertPublished(Week, "2026-11-17 飞书会议", "飞书会议", original);
 
         var adopted = Version(meetingId, "修订内容") with { IsManualEdit = true };
         Assert.Equal(ArchiveRoot, OpenArchive().Save(output.FullName, MeetingDay, "飞书会议", adopted));
 
-        AssertContent(Week, "20261117_飞书会议", adopted);
-        Assert.Equal(2, Directory.GetFiles(ArchiveRoot, "*", SearchOption.AllDirectories).Length);
+        AssertPublished(Week, "2026-11-17 飞书会议", "飞书会议", adopted);
+        Assert.Single(Outputs());
         Assert.Equal(ArchiveRoot, OpenArchive().Find(output.FullName, MeetingDay, "飞书会议", adopted));
     }
 
@@ -250,36 +245,29 @@ public sealed class MinutesArchiveTests : IDisposable
 
         OpenArchive().Save(output.FullName, editedDay, "新题", version);
 
-        AssertContent("2026-12-28至2027-01-03", "20270101_新题", version);
-        Assert.False(File.Exists(HtmlPath(Week, "20261117_原题")));
-        Assert.False(File.Exists(TextPath(Week, "20261117_原题")));
-        Assert.Equal(2, Directory.GetFiles(ArchiveRoot, "*", SearchOption.AllDirectories).Length);
+        AssertPublished("2026-12-28至2027-01-03", "2027-01-01 新题", "新题", version);
+        Assert.False(File.Exists(Published(Week, "2026-11-17 原题", "原题")));
+        Assert.Single(Outputs());
     }
 
     [Fact]
     public void Saving_again_skips_unchanged_files_but_restores_a_missing_file()
     {
-        const string stem = "20261117_会议";
+        const string stem = "2026-11-17 会议";
         var version = Version(Guid.NewGuid(), "纪要");
         var archive = OpenArchive();
         archive.Save(output.FullName, MeetingDay, "会议", version);
 
-        var html = HtmlPath(Week, stem);
-        var text = TextPath(Week, stem);
+        var html = Published(Week, stem, "会议");
         var timestamp = new DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         File.SetLastWriteTimeUtc(html, timestamp);
-        File.SetLastWriteTimeUtc(text, timestamp);
-
         archive.Save(output.FullName, MeetingDay, "会议", version);
-
         Assert.Equal(timestamp, File.GetLastWriteTimeUtc(html));
-        Assert.Equal(timestamp, File.GetLastWriteTimeUtc(text));
-        File.Delete(text);
-
+        File.Delete(html);
+        Assert.Null(OpenArchive().Find(output.FullName, MeetingDay, "会议", version));
         OpenArchive().Save(output.FullName, MeetingDay, "会议", version);
-
-        AssertContent(Week, stem, version);
-        Assert.Equal(timestamp, File.GetLastWriteTimeUtc(html));
+        AssertPublished(Week, stem, "会议", version);
+        Assert.Single(Outputs());
     }
 
     [Fact]
@@ -290,13 +278,14 @@ public sealed class MinutesArchiveTests : IDisposable
         var partial = Version(meetingId, "仅部分转写") with { IsPartial = true };
 
         Assert.Null(archive.Save(output.FullName, MeetingDay, "会议", partial));
-        Assert.False(Directory.Exists(ArchiveRoot));
+        Assert.Empty(Outputs());
 
         var complete = Version(meetingId, "完整会议");
         archive.Save(output.FullName, MeetingDay, "会议", complete);
         Assert.Null(archive.Save(output.FullName, MeetingDay, "新题", partial));
 
-        AssertContent(Week, "20261117_会议", complete);
+        AssertPublished(Week, "2026-11-17 会议", "会议", complete);
+        Assert.Single(Outputs());
     }
 
     [Fact]
@@ -304,7 +293,7 @@ public sealed class MinutesArchiveTests : IDisposable
     {
         var version = Version(Guid.NewGuid(), "纪要");
         var archive = OpenArchive();
-        var blocked = Path.Combine(ArchiveRoot, "TXT");
+        var blocked = Path.Combine(ArchiveRoot, Week);
         Directory.CreateDirectory(ArchiveRoot);
         File.WriteAllText(blocked, "其他文件");
 
@@ -314,8 +303,8 @@ public sealed class MinutesArchiveTests : IDisposable
         File.Delete(blocked);
         OpenArchive().Save(output.FullName, MeetingDay, "会议", version);
 
-        AssertContent(Week, "20261117_会议", version);
-        Assert.Equal(2, Directory.GetFiles(ArchiveRoot, "*", SearchOption.AllDirectories).Length);
+        AssertPublished(Week, "2026-11-17 会议", "会议", version);
+        Assert.Single(Outputs());
     }
 
     [Fact]
@@ -324,7 +313,7 @@ public sealed class MinutesArchiveTests : IDisposable
         var version = Version(Guid.NewGuid(), "纪要");
         OpenArchive().Save(output.FullName, null, @"..\项目:评审?会议/总结.", version);
 
-        AssertContent("日期未知", "日期未知_＼项目：评审？会议／总结", version);
+        AssertPublished("日期未知", "日期未知 ＼项目：评审？会议／总结", "＼项目：评审？会议／总结", version);
     }
 
     [Fact]
@@ -335,10 +324,9 @@ public sealed class MinutesArchiveTests : IDisposable
         OpenArchive().Save(output.FullName, MeetingDay, "Review", first);
         OpenArchive().Save(output.FullName, MeetingDay, "review", second);
 
-        AssertContent(Week, "20261117_Review", first);
-        var suffix = second.MeetingId.ToString("N")[..8];
-        AssertContent(Week, $"20261117_review_{suffix}", second);
-        Assert.Equal(4, Directory.GetFiles(ArchiveRoot, "*", SearchOption.AllDirectories).Length);
+        AssertPublished(Week, "2026-11-17 Review", "Review", first);
+        AssertPublished(Week, "2026-11-17 review-02", "review", second);
+        Assert.Equal(2, Outputs().Length);
     }
 
     [Theory]
@@ -365,12 +353,13 @@ public sealed class MinutesArchiveTests : IDisposable
         var revised = Version(version.MeetingId, "同会新稿");
         OpenArchive().Save(output.FullName, MeetingDay, metadataTitle, revised);
 
-        AssertContent(Week, $"20261117_{metadataTitle}", revised);
-        Assert.Equal(2, Directory.GetFiles(ArchiveRoot, "*", SearchOption.AllDirectories).Length);
+        AssertPublished(Week, $"2026-11-17 {metadataTitle}", metadataTitle, revised);
+        Assert.Equal(3, Outputs().Length);
         OpenArchive().Save(output.FullName, MeetingDay, "新标题", revised);
-        AssertContent(Week, "20261117_新标题", revised);
-        Assert.False(File.Exists(html));
-        Assert.False(File.Exists(text));
+        AssertPublished(Week, "2026-11-17 新标题", "新标题", revised);
+        Assert.False(File.Exists(Published(Week, $"2026-11-17 {metadataTitle}", metadataTitle)));
+        Assert.Equal(version.Artifact.Html, File.ReadAllText(html));
+        Assert.Equal(version.Artifact.PlainText, File.ReadAllText(text));
     }
 
     [Theory]
@@ -398,11 +387,12 @@ public sealed class MinutesArchiveTests : IDisposable
         var archive = OpenArchive();
         Assert.Null(archive.Find(output.FullName, MeetingDay, metadataTitle, current));
         Assert.Equal(ArchiveRoot, archive.Find(output.FullName, MeetingDay, metadataTitle, current, legacy));
-        AssertContent(Week, $"20261117_{metadataTitle}", historic);
+        AssertPublished(Week, $"2026-11-17 {metadataTitle}", metadataTitle, historic);
 
         OpenArchive().Save(output.FullName, MeetingDay, metadataTitle, current);
-        AssertContent(Week, $"20261117_{metadataTitle}", current);
-        Assert.Equal(2, Directory.GetFiles(ArchiveRoot, "*", SearchOption.AllDirectories).Length);
+        AssertPublished(Week, $"2026-11-17 {metadataTitle}", metadataTitle, current);
+        AssertContent(Week, stem, historic);
+        Assert.Equal(5, Outputs().Length);
         Assert.Equal(historic.Artifact.Html, File.ReadAllText(Path.Combine(legacy, "会议纪要.html")));
         Assert.Equal(historic.Artifact.PlainText, File.ReadAllText(Path.Combine(legacy, "会议纪要.txt")));
     }
@@ -411,20 +401,19 @@ public sealed class MinutesArchiveTests : IDisposable
     public void Preserves_unrelated_files_and_manually_modified_archive_bytes()
     {
         var version = Version(Guid.NewGuid(), "纪要");
-        var html = HtmlPath(Week, "20261117_会议");
+        var html = Published(Week, "2026-11-17 会议", "会议");
         Directory.CreateDirectory(Path.GetDirectoryName(html)!);
         File.WriteAllText(html, "其他文件");
-        var id = version.MeetingId.ToString("N")[..8];
-        var managedStem = $"20261117_会议_{id}";
+        const string managedStem = "2026-11-17 会议-02";
 
         OpenArchive().Save(output.FullName, MeetingDay, "会议", version);
-        AssertContent(Week, managedStem, version);
+        AssertPublished(Week, managedStem, "会议", version);
         Assert.Equal("其他文件", File.ReadAllText(html));
-        File.WriteAllText(HtmlPath(Week, managedStem), "手工修改");
+        File.WriteAllText(Published(Week, managedStem, "会议"), "手工修改");
         OpenArchive().Save(output.FullName, MeetingDay, "新标题", version);
 
-        AssertContent(Week, "20261117_新标题", version);
-        Assert.Equal("手工修改", File.ReadAllText(HtmlPath(Week, managedStem)));
+        AssertPublished(Week, "2026-11-17 新标题", "新标题", version);
+        Assert.Equal("手工修改", File.ReadAllText(Published(Week, managedStem, "会议")));
         Assert.Equal("其他文件", File.ReadAllText(html));
     }
 
@@ -433,31 +422,28 @@ public sealed class MinutesArchiveTests : IDisposable
     {
         var meetingId = Guid.NewGuid();
         const string recordingName = "20261117_141426_Meeting_飞书会议.mp3";
-        Assert.Equal(Path.Combine(ArchiveRoot, $"20261117_141426_Meeting_飞书会议_{meetingId:N}"),
+        Assert.Equal(Path.Combine(LegacyRoot, $"20261117_141426_Meeting_飞书会议_{meetingId:N}"),
             MinutesArchive.GetDirectory(output.FullName, recordingName, meetingId));
     }
 
     [Fact]
-    public void Open_target_resolves_the_tracked_collision_then_txt_week_and_root()
+    public void Open_target_resolves_tracked_file_then_meeting_directory_week_and_root()
     {
         var archive = OpenArchive();
         var first = Version(Guid.NewGuid(), "First");
         var second = Version(Guid.NewGuid(), "Second");
         archive.Save(output.FullName, MeetingDay, "Review", first);
         archive.Save(output.FullName, MeetingDay, "Review", second);
-        var stem = "20261117_Review_" + second.MeetingId.ToString("N")[..8];
-        var html = HtmlPath(Week, stem);
-        var text = TextPath(Week, stem);
+        var html = Published(Week, "2026-11-17 Review-02", "Review");
         string? Target() => archive.ResolveTargetPath(ArchiveRoot, second.MeetingId);
         Assert.Equal(html, Target());
         File.Delete(html);
-        Assert.Equal(text, Target());
-        File.Delete(text);
+        Assert.Null(archive.Find(output.FullName, MeetingDay, "Review", second));
         Assert.Equal(Path.GetDirectoryName(html), Target());
         archive.Retire(first.MeetingId);
         Directory.Delete(Path.GetDirectoryName(html)!);
-        Assert.Equal(Path.GetDirectoryName(text), Target());
-        Directory.Delete(Path.GetDirectoryName(text)!);
+        Assert.Equal(Path.Combine(ArchiveRoot, Week), Target());
+        Directory.Delete(Path.Combine(ArchiveRoot, Week));
         Assert.Equal(ArchiveRoot, Target());
     }
 
@@ -480,8 +466,34 @@ public sealed class MinutesArchiveTests : IDisposable
         new(Guid.NewGuid(), meetingId, DateTimeOffset.UtcNow, "input", "configuration", "template",
             new("{}", $"<html><body>{title}</body></html>", $"{title}\n", new(title, "", [], [])));
 
-    private string HtmlPath(string week, string stem) => Path.Combine(ArchiveRoot, "HTML", week, stem + ".html");
-    private string TextPath(string week, string stem) => Path.Combine(ArchiveRoot, "TXT", week, stem + ".txt");
+    private string HtmlPath(string week, string stem) => Path.Combine(LegacyRoot, "HTML", week, stem + ".html");
+    private string TextPath(string week, string stem) => Path.Combine(LegacyRoot, "TXT", week, stem + ".txt");
+
+    private string[] Outputs() => Directory.GetFiles(ArchiveRoot, "*", SearchOption.AllDirectories)
+        .Where(path => !path.StartsWith(DataRoot + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)).ToArray();
+
+    private string Published(string week, string folder, string title)
+    {
+        var prefix = week == "日期未知" ? "" : folder[..10] + "_";
+        return Path.Combine(ArchiveRoot, week, folder, $"{prefix}{title}_会议纪要.html");
+    }
+
+    private void AssertPublished(string week, string folder, string title, MinutesVersion version)
+    {
+        var file = Published(week, folder, title);
+        Assert.Equal(version.Artifact.Html, File.ReadAllText(file));
+        Assert.False(File.Exists(Path.ChangeExtension(file, ".txt")));
+    }
+
+    private void CreateLegacy(string week, string stem, MinutesVersion version)
+    {
+        var html = HtmlPath(week, stem);
+        var txt = TextPath(week, stem);
+        Directory.CreateDirectory(Path.GetDirectoryName(html)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(txt)!);
+        File.WriteAllText(html, version.Artifact.Html);
+        File.WriteAllText(txt, version.Artifact.PlainText);
+    }
 
     private void AssertContent(string week, string stem, MinutesVersion version)
     {
@@ -490,4 +502,98 @@ public sealed class MinutesArchiveTests : IDisposable
     }
 
     public void Dispose() => output.Delete(recursive: true);
+
+    private string WriteTranscript(Guid id, string title, string mark) =>
+        new TranscriptExportArchive(DataRoot).Write(ArchiveRoot, id, new DateTimeOffset(2026, 11, 17, 10, 0, 0, TimeSpan.Zero), title,
+            new(new(id, mark, RecordingState.Completed, null, null, 70000, 1, 1, null), [], [], new Dictionary<Guid, string>()),
+            new Dictionary<string, string>(), true);
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Minutes_and_transcripts_cannot_swap_when_same_title_meetings_finish_in_reverse_order(bool htmlFirst)
+    {
+        var a = Guid.NewGuid();
+        var b = Guid.NewGuid();
+        void SaveMinutes(Guid id, string marker) => OpenArchive().Save(ArchiveRoot, MeetingDay, "例会", Version(id, marker), new(10, 0));
+        if (htmlFirst) { SaveMinutes(b, "Minutes B"); SaveMinutes(a, "Minutes A"); }
+        var folderA = WriteTranscript(a, "例会", "Transcript A");
+        var folderB = WriteTranscript(b, "例会", "Transcript B");
+        if (!htmlFirst) { SaveMinutes(b, "Minutes B"); SaveMinutes(a, "Minutes A"); }
+        Assert.NotEqual(folderA, folderB);
+        foreach (var (id, folder, mark) in new[] { (a, folderA, "A"), (b, folderB, "B") })
+        {
+            var html = OpenArchive().Inspect(id, ArchiveRoot);
+            var text = new TranscriptExportArchive(DataRoot).Inspect(id, ArchiveRoot);
+            Assert.Equal(folder, html.DirectoryPath);
+            Assert.Equal(folder, text.DirectoryPath);
+            Assert.Contains("Minutes " + mark, File.ReadAllText(html.FilePath!));
+            Assert.Contains("Transcript " + mark, File.ReadAllText(text.FilePath!));
+        }
+    }
+
+    [Fact]
+    public void External_edits_are_preserved_warned_about_and_never_reported_as_current_after_refresh()
+    {
+        var id = Guid.NewGuid();
+        var text = new TranscriptExportArchive(DataRoot);
+        var archive = OpenArchive();
+        var dir = WriteTranscript(id, "例会", "old");
+        archive.Save(ArchiveRoot, MeetingDay, "例会", Version(id, "old"), new(10, 0));
+        var originalHtml = archive.Inspect(id, ArchiveRoot).FilePath!;
+        var originalText = text.Inspect(id, ArchiveRoot).FilePath!;
+        File.AppendAllText(originalText, "manual");
+        File.AppendAllText(originalHtml, "manual");
+        Assert.Null(text.Inspect(id, ArchiveRoot).FilePath);
+        Assert.Null(archive.Inspect(id, ArchiveRoot).FilePath);
+        Assert.Equal(dir, WriteTranscript(id, "例会", "redacted"));
+        archive.Save(ArchiveRoot, MeetingDay, "例会", Version(id, "redacted"), new(10, 0));
+        foreach (var (old, result) in new[] { (originalHtml, OpenArchive().Inspect(id, ArchiveRoot)),
+            (originalText, new TranscriptExportArchive(DataRoot).Inspect(id, ArchiveRoot)) })
+        {
+            Assert.Equal(dir, result.DirectoryPath);
+            Assert.Contains("manual", File.ReadAllText(old));
+            Assert.Contains(old, result.Warning);
+            Assert.Contains("redacted", File.ReadAllText(result.FilePath!));
+            Assert.DoesNotContain("old", File.ReadAllText(result.FilePath!));
+        }
+        archive.Retire(id);
+        text.Purge(id, new Dictionary<string, string>(), null);
+        Assert.Equal(new[] { originalHtml, originalText }.Order(), Directory.GetFiles(dir).Order());
+    }
+
+    [Fact]
+    public void Locked_previous_transcript_survives_retry_and_purge_without_becoming_an_orphan()
+    {
+        var id = Guid.NewGuid();
+        var old = Assert.Single(Directory.GetFiles(WriteTranscript(id, "初稿", "private"), "*.md"));
+        using (File.Open(old, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            Assert.ThrowsAny<IOException>(() => WriteTranscript(id, "修订稿", "shared"));
+            var current = new TranscriptExportArchive(DataRoot).Inspect(id, ArchiveRoot);
+            Assert.Contains("待清理", current.Warning);
+            Assert.Contains("shared", File.ReadAllText(current.FilePath!));
+        }
+        var updated = WriteTranscript(id, "修订稿", "shared");
+        Assert.False(File.Exists(old));
+        Assert.Single(Directory.GetFiles(updated, "*.md"));
+        new TranscriptExportArchive(DataRoot).Purge(id, new Dictionary<string, string>(), null);
+        Assert.Empty(Directory.GetFiles(ArchiveRoot, "*.md", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public void Startup_can_reuse_only_an_indexed_and_unchanged_archive_for_the_same_version()
+    {
+        var id = Guid.NewGuid();
+        var version = Version(id, "原先内容");
+        var archive = OpenArchive();
+        archive.Save(ArchiveRoot, MeetingDay, "原先标题", version);
+        Assert.Equal(ArchiveRoot, OpenArchive().ExistingLocation(ArchiveRoot, version));
+        Assert.Null(archive.ExistingLocation(ArchiveRoot, Version(id, "新内容")));
+        Assert.Null(archive.ExistingLocation(ArchiveRoot, Version(Guid.NewGuid(), "原先内容")));
+        var html = archive.Inspect(id, ArchiveRoot).FilePath!;
+        File.AppendAllText(html, "外部批注");
+        Assert.Null(archive.ExistingLocation(ArchiveRoot, version));
+        Assert.Contains("外部批注", File.ReadAllText(html));
+    }
 }

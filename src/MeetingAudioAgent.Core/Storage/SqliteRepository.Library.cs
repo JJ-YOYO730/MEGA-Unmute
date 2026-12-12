@@ -12,9 +12,115 @@ public sealed partial class SqliteRepository
         CREATE TABLE IF NOT EXISTS recording_exclusions(
             recording_id TEXT PRIMARY KEY REFERENCES recordings(id) ON DELETE CASCADE,
             visibility INTEGER NOT NULL, payload TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS recordings_queue_state ON recordings(
+            json_extract(payload,'$.State'),json_extract(payload,'$.CombinedRecordingId'),id);
+        CREATE INDEX IF NOT EXISTS chunks_queue_state ON chunks(CAST(json_extract(payload,'$.State') AS TEXT),ordinal);
+        CREATE INDEX IF NOT EXISTS recordings_list_brief ON recordings(id,json_remove(payload,'$.Capture.DingTalkSpeakerSamples'));
+        CREATE INDEX IF NOT EXISTS sources_by_recording ON sources(recording_id);
         CREATE TABLE IF NOT EXISTS removed_recording_ids(id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS removed_source_versions(stamp TEXT PRIMARY KEY);
         """;
+
+    internal sealed record AsrWorkItem(Guid Id, RecordingState State);
+
+    // Only the next recording selected for preparation needs the full observations.
+    // Keep these expressions identical to the covering index, including the parent check.
+    private static readonly string AsrWorkRows = FormattableString.Invariant($"""
+        SELECT id, json_extract(payload,'$.State') FROM recordings
+        WHERE json_extract(payload,'$.State') IN ({(int)RecordingState.Queued},{(int)RecordingState.Transcribing},
+            {(int)RecordingState.Matching},{(int)RecordingState.Uncertain})
+          AND json_extract(payload,'$.CombinedRecordingId') IS NULL
+          AND id NOT IN (SELECT recording_id FROM recording_exclusions)
+        ORDER BY rowid
+        """);
+
+    internal IReadOnlyList<AsrWorkItem> GetAsrWorkRecordings()
+    {
+        using var db = Open();
+        using var query = db.CreateCommand();
+        query.CommandText = AsrWorkRows;
+        using var rows = query.ExecuteReader();
+        var work = new List<AsrWorkItem>();
+        while (rows.Read()) work.Add(new(rows.GetGuid(0), (RecordingState)rows.GetInt32(1)));
+        return work;
+    }
+
+    // SQLite maintains this small projection alongside the full payload, including
+    // writes from earlier clients. No destructive migration or separate cache to invalidate.
+    // These rows are display-only. A command must always re-read the full recording.
+    internal sealed record ListedRecording(Recording Metadata, IReadOnlyList<SourceVersion> Sources);
+
+    private static IReadOnlyList<ListedRecording> ReadListing(SqliteConnection db, SqliteTransaction tx, CancellationToken ct)
+    {
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            SELECT recording_id,payload FROM sources
+            WHERE recording_id NOT IN (SELECT recording_id FROM recording_exclusions)
+            ORDER BY rowid
+            """;
+        var sources = new Dictionary<Guid, List<SourceVersion>>();
+        using (var rows = cmd.ExecuteReader())
+            while (rows.Read())
+            {
+                ct.ThrowIfCancellationRequested();
+                var id = rows.GetGuid(0);
+                if (!sources.TryGetValue(id, out var list)) sources[id] = list = [];
+                list.Add(JsonSerializer.Deserialize<SourceVersion>(rows.GetString(1))!);
+            }
+        cmd.CommandText = """
+            SELECT json_remove(payload,'$.Capture.DingTalkSpeakerSamples')
+            FROM recordings INDEXED BY recordings_list_brief
+            WHERE id NOT IN (SELECT recording_id FROM recording_exclusions)
+            ORDER BY rowid
+            """;
+        var listing = new List<ListedRecording>();
+        using (var rows = cmd.ExecuteReader())
+            while (rows.Read())
+            {
+                ct.ThrowIfCancellationRequested();
+                var metadata = JsonSerializer.Deserialize<Recording>(rows.GetString(0))!;
+                listing.Add(new(metadata, sources.GetValueOrDefault(metadata.Id) ?? []));
+            }
+        return listing;
+    }
+
+    internal IReadOnlyList<ListedRecording> GetLibraryListing(CancellationToken ct)
+    {
+        using var db = Open();
+        using var tx = db.BeginTransaction(deferred: true);
+        var rows = ReadListing(db, tx, ct);
+        tx.Commit();
+        return rows;
+    }
+
+    internal IReadOnlyList<RecordingSummary> GetLibrarySummaries(
+        Func<Recording, IReadOnlyList<Chunk>, IReadOnlyDictionary<Guid, ListedRecording>, RecordingSummary> summarize,
+        CancellationToken ct = default)
+    {
+        using var db = Open();
+        using var tx = db.BeginTransaction(deferred: true);
+        var listing = ReadListing(db, tx, ct);
+        var byId = listing.ToDictionary(item => item.Metadata.Id);
+        var result = new List<RecordingSummary>(listing.Count);
+        // Reuse the indexed chunk lookup and connection. Discard each recording's chunks
+        // after computing its summary rather than retaining all long meetings at once.
+        using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT payload FROM chunks WHERE recording_id=$id ORDER BY ordinal";
+        var key = cmd.Parameters.Add("$id", SqliteType.Text);
+        foreach (var item in listing)
+        {
+            ct.ThrowIfCancellationRequested();
+            key.Value = item.Metadata.Id.ToString();
+            var chunks = new List<Chunk>();
+            using (var rows = cmd.ExecuteReader())
+                while (rows.Read()) chunks.Add(JsonSerializer.Deserialize<Chunk>(rows.GetString(0))!);
+            result.Add(summarize(item.Metadata, chunks, byId));
+        }
+        tx.Commit();
+        return result;
+    }
 
     internal IReadOnlyList<Recording> GetLibraryRecordings() =>
         Read<Recording>("recordings WHERE id NOT IN (SELECT recording_id FROM recording_exclusions)");
@@ -152,14 +258,17 @@ public sealed partial class SqliteRepository
         }
     }
 
-    internal void UpdateSourcePath(SourceVersion source)
+    internal void UpdateSourcePath(Guid recordingId, SourceVersion expected, string destination)
     {
         lock (gate)
         {
             using var connection = Open();
             using var transaction = connection.BeginTransaction();
-            LibraryWrite(connection, transaction, "UPDATE sources SET path=$path, payload=$payload WHERE id=$id",
-                ("$path", source.Path), ("$payload", JsonSerializer.Serialize(source)), ("$id", source.Id.ToString()));
+            if (!ReadRecordingRows<SourceVersion>(connection, transaction, "sources", recordingId).Contains(expected))
+                throw new IOException("录音来源已变更，原始录音位置待核对。");
+            LibraryWrite(connection, transaction, "UPDATE sources SET path=$path, payload=$payload WHERE id=$id AND recording_id=$recording",
+                ("$path", destination), ("$payload", JsonSerializer.Serialize(expected with { Path = destination })),
+                ("$id", expected.Id.ToString()), ("$recording", recordingId.ToString()));
             transaction.Commit();
         }
     }

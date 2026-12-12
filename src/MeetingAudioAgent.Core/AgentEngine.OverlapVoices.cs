@@ -74,7 +74,7 @@ public sealed partial class AgentEngine
                 cache.TryGetValue((chunk.Id, slice.CacheKey), out var stored);
                 var vector = stored?.InputVersion == slice.Version(service, chunk) ? stored.Embedding : null;
                 // A shared chunk ID keeps these observations independent in the complete-link matcher.
-                inputs.Add(new(slice.CacheKey, Guid.Empty, vector));
+                inputs.Add(new(slice.CacheKey, Guid.Empty, vector) { RecordingId = chunk.SourceRecordingId ?? chunk.RecordingId });
             }
         }
         var results = new Dictionary<Guid, (VoiceMatchResult?, IReadOnlyList<TimeRange>?)>();

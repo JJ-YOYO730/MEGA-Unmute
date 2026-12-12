@@ -21,6 +21,15 @@ public partial class MeetingMinutesView : System.Windows.Controls.UserControl
     private Func<Func<Task>, Task> _run = null!;
     private Func<Guid, Task> _transcript = null!;
     private MeetingDetail? _detail;
+    internal MeetingArchiveFiles ReaderArchive { get; private set; } = new(null, null, null, null);
+
+    private async Task<(MeetingDetail Detail, MeetingArchiveFiles Files)> ReadForDisplayAsync(Guid id)
+    {
+        var meetings = _services!.Meetings;
+        var detail = await meetings.GetMeetingAsync(id).ConfigureAwait(false);
+        return (detail, meetings.InspectArchiveFiles(detail.Meeting));
+    }
+
     private MinutesVersion? _preview;
     private MinutesLeafEditor? _editor;
     private int _editRevision;
@@ -85,8 +94,9 @@ public partial class MeetingMinutesView : System.Windows.Controls.UserControl
             "切换会议", "当前会议有尚未保存的修改。切换会议将放弃这些修改，是否继续？", "切换会议", danger: false)) return;
         RememberReadingPosition();
         var navigation = ++_navigation;
-        var detail = await Task.Run(() => _services!.Meetings.GetMeetingAsync(meetingId));
+        var (detail, files) = await Task.Run(() => ReadForDisplayAsync(meetingId));
         if (navigation != _navigation) return;
+        ReaderArchive = files;
         _detail = detail; _metadataDirty = false; _editor = null; EditPanel.Visibility = Visibility.Collapsed; _preview = detail.CurrentVersion;
         Metadata.Visibility = History.Visibility = Visibility.Collapsed;
         MinutesNotice.Text = "";
@@ -98,12 +108,13 @@ public partial class MeetingMinutesView : System.Windows.Controls.UserControl
     {
         if (_detail is null) return;
         var id = _detail.Meeting.Id; var navigation = _navigation; var revision = ++_refreshRevision;
-        var detail = await Task.Run(() => _services!.Meetings.GetMeetingAsync(id));
+        var (detail, files) = await Task.Run(() => ReadForDisplayAsync(id));
         if (_detail?.Meeting.Id != id || navigation != _navigation || revision != _refreshRevision) return;
         if (visibleOnly && !ReaderIsVisible) { _refreshRequested = true; return; }
         var changedSpeakerScope = _detail.Source.SpeakerExclusionVersion != detail.Source.SpeakerExclusionVersion;
         var regenerated = _detail.CurrentVersion is { } previous && detail.CurrentVersion is { IsManualEdit: false } next
             && previous.Id != next.Id && _detail.Versions.All(version => version.Id != next.Id) ? previous.Id : (Guid?)null;
+        ReaderArchive = files;
         _detail = detail;
         if (changedSpeakerScope)
         {
@@ -141,10 +152,13 @@ public partial class MeetingMinutesView : System.Windows.Controls.UserControl
         if (!meeting.IsComplete && !string.IsNullOrWhiteSpace(meeting.CoverageMessage)) metadata.Add(meeting.CoverageMessage);
         MeetingCoverage.Text = string.Join(" · ", metadata);
         MeetingCoverage.Visibility = metadata.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
-        ArchiveStatus.Text = meeting.ArchiveError ?? "";
-        ArchiveStatus.Visibility = meeting.ArchiveError is null ? Visibility.Collapsed : Visibility.Visible;
+        ArchiveStatus.Text = ReaderArchive.Warning ?? "";
+        ArchiveStatus.Visibility = ReaderArchive.Warning is null ? Visibility.Collapsed : Visibility.Visible;
         ArchiveStatus.SetResourceReference(TextBlock.ForegroundProperty, "Brush.Warning.Foreground");
-        OpenArchive.Visibility = meeting.ArchiveDirectory is null ? Visibility.Collapsed : Visibility.Visible;
+        LocateMinutes.Visibility = ReaderArchive.MinutesFile is null ? Visibility.Collapsed : Visibility.Visible;
+        LocateTranscript.Visibility = ReaderArchive.TranscriptFile is null ? Visibility.Collapsed : Visibility.Visible;
+        OpenArchive.Visibility = ReaderArchive.Folder is null ? Visibility.Collapsed : Visibility.Visible;
+        RefreshArchive.Visibility = CanRefreshArchive ? Visibility.Visible : Visibility.Collapsed;
         ProcessingIndicator.Estimate = meeting.Progress;
         ErrorDetails.Visibility = string.IsNullOrWhiteSpace(meeting.Error) ? Visibility.Collapsed : Visibility.Visible;
         ErrorText.Text = meeting.Error ?? "";
@@ -240,6 +254,7 @@ public partial class MeetingMinutesView : System.Windows.Controls.UserControl
             {
                 MinutesJobState.Generating => _detail?.Meeting.ProcessingStage ?? "",
                 MinutesJobState.Uncertain => "暂未确认服务是否完成处理。请先核对服务记录，再决定是否重试。",
+                _ when _detail?.Meeting.PreviousService is not null => _detail.Meeting.Error ?? "",
                 _ when _detail?.Meeting.HasHiddenMinutes == true => "旧版可在版本历史中查看。",
                 _ when _detail?.Source.Lines.Count == 0 => "尚无可整理的转写。",
                 _ => ""
@@ -368,13 +383,16 @@ public partial class MeetingMinutesView : System.Windows.Controls.UserControl
         var regenerate = detail.CurrentVersion is not null;
         if (regenerate || detail.Meeting.RequiresGenerationConfirmation)
         {
-            var message = regenerate
-                ? "重新整理会再次发送转写文字，可能产生费用。完成后自动使用新纪要，当前版保留在版本历史中。是否继续？"
+            var message = detail.Meeting.PreviousService is { } previous
+                ? $"{detail.Meeting.Error}\n\n当前服务为 {previous.Destination}。\n确认后将向该服务重新发送本场有效转写和必要的姓名信息，可能产生费用。不会重新转写音频。"
+                : regenerate ? "重新整理会再次发送转写文字，可能产生费用。完成后自动使用新纪要，当前版保留在版本历史中。是否继续？"
                 : "这场会议有旧版整理记录。继续会用新版流程重新发送文字请求，可能产生费用。是否继续？";
             if (!await DangerConfirmationDialog.ConfirmAsync(this, "重新整理会议", message, "重新整理", danger: false))
                 return;
         }
-        await _services!.Meetings.QueueMeetingAsync(detail.Meeting.Id, force: regenerate, allowPartial: allowPartial);
+        if (detail.Meeting.PreviousService is { } reviewed)
+            await _services!.Meetings.QueueReviewedMeetingAsync(detail.Meeting.Id, reviewed.ReviewKey);
+        else await _services!.Meetings.QueueMeetingAsync(detail.Meeting.Id, force: regenerate, allowPartial: allowPartial);
         await RefreshAsync();
     }
     private async void Retry_Click(object sender, RoutedEventArgs e) => await _run(RetryCurrentAsync);
@@ -539,22 +557,55 @@ public partial class MeetingMinutesView : System.Windows.Controls.UserControl
     {
         if (_preview is not null) OpenReaderPath(await _services!.Meetings.WriteBrowserPreviewAsync(_preview));
     }
-    private async void OpenArchive_Click(object sender, RoutedEventArgs e) => await _run(OpenArchiveAsync);
-    private Task OpenArchiveAsync()
+    internal bool CanRefreshArchive => _services?.IsReviewOnly == false && _detail?.Source.CanRefreshArchive == true;
+    private bool _refreshingArchive;
+    private async void RefreshArchive_Click(object sender, RoutedEventArgs e) => await _run(RefreshArchiveAsync);
+
+    private async Task RefreshArchiveAsync()
     {
-        if (_detail?.Meeting is { ArchiveDirectory: { } folder } meeting && Directory.Exists(folder))
+        if (!CanRefreshArchive || _refreshingArchive || _detail is not { } detail) return;
+        var id = detail.Meeting.Id;
+        var navigation = _navigation;
+        _refreshingArchive = true;
+        try
         {
-            if (DiagnosticOpenPath is { } inspect) inspect(folder);
-            else
-            {
-                var target = _services!.Meetings.ResolveArchiveTargetPath(meeting) ?? folder;
-                if (File.Exists(target))
-                    Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{target}\"") { UseShellExecute = true });
-                else OpenReaderPath(Directory.Exists(target) ? target : folder);
-            }
+            var files = await Task.Run(() => _services!.Meetings.RefreshArchiveFilesAsync(id));
+            if (navigation != _navigation || _detail?.Meeting.Id != id) return;
+            await RefreshAsync();
+            if (navigation != _navigation || _detail?.Meeting.Id != id) return;
+            var issue = files.Warning ?? (files.TranscriptFile is null ? "未找到可用的转写稿，请核对归档位置。" : null);
+            UiFeedback.Show(MinutesNotice, issue ?? "已刷新本场本地归档。", issue is null ? StatusTone.Success : StatusTone.Warning);
         }
-        else UiFeedback.Show(MinutesNotice, "归档文件夹当前不可用。", StatusTone.Warning);
-        return Task.CompletedTask;
+        finally { _refreshingArchive = false; }
+    }
+
+    private async void OpenArchive_Click(object sender, RoutedEventArgs e) => await _run(() => OpenArchiveAsync("archive"));
+    private async void LocateMinutes_Click(object sender, RoutedEventArgs e) => await _run(() => OpenArchiveAsync("locateMinutes"));
+    private async void LocateTranscript_Click(object sender, RoutedEventArgs e) => await _run(() => OpenArchiveAsync("locateTranscript"));
+
+    private async Task OpenArchiveAsync(string action)
+    {
+        if (_detail?.Meeting is not { } meeting) return;
+        var navigation = _navigation;
+        var latest = await Task.Run(() => ReadForDisplayAsync(meeting.Id));
+        if (navigation != _navigation || _detail?.Meeting.Id != meeting.Id) return;
+        ReaderArchive = latest.Files;
+        var target = action switch
+        {
+            "locateMinutes" => ReaderArchive.MinutesFile,
+            "locateTranscript" => ReaderArchive.TranscriptFile,
+            "archive" => ReaderArchive.Folder,
+            _ => null
+        };
+        if (target is null || !(action == "archive" ? Directory.Exists(target) : File.Exists(target)))
+        {
+            await RefreshAsync();
+            UiFeedback.Show(MinutesNotice, ReaderArchive.Warning ?? "归档位置已变更，请重新选择。", StatusTone.Warning);
+            return;
+        }
+        if (DiagnosticOpenPath is { } inspect) inspect(target);
+        else if (action == "archive") OpenReaderPath(target);
+        else Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{target}\"") { UseShellExecute = true });
     }
     private async void Transcript_Click(object sender, RoutedEventArgs e) => await _run(async () => { if (_detail is not null) await _transcript(_detail.Meeting.Id); });
     private sealed record VersionOption(MinutesVersion Version, string Label);

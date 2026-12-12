@@ -141,7 +141,10 @@
   <button role="menuitem" data-action="history">版本历史<span id="minutes-version-count" class="num"></span></button>
   <hr role="separator" id="minutes-export-separator">
   <button role="menuitem" id="minutes-export" aria-haspopup="menu" aria-expanded="false" aria-controls="minutes-export-menu">导出<svg class="i minutes-chevron" aria-hidden="true"><use href="#i-chevron"/></svg></button>
-  <button role="menuitem" data-action="archive">打开纪要归档</button>
+  <button role="menuitem" data-action="locateMinutes">定位纪要文件</button>
+  <button role="menuitem" data-action="locateTranscript">定位转写稿</button>
+  <button role="menuitem" data-action="archive">打开归档目录</button>
+  <button role="menuitem" data-action="refreshArchive" title="只更新本地归档，不重新转写或生成纪要。外部编辑的旧稿会保留。">刷新本场归档</button>
   <button role="menuitem" data-action="regenerate">重新生成…</button>
   <button role="menuitem" class="danger" data-action="deleteMeeting" aria-describedby="minutes-delete-reason">删除这场会议</button>
   <p class="label minutes-delete-reason" id="minutes-delete-reason" hidden></p>

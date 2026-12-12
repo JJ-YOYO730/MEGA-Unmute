@@ -16,8 +16,10 @@ internal sealed record MicrophoneFilter(bool? Requested, bool Enabled, bool? App
         _ when Enabled => "本场已请求过滤，等待转写核实",
         _ => "本场未过滤：开关已关闭"
     };
+    public bool CanConfirmLayout { get; init; }
     public string? Action => Reason switch
     {
+        _ when CanConfirmLayout => "确认声道",
         _ when SafetyBypassed => null,
         { } r when r.Contains("需要按声道重新转写") => "按声道重新转写",
         { } r when r.Contains("混合转写") => null,
@@ -32,27 +34,24 @@ internal sealed record MicrophoneFilter(bool? Requested, bool Enabled, bool? App
     internal static async Task<Dictionary<Guid, MicrophoneFilter>> ReadAsync(AgentEngine engine, AppPaths paths,
         IReadOnlyList<RecordingSummary> summaries, bool reviewOnly, Dictionary<Guid, MicrophoneFilter> previous)
     {
-        var store = new SqliteRepository(paths);
-        var stored = store.GetRecordings().ToDictionary(r => r.Id);
+        var stored = summaries.ToDictionary(s => s.Id);
         var filters = new Dictionary<Guid, MicrophoneFilter>();
         foreach (var s in summaries)
         {
-            if (!stored.TryGetValue(s.Id, out var r)) continue;
-            var requested = r.MicrophoneSelfOnlyRequested;
-            var editable = s.CanConfigureMicrophoneFilter && r.PreparationStartedAtUtc is null;
+            var requested = s.SavedMicrophoneRequest;
+            var editable = s.CanConfigureMicrophoneFilter && !s.PreparationStarted;
             if (editable || s.State is RecordingState.Queued or RecordingState.Preprocessing)
                 requested ??= s.MicrophoneSelfOnlyRequested;
-            if (r.SegmentRecordingIds is { Count: > 0 } parts)
+            if (s.SegmentRecordingIds is { Count: > 0 } parts)
             {
-                var requests = parts.Select(id => stored.GetValueOrDefault(id)?.MicrophoneSelfOnlyRequested);
+                var requests = parts.Select(id => stored.GetValueOrDefault(id)?.SavedMicrophoneRequest);
                 requested = requests.Any(value => value == true) ? true : requests.All(value => value == false) ? false : null;
             }
-            var note = r.SpeechProcessingNote;
-            var split = r.MicrophoneSelfPersonId.HasValue || r.SegmentRecordingIds is { Count: > 0 }
-                && store.GetChunks(r.Id).Any(c => c.Channel == AudioChannel.Microphone);
+            var note = s.SpeechProcessingNote;
+            var split = s.HasMicrophoneTrack;
             var doc = split && s.TotalChunks > 0 ? await engine.GetTranscriptAsync(s.Id) : null;
             var applied = doc?.MicrophoneFilterApplied == true;
-            if (r.MicrophoneSelfOnlyRequested is { } chosen && s.CanToggleMicrophoneFilter) requested = chosen;
+            if (s.SavedMicrophoneRequest is { } chosen && s.CanToggleMicrophoneFilter) requested = chosen;
             else if (note is not null || doc?.Chunks.Any(c => c.Channel == AudioChannel.Microphone) == true) requested = true;
             string? reason = note?.Replace("本次未应用麦克风过滤。", "").Replace("，使用普通混合转写。", "").Trim();
             if (doc?.SpeechProcessingNote?.Contains("无法核实本人发言") == true)
@@ -63,18 +62,20 @@ internal sealed record MicrophoneFilter(bool? Requested, bool Enabled, bool? App
             if (s.State == RecordingState.Completed && requested == true && !applied && reason is null)
                 reason = "缺少可核实的本人发言记录";
             var mixedOnly = s.TotalChunks > 0 && !split;
-            if (s.CanToggleMicrophoneFilter && r.MicrophoneSelfOnlyRequested == false && split)
+            if (s.CanToggleMicrophoneFilter && s.SavedMicrophoneRequest == false && split)
             { requested = false; reason = null; applied = false; }
-            else if (s.CanToggleMicrophoneFilter && mixedOnly && r.MicrophoneSelfOnlyRequested == true)
+            else if (s.CanToggleMicrophoneFilter && mixedOnly && s.SavedMicrophoneRequest == true)
                 reason = s.CanRetranscribeByChannel ? "本场是混合转写，需要按声道重新转写后才能过滤" : "本场是混合转写，无法过滤";
             var separated = s.ChannelLayout == CaptureChannelLayout.LeftMicrophoneRightComputer;
             var locked = reviewOnly ? "当前为只读预览"
-                : !separated ? "这场录音的麦克风和电脑声音没有分开，无法只保留本人"
+                : !separated && editable && s.IsImported ? "声道来源未确认，当前按混合录音处理"
+                : !separated ? "声道来源未确认，无法只保留本人"
                 : editable || s.CanToggleMicrophoneFilter ? null
-                : r.SegmentRecordingIds is { Count: > 0 } ? "合并录音沿用各片段设置，开关只读" : "本场正在转写，完成后可以修改";
+                : s.SegmentRecordingIds is { Count: > 0 } ? "合并录音沿用各片段设置，开关只读" : "本场正在转写，完成后可以修改";
             filters[s.Id] = new(requested, requested == true,
                 applied ? true : requested == false || reason is not null ? false : null, reason,
-                s.ChannelLayout == CaptureChannelLayout.LeftMicrophoneRightComputer, locked, doc?.MicrophoneFilterSafetyReason is not null);
+                s.ChannelLayout == CaptureChannelLayout.LeftMicrophoneRightComputer, locked, doc?.MicrophoneFilterSafetyReason is not null)
+            { CanConfirmLayout = !reviewOnly && editable && s.IsImported && !separated };
         }
         var changed = filters.Where(pair => previous.GetValueOrDefault(pair.Key) != pair.Value).ToArray();
         if (!reviewOnly && changed.Length > 0)

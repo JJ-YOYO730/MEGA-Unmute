@@ -28,12 +28,16 @@
   const groups = [
     ['recording', '录音', card('录音与导出位置',
       inputFolders +
-      tools(text('OutputDirectory', '默认导出文件夹', 'spellcheck="false" title="已采用的完整纪要归档到此处的「会议纪要」文件夹。"'), 'output-folder', '选择…', button('open-archive', '打开归档'))) +
+      tools(text('OutputDirectory', '默认导出文件夹', 'spellcheck="false" title="完整纪要按周和会议分目录保存。默认位置下，内置录音随录音归档。"'), 'output-folder', '选择…', button('open-archive', '打开归档'))) +
       '<section class="capture-settings"><h2 title="更改立即生效并保存。">录音设备</h2>' +
       toggle('autoRecordMeetings', '自动录制会议', true) +
       '<label class="settings-field">麦克风<select data-capture="microphoneDeviceId" aria-label="录音麦克风"></select></label>' +
       toggle('rememberMicrophoneDevice', '记住所选麦克风', true) +
       toggle('followMeetingMicrophoneMute', '跟随会议客户端静音', true) +
+      toggle('meetingPageSpeakerLabelsEnabled', '自动标注发言人（钉钉、企业微信、飞书）', true, '录音时在本机读取会议窗口的发言提示。人工确认和明确匹配的本地声纹优先。关闭后停止读取并隐藏会议页面标注。') +
+      toggle('learnVoiceFromMeetingPage', '用会议标注学习声纹', true, '需要开启自动标注。每场至少两段独立清晰发言，每段至少 3 秒。跨场验证与补样必须直接读到姓名。') +
+      toggle('writeMeetingPageVoices', '允许写入人物档案和声纹库', true, '核对模拟结果后再开启。仅对之后的学习生效，首次只建候选，另一场验证通过后启用。') +
+      '<p class="muted" role="status" id="learningMode"></p>' +
       toggle('muted', '关闭当前录音的麦克风', true) +
       '<h3>归档文件夹</h3><p id="captureArchive" class="selectable"></p>' +
       '<div class="settings-buttons"><button class="btn plain" data-capture-action="archive">选择文件夹…</button><button class="btn text" data-capture-action="open-archive">打开归档</button><button class="btn text" data-capture-action="status">录音状态与恢复…</button></div><p id="captureUnavailable" hidden>当前录音不可用</p></section>' +
@@ -44,11 +48,11 @@
         '<div class="settings-field"><label for="CompletionPolicy">录音完成策略</label><select id="CompletionPolicy"><option value="0">文件稳定</option><option value="1">完成标记</option></select></div>' +
         pair(text('StableSeconds', '稳定等待（秒）'), text('MarkerSuffix', '完成标记后缀')) +
         toggle('KeepOnlySelf', '新录音默认启用「麦克风仅保留本人」', false, '适用于已确认声道来源的录音。可在「人物 → 我」核对声纹。'))],
-    ['speech', '转写', service('语音转写服务', 'test-speech', text('ApiBaseUrl', '服务地址（HTTPS）', 'spellcheck="false"') +
+    ['speech', '转写', service('语音转写服务', 'test-speech', text('ApiBaseUrl', '服务地址（HTTPS）', 'spellcheck="false" title="变更服务地址或工作空间后需重新填写语音密钥。"') +
       model('AsrModel', '转写模型', 'list-speech-models') +
       text('ApiKey', 'API 密钥', 'type="password"') +
       buttons(button('clear-asr-key', '清除转写密钥', 'text')) +
-      toggle('AutoProcess', '自动转写新录音')) +
+      toggle('AutoProcess', '自动转写新录音', false, '会议自动录音单独控制。关闭后，已在队列中的录音仍会继续处理。')) +
       card('用量明细', buttons(button('speech-usage', '每次转写的 Token 用量…'), button('hotwords', '热词管理…'))) +
       advanced(text('Workspace', '工作空间（可留空）') +
         pair(text('Concurrency', '转写在途请求（1–16）'), text('TimeoutSeconds', '请求超时（秒）')) +
@@ -57,7 +61,7 @@
       model('TextApiModel', '模型名称', 'list-text-models') +
       text('TextApiKey', 'API 密钥', 'type="password"') +
       buttons(button('clear-text-key', '清除纪要密钥', 'text')) +
-      toggle('AutoGenerateMinutes', '自动为新录音整理和归档纪要')) +
+      toggle('AutoGenerateMinutes', '自动为新录音整理和归档纪要', false, '只处理新完成的转写。额度用尽后可在全部录音中选择重试失败纪要。')) +
       card('用量明细', buttons(button('text-usage', '每次文字请求的 Token 用量…'))) +
       advanced(pair(text('TextConcurrency', '文字整理初始并发（1–16）', 'title="初始并发默认 8 路。设置 8 路或以上时，程序按耗时和限流情况调整。"'), text('MeetingsTimeZone', '会议时区')) +
         pair(text('TextTimeout', '请求超时（秒）'), text('TextRetries', '限流重试（0–5）')) +
@@ -83,12 +87,13 @@
       '<div class="settings-about"><img src="AppIconAbout.png" alt="">' + status('version') + '</div>' +
       '<div class="service-head"><h3>本机数据目录</h3>' + button('open-data', '打开文件夹') + '</div><p id="dataDirectory" class="selectable"></p>' +
       buttons(button('licenses', '第三方许可', 'text')) +
-      '<details><summary>更新日志</summary><p>0.22.0 · 悬浮 Pip、录音标记、今日统计与空页面反馈。</p></details>') +
+      '<details><summary>更新日志</summary><p>本次更新改进了自动运行状态、会议归档、服务切换和声纹模拟学习。自动归档保留转写 Markdown 和完整纪要 HTML。</p></details>') +
       advanced(tools(text('FfmpegPath', '自定义音频组件位置（可留空）'), 'ffmpeg-file', '导入…') +
         buttons(button('install', '下载备用组件（联网）'), button('cancel-install', '取消下载')) +
         buttons(button('ffmpeg-source', '来源', 'text'), button('ffmpeg-build', '构建来源', 'text'), button('ffmpeg-license', '许可', 'text')) +
         tools(text('ModelPath', '人物模型位置（可留空）', 'title="导入模型须通过版本校验。"'), 'model-file', '导入…') +
         pair(text('MatchThreshold', '匹配相似度阈值'), text('MatchMargin', '与第二名的分差')) +
+        '<p class="muted">会议自动认人的相似度下限为 0.65，只有一位参考人物时再提高 0.08（最高 1）。自动学习下限为 0.73。两者都要求分差至少 0.10，并采用你设置的更严格条件。</p>' +
         '<h3>问题反馈</h3>' +
         buttons(button('export-issue-log', '导出问题日志…', 'plain', '诊断包包含版本、系统信息、处理状态和错误记录。')) + status('issueExportStatus'), '高级选项')]
   ];
@@ -348,6 +353,12 @@
       field.disabled = captureBusy || !state.available || state.saving || (name === 'muted' && !state.recording);
       if (field.type === 'checkbox') field.checked = value === true; else field.value = value ?? '';
     });
+    const learning = state.options?.meetingPageSpeakerLabelsEnabled && state.options?.learnVoiceFromMeetingPage;
+    const write = $('[data-capture="writeMeetingPageVoices"]');
+    write.disabled ||= !learning;
+    $('#learningMode').textContent = !learning ? '开启自动标注和声纹学习后，可以先模拟判断。'
+      : write.checked ? '正在本机学习。首次仅建候选，另一场验证后启用。'
+      : '仅模拟，不写入声纹库。请在「人物 → 声纹学习记录」核对本次启动后的结果。';
     $('#captureArchive').textContent = state.options?.archiveRoot ?? '';
     $('#captureUnavailable').hidden = state.available;
     $$('[data-capture-action]').forEach(b => b.disabled = captureBusy || !state.available || state.saving || (b.dataset.captureAction === 'archive' && state.recording));

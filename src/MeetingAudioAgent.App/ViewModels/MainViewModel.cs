@@ -148,7 +148,8 @@ public sealed record RecordingRow(RecordingSummary Model, MeetingSummary? Meetin
     public string? SourceLabel => Meeting?.SourceLabel;
     public string SearchText => DisplayTitle + " " + SourceLabel + " " + Model.Name + " " + Model.SourcePath;
     public bool HasProblem => Model.State is RecordingState.Failed or RecordingState.Partial or RecordingState.Uncertain or RecordingState.SourceChanged
-        || Meeting?.Status is MinutesJobState.Failed or MinutesJobState.Uncertain || Meeting?.IsProvisionalMinutes == true;
+        || Meeting?.Status is MinutesJobState.Failed or MinutesJobState.Uncertain || Meeting?.IsProvisionalMinutes == true
+        || Meeting?.PreviousService is not null;
     public bool IsComplete => Model.State == RecordingState.Completed &&
         (Meeting is null || Meeting.HasMinutes && !Meeting.IsProvisionalMinutes && Meeting.Status == MinutesJobState.Completed);
     public string StateLabel => Model.Visibility == RecordingVisibility.Filtered ? "已过滤"
@@ -160,6 +161,7 @@ public sealed record RecordingRow(RecordingSummary Model, MeetingSummary? Meetin
         MinutesJobState.Generating => "正在整理纪要",
         MinutesJobState.Failed => "纪要失败",
         MinutesJobState.Uncertain => "纪要待核对",
+        _ when Meeting.PreviousService is not null => "原配置 · 待核对",
         _ when !Meeting.HasMinutes => "转写完成 · 待整理",
         _ when Meeting.IsProvisionalMinutes => "分段稿 · 待核对",
         _ => "已完成"
@@ -231,6 +233,7 @@ public sealed record UtteranceRow(Utterance Model, string PersonName, string? Cl
     };
     private string IdentityLabel => Model.IdentitySource switch
     {
+        _ when PageSpeakerSource is { } source => source,
         IdentitySource.GroupInherited => "同组继承",
         _ when Model.VoiceRecheckPending => "待补算",
         _ when Model.IsOverlapping && Model.PrincipalSpeakerRanges is { Count: > 0 } && Model.PersonId.HasValue => "重叠发言·主讲",
@@ -240,15 +243,41 @@ public sealed record UtteranceRow(Utterance Model, string PersonName, string? Cl
         _ => HasVoiceCandidate ? "待确认" : "未知"
     };
     public string Lock => Model.IsLocked ? "已锁定" : "";
-    public bool HasVoiceCandidate => VoiceCandidateName is not null;
+    private string? PageSpeakerSource => Model.MeetingPageSpeakerSource
+        ?? (Model.DingTalkSpeakerName is not null ? "钉钉会议" : null);
+    private string PageConfidence => Model.MeetingPageConfidence switch
+    {
+        MeetingNameConfidence.High => "高",
+        MeetingNameConfidence.Medium => "中",
+        _ => "低"
+    };
+    public string IdentityDisplay => PageSpeakerSource is { } source && Identity == source
+        ? $"{source}\n置信度{PageConfidence}" : Identity;
+    public bool HasVoiceCandidate => VoiceCandidateName is not null && PageSpeakerSource is null;
     public string VoiceCandidateLabel => (Model.IsOverlapping ? "主讲人可能是 " : "可能是 ") + VoiceCandidateName;
     public string SpeakerEvidenceTip
     {
         get
         {
+            if (PageSpeakerSource is { } source)
+            {
+                var reason = Model.MeetingPageConfidence switch
+                {
+                    MeetingNameConfidence.High when Model.MeetingPageSpeakerReliable =>
+                        "从会议控件直接读到姓名，发言时间和声道吻合。建档还需通过音质和已有档案检查。",
+                    MeetingNameConfidence.High =>
+                        "不同发言片段的姓名得到交叉验证。建档还需两段声音通过本机比对及音质检查。",
+                    MeetingNameConfidence.Medium =>
+                        "两次图像识别读到了相同姓名，但缺少独立佐证。仅标注本场。",
+                    _ => "姓名依据不足或存在冲突。仅标注本场，建议核对。"
+                };
+                return $"{PersonName}\n{source} · 姓名置信度{PageConfidence}\n{reason}";
+            }
             if (Model.ExcludesGroupInheritedAudio) return $"{PersonName}\n人名来自本场同一说话人分组。";
             if (Model.VoiceEvidence is not { } evidence) return PersonName;
-            var runner = evidence.RunnerUpScore is { } second ? $"，次名 {second:F2}" : "，库中只有一个可比人物";
+            var runner = evidence.RunnerUpScore is { } second
+                ? $"，次名 {second:F2}，分差 {evidence.BestScore - second:F2}（要求 ≥ {evidence.RequiredMargin:F2}）"
+                : "，库中只有一个可比人物";
             var reference = evidence.BestReference is { } sample
                 ? $"\n首名人物中最相似的参考样本 {sample.SampleId:N}，相似度 {sample.Score:F2}" : "";
             var excluded = evidence.ScoreWithoutBestReference is { } score ? $"；排除后该人物得分 {score:F2}" : "";

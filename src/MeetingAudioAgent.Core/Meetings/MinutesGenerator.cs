@@ -10,6 +10,7 @@ namespace MeetingAudioAgent.Core.Meetings;
 /// <summary>One whole-meeting request, verified evidence, then local rendering.</summary>
 public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGenerator
 {
+    internal bool UsesSavedTextService => client is TextCompletionClient;
     public MinutesGenerator(ITextCompletionClient client, AppSettings? settings) : this(client) { }
 
     internal const string PriorSpeakerCodeTemplateVersion = ApprovedMinutesTemplate.Version + "/fact-evidence-refs-v4";
@@ -51,6 +52,7 @@ public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGen
             || source.Lines.Select(line => line.Id).Distinct(StringComparer.Ordinal).Count() != source.Lines.Count)
             throw new GenerationFailureException("转写原句缺少唯一定位编号。");
         var numberedLines = source.Lines.Select((line, index) => line with { Id = $"L{index + 1:000}" }).ToArray();
+        source = source with { PersonRoster = MeetingPersonNames.ForRequest(source, source.PersonRoster) };
         var numbered = source with { Lines = numberedLines };
         var speakers = new MinutesSpeakerLabels(numberedLines, confirmedOnly: true);
         if (numberedLines.All(line => line.RecognitionWarning is not null || string.IsNullOrWhiteSpace(line.Text)))

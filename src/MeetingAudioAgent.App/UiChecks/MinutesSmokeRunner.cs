@@ -106,14 +106,13 @@ internal static class MinutesSmokeRunner
             Require(asr.Calls == 2, "重试纪要重新调用了ASR");
             var archive = (await WaitAsync(services, recording.Id, d => d.Meeting.ArchiveDirectory is not null)).Meeting.ArchiveDirectory!;
             const string archiveWeek = "2026-11-16至2026-11-22";
-            const string archiveStem = "20261117-0930_4m_接口方案评审";
-            var archivedHtml = Path.Combine(archive, "HTML", archiveWeek, archiveStem + ".html");
-            var archivedText = Path.Combine(archive, "TXT", archiveWeek, archiveStem + ".txt");
-            Require(archive == Path.Combine(settings.OutputDirectory, "会议纪要")
-                && await File.ReadAllTextAsync(archivedHtml) == complete.CurrentVersion!.Artifact.Html
-                && await File.ReadAllTextAsync(archivedText) == complete.CurrentVersion.Artifact.PlainText,
+            const string archiveStem = "2026-11-17 09-30 接口方案评审";
+            var archivedHtml = Path.Combine(archive, archiveWeek, archiveStem, "2026-11-17_接口方案评审_会议纪要.html");
+            Require(archive == Path.GetFullPath(settings.OutputDirectory)
+                && File.Exists(archivedHtml) && await File.ReadAllTextAsync(archivedHtml) == complete.CurrentVersion!.Artifact.Html
+                && !File.Exists(Path.ChangeExtension(archivedHtml, ".txt")),
                 "已采用纪要未自动写入统一归档目录");
-            checks.Add("已采用的完整纪要自动归档到导出目录，HTML和文字与当前版本一致");
+            checks.Add("已采用的完整纪要按会议目录自动归档，HTML 与当前版本一致");
             await services.Meetings.RetryDayAsync(day);
             await WaitDayAsync(services, day);
             await window.Today.SelectDayAsync(day); window.Navigate(AppPage.Today);
@@ -232,7 +231,8 @@ internal static class MinutesSmokeRunner
             await WaitDayAsync(services, day);
             var current = await services.Meetings.GetMeetingAsync(recording.Id);
             Require(current.CurrentVersion!.IsManualEdit, "人工修改状态丢失");
-            Require(current.Meeting.ArchiveDirectory == archive && (await File.ReadAllTextAsync(archivedText)).Contains(editedLead),
+            Require(current.Meeting.ArchiveDirectory == archive && await File.ReadAllTextAsync(archivedHtml) == current.CurrentVersion.Artifact.Html
+                && current.CurrentVersion.Artifact.PlainText.Contains(editedLead),
                 "人工修订未写回原归档位置");
             var dayCallsBeforeRegeneration = generator.DayCalls;
             await services.Meetings.QueueMeetingAsync(recording.Id, force: true);

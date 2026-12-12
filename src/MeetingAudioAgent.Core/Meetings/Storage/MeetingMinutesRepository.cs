@@ -84,7 +84,7 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
     { using var c = Open(); return Read<T>(c, null, sql, parameters); }
 
     internal IReadOnlyList<StoredMeeting> GetMeetings() => Read<StoredMeeting>("SELECT payload FROM meetings ORDER BY id");
-    internal IReadOnlyList<(StoredMeeting Meeting, MinutesVersionBrief? Version)> GetMeetingSummaryRows()
+    internal IReadOnlyList<(StoredMeeting Meeting, MinutesVersionBrief? Version, bool HasLines)> GetMeetingSummaryRows()
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
@@ -112,17 +112,18 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
                         ELSE 'false' END),
                     'SourceSpeakerExclusionVersion', json_extract(version.payload, '$.SourceSpeakerExclusionVersion'),
                     'RecordingToMinutesElapsed', json_extract(version.payload, '$.RecordingToMinutesElapsed')
-                ) END
+                ) END,
+                json_type(meeting.payload, '$.Source.Lines[0]') IS NOT NULL
             FROM meetings AS meeting LEFT JOIN versions AS version ON version.id=json_extract(meeting.payload, '$.CurrentVersionId')
             ORDER BY meeting.id
             """;
         command.Parameters.AddWithValue("$oldTemplate", MinutesGenerator.SegmentedFactsTemplateVersion);
         command.Parameters.AddWithValue("$reviewTitle", MinutesPresentation.UnmergedTopic);
         using var rows = command.ExecuteReader();
-        var result = new List<(StoredMeeting, MinutesVersionBrief?)>();
+        var result = new List<(StoredMeeting, MinutesVersionBrief?, bool)>();
         while (rows.Read())
             result.Add((JsonSerializer.Deserialize<StoredMeeting>(rows.GetString(0))!,
-                rows.IsDBNull(1) ? null : JsonSerializer.Deserialize<MinutesVersionBrief>(rows.GetString(1))));
+                rows.IsDBNull(1) ? null : JsonSerializer.Deserialize<MinutesVersionBrief>(rows.GetString(1)), rows.GetBoolean(2)));
         return result;
     }
     internal StoredMeeting? GetMeeting(Guid id) => Read<StoredMeeting>("SELECT payload FROM meetings WHERE id=$id", ("$id", id.ToString())).SingleOrDefault();
@@ -389,10 +390,31 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
                 var input = job.InputJson;
                 if (job.Kind == MinutesJobKind.Meeting && roster is { Count: > 0 }
                     && JsonSerializer.Deserialize<MeetingTranscript>(input) is { } source)
-                    input = JsonSerializer.Serialize(source with { PersonRoster = roster });
+                    input = JsonSerializer.Serialize(source with { PersonRoster = MeetingPersonNames.ForRequest(source, roster) });
                 SaveJob(connection, tx, job with { JobKey = newKey, TemplateVersion = templateVersion, InputJson = input });
             }
             tx.Commit();
+        }
+    }
+
+    internal int RetryFailedMeetings(IReadOnlyDictionary<Guid, string> attempts)
+    {
+        if (attempts.Count == 0) return 0;
+        lock (gate)
+        {
+            using var c = Open();
+            using var tx = c.BeginTransaction(deferred: false);
+            var queued = 0;
+            foreach (var (id, attempt) in attempts)
+            {
+                var job = Read<MinutesJob>(c, tx, "SELECT payload FROM jobs WHERE id=$id", ("$id", id.ToString())).SingleOrDefault();
+                if (job is not { Kind: MinutesJobKind.Meeting, State: MinutesJobState.Failed, AllowPartial: false }
+                    || job.AttemptKey != attempt) continue;
+                Requeue(c, tx, job);
+                queued++;
+            }
+            tx.Commit();
+            return queued;
         }
     }
 
@@ -403,10 +425,17 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
             using var c = Open(); using var tx = c.BeginTransaction(deferred: false);
             var job = Read<MinutesJob>(c, tx, "SELECT payload FROM jobs WHERE id=$id", ("$id", jobId.ToString())).Single();
             if (job.State is MinutesJobState.Queued or MinutesJobState.Generating or MinutesJobState.Completed) { tx.Commit(); return; }
-            foreach (var step in Read<GenerationStep>(c, tx, "SELECT payload FROM steps WHERE job_id=$id", ("$id", jobId.ToString())).Where(s => s.State != CheckpointState.ResponseSaved))
-                SaveStep(c, tx, step with { State = CheckpointState.Invalid, Error = null, Response = null });
-            SaveJob(c, tx, job with { State = MinutesJobState.Queued, Error = null }); tx.Commit();
+            Requeue(c, tx, job);
+            tx.Commit();
         }
+    }
+
+    private static void Requeue(SqliteConnection c, SqliteTransaction tx, MinutesJob job)
+    {
+        foreach (var step in Read<GenerationStep>(c, tx, "SELECT payload FROM steps WHERE job_id=$id", ("$id", job.Id.ToString()))
+            .Where(s => s.State != CheckpointState.ResponseSaved))
+            SaveStep(c, tx, step with { State = CheckpointState.Invalid, Error = null, Response = null });
+        SaveJob(c, tx, job with { State = MinutesJobState.Queued, Error = null });
     }
 
     internal bool HasLegacySegmentRequests(Guid meetingId)

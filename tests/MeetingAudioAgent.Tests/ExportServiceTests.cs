@@ -38,4 +38,32 @@ public sealed class ExportServiceTests
         var json=ExportService.Export(document,ExportFormat.Json,Path.Combine(root,"result.json"));text=File.ReadAllText(json.Path);Assert.Contains("original",text);Assert.Contains("edited",text);Assert.Contains("Manual",text);Assert.Contains("unaligned",text);
         }finally{Directory.Delete(root,true);}
     }
+
+    [Theory]
+    [InlineData(ExportFormat.Json, true)]
+    [InlineData(ExportFormat.ShareJson, false)]
+    public void Json_share_omits_hidden_identities_and_only_the_explicit_original_variant_includes_old_text(
+        ExportFormat format, bool includesOriginal)
+    {
+        var id = Guid.NewGuid();
+        var person = Guid.NewGuid();
+        var hidden = Guid.NewGuid();
+        var document = new TranscriptDocument(
+            new(id, @"C:\private\meeting.wav", RecordingState.Completed, "private-source", "private-cache", null, 1, 1, "private-error"), [],
+            [new(Guid.NewGuid(), id, Guid.NewGuid(), 0, "redacted-original", "visible-edit", "0", 0, 1000, 0, 1000,
+                ManualPersonId: person, IdentitySource: IdentitySource.Manual, OriginalWordsJson: "private-words")
+                { DingTalkSpeakerName = "stale-page-name" },
+             new(Guid.NewGuid(), id, Guid.NewGuid(), 1, "visible", null, "1", 1000, 2000, 0, 1000,
+                SuggestedPersonId: hidden) { MeetingPageSpeakerName = "visible-page-name", VoiceRecheckPending = true }],
+            new Dictionary<Guid, string> { [person] = "visible-name", [hidden] = "private-voice", [Guid.NewGuid()] = "private-other" });
+        string text = "";
+        ExportService.Export(document, format, "fixture", (_, json) => text = json);
+        Assert.Contains("visible-name", text);
+        Assert.Contains("visible-page-name", text);
+        Assert.Contains("visible-edit", text);
+        Assert.Equal(includesOriginal, text.Contains("redacted-original"));
+        Assert.DoesNotContain("private", text);
+        Assert.DoesNotContain("stale-page-name", text);
+        Assert.DoesNotContain(hidden.ToString(), text);
+    }
 }

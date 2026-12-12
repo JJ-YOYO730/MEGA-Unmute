@@ -30,9 +30,9 @@ internal sealed partial class VoiceRepository
             {
                 using var check = db.CreateCommand();
                 check.Transaction = tx;
-                check.CommandText = """
+                check.CommandText = $"""
                     SELECT EXISTS(SELECT 1 FROM voice_samples s JOIN voice_samples t
-                        ON s.source_hash=t.source_hash COLLATE NOCASE AND s.id<>t.id AND t.is_paused=0
+                        ON s.source_hash=t.source_hash COLLATE NOCASE AND s.id<>t.id AND {SampleIsActiveSql("t.")}
                         JOIN json_each(s.ranges_json) a JOIN json_each(t.ranges_json) b
                         WHERE s.id=$id AND (s.person_id<>t.person_id OR (s.model_version=t.model_version AND s.preprocessing_version=t.preprocessing_version))
                         AND json_extract(a.value,'$.StartMs') < json_extract(b.value,'$.EndMs')
@@ -44,9 +44,11 @@ internal sealed partial class VoiceRepository
             }
             using var command = db.CreateCommand();
             command.Transaction = tx;
-            command.CommandText = """
-                UPDATE voice_samples SET person_id=$target,is_paused=$paused,review_reason=$reason
-                WHERE id=$id AND person_id=$expected AND is_paused=$prior AND review_reason=$priorReason;
+            command.CommandText = $"""
+                UPDATE voice_samples SET person_id=$target,is_paused=$paused,review_reason=$reason,
+                    user_confirmed=CASE WHEN $paused=0 THEN 1 ELSE user_confirmed END
+                WHERE id=$id AND person_id=$expected
+                    AND (CASE WHEN {SampleIsActiveSql()} THEN 0 ELSE 1 END)=$prior AND review_reason=$priorReason;
                 """;
             command.Parameters.AddWithValue("$target", target.ToString());
             command.Parameters.AddWithValue("$paused", paused);
@@ -57,6 +59,7 @@ internal sealed partial class VoiceRepository
             command.Parameters.AddWithValue("$priorReason", expected.ReviewReason);
             if (command.ExecuteNonQuery() != 1) throw new InvalidOperationException("样本状态已变化，请刷新后重试。");
             History("sample_reviewed", target, expected.Id, tx, new { PreviousPersonId = expected.PersonId, PreviouslyPaused = expected.IsPaused, IsPaused = paused, Reason = reason });
+            PauseOrphanedSupplements(tx);
             MarkReviewPending(tx, expected.PersonId, target);
         });
     }

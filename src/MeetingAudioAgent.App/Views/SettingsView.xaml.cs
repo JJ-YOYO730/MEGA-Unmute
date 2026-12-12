@@ -127,7 +127,7 @@ public partial class SettingsView : System.Windows.Controls.UserControl
     }
     private void UpdateKeyStatus()
     {
-        KeyStatus.Text = MaskSavedKey(_vm.SettingsService.LoadApiKey);
+        KeyStatus.Text = MaskSavedKey(() => _vm.SettingsService.LoadApiKey());
         TextKeyStatus.Text = MaskSavedKey(() => _vm.SettingsService.LoadTextApiKey());
     }
     private void OpenUsage_Click(object sender, RoutedEventArgs e) => ShowUsage(0);
@@ -186,19 +186,26 @@ public partial class SettingsView : System.Windows.Controls.UserControl
         if (ffmpeg.Length > 0 && !File.Exists(ffmpeg)) throw new FieldValidationException(FfmpegPath, "音频组件路径不存在，请重新导入或安装。");
         if (string.IsNullOrWhiteSpace(AsrModel.Text)) throw new FieldValidationException(AsrModel, "请填写转写模型名称。");
         var voiceKey = ApiKey.Password;
-        if (voiceKey.Length > 0 && string.IsNullOrWhiteSpace(voiceKey)) throw new FieldValidationException(ApiKey, "请填写有效的语音转写密钥。");
+        if (voiceKey.Length > 0) _ = FieldValue(ApiKey, () => SettingsService.ValidateSpeechApiKey(voiceKey));
         if (api.Length > 0 && voiceKey.Length == 0 && _vm.SettingsService.HasApiKey
-            && !ApiModelCatalog.IsSameSpeechEndpoint(_vm.Settings.ApiBaseUrl, api))
-            throw new FieldValidationException(ApiKey, "转写服务地址已改变，请为新地址重新填写 API 密钥。");
-        if (AutoProcess.IsChecked == true && (api.Length == 0 || (!_vm.SettingsService.HasApiKey && voiceKey.Length == 0))) throw new FieldValidationException(api.Length == 0 ? ApiBaseUrl : ApiKey, "启用自动转写前，请填写服务地址和 API Key。");
+            && (!ApiModelCatalog.IsSameSpeechEndpoint(_vm.Settings.ApiBaseUrl, api) || Workspace.Text.Trim() != _vm.Settings.Workspace.Trim()
+                || !_vm.SettingsService.HasMatchingSpeechKey(_vm.Settings)))
+            throw new FieldValidationException(ApiKey, "转写服务地址、工作空间或密钥已变更，请为当前配置重新填写 API 密钥。");
+        if (api.Length == 0 && (voiceKey.Length > 0 || AutoProcess.IsChecked == true && _vm.SettingsService.HasApiKey))
+            throw new FieldValidationException(ApiBaseUrl, "保存转写密钥前，请填写服务地址。");
+        if (AutoProcess.IsChecked == true && api.Length > 0 && !_vm.SettingsService.HasApiKey && voiceKey.Length == 0)
+            throw new FieldValidationException(ApiKey, "启用自动转写前，请填写 API Key。");
         var textApi = TextApiBaseUrl.Text.Trim(); var textModel = TextApiModel.Text.Trim();
         var textKey = TextApiKey.Password;
         if (textApi.Length > 0) _ = FieldValue(TextApiBaseUrl, () => TextApiEndpoint.Resolve(textApi));
-        if (textKey.Length > 0 && textApi.Length == 0) throw new FieldValidationException(TextApiBaseUrl, "保存纪要密钥前，请填写服务地址。");
-        if ((textApi.Length > 0 || textKey.Length > 0 || AutoGenerateMinutes.IsChecked == true) && textModel.Length == 0) throw new FieldValidationException(TextApiModel, "请填写会议纪要的模型名称。");
+        if (textApi.Length == 0 && (textKey.Length > 0 || AutoGenerateMinutes.IsChecked == true && _vm.SettingsService.HasTextApiKey))
+            throw new FieldValidationException(TextApiBaseUrl, "保存纪要密钥前，请填写服务地址。");
+        if (textApi.Length > 0 && textModel.Length == 0) throw new FieldValidationException(TextApiModel, "请填写会议纪要的模型名称。");
         if (_vm.SettingsService.HasTextApiKey && textKey.Length == 0 && textApi.Length > 0 &&
-            !string.Equals(_vm.Settings.TextApiBaseUrl.TrimEnd('/'), textApi.TrimEnd('/'), StringComparison.OrdinalIgnoreCase)) throw new FieldValidationException(TextApiKey, "纪要服务地址已改变，请为新地址重新填写 API Key。");
-        if (AutoGenerateMinutes.IsChecked == true && (textApi.Length == 0 || (!_vm.SettingsService.HasTextApiKey && textKey.Length == 0))) throw new FieldValidationException(textApi.Length == 0 ? TextApiBaseUrl : TextApiKey, "开启自动整理前，请填写会议纪要的服务地址和 API Key。");
+            !_vm.SettingsService.HasMatchingTextKey(textApi))
+            throw new FieldValidationException(TextApiKey, "纪要服务地址或密钥已改变，请为当前地址重新填写 API 密钥。");
+        if (AutoGenerateMinutes.IsChecked == true && textApi.Length > 0 && !_vm.SettingsService.HasTextApiKey && textKey.Length == 0)
+            throw new FieldValidationException(TextApiKey, "开启自动整理前，请填写会议纪要的 API Key。");
         if (textKey.Length > 0) textKey = FieldValue(TextApiKey, () => SettingsService.ValidateTextApiKey(textKey));
         var textTimeout = IntField(TextTimeout, 10, 3600, "文本请求超时秒数"); var textRetries = IntField(TextRetries, 0, 5, "文本限流重试次数");
         var textConcurrency = IntField(TextConcurrency, AppSettings.MinTextConcurrency, AppSettings.MaxTextConcurrency, "文字整理初始并发");
@@ -227,8 +234,8 @@ public partial class SettingsView : System.Windows.Controls.UserControl
         }
         var next = _vm.SettingsService.Load();
         ApplyForm(next);
-        _vm.SettingsService.Save(next);
-        if (voiceKey.Length > 0) _vm.SettingsService.SaveApiKey(voiceKey);
+        if (voiceKey.Length > 0) _vm.SettingsService.SaveWithSpeechApiKey(next, voiceKey);
+        else _vm.SettingsService.Save(next);
         if (textKey.Length > 0) _vm.SettingsService.SaveTextApiKey(textKey, textApi);
         ApplyForm(_vm.Settings);
         _loading = true; ApiKey.Clear(); TextApiKey.Clear(); UpdateKeyStatus(); RememberSavedForm(); _loading = false;

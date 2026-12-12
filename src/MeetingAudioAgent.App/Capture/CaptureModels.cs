@@ -1,3 +1,5 @@
+using MeetingAudioAgent.Core.Domain;
+
 namespace MeetingAudioAgent.App.Capture;
 
 public sealed record RecordingCaptureOptions
@@ -10,6 +12,9 @@ public sealed record RecordingCaptureOptions
     public string MicrophoneDeviceId { get; init; } = "";
     public bool RememberMicrophoneDevice { get; init; } = true;
     public bool FollowMeetingMicrophoneMute { get; init; } = true;
+    public bool MeetingPageSpeakerLabelsEnabled { get; init; }
+    public bool LearnVoiceFromMeetingPage { get; init; }
+    public bool WriteMeetingPageVoices { get; init; }
     public string[] AllowedProcesses { get; init; } = [.. DefaultProcesses];
     public int EndDebounceSeconds { get; init; } = 5;
     public bool LegacySettingsMigrated { get; init; }
@@ -29,7 +34,10 @@ public sealed record RecordingCaptureOptions
 
 public sealed record CapturedRecording(
     Guid Id, string FilePath, string ArchiveRoot, string Title, string? MeetingProcess,
-    DateTimeOffset StartedAt, DateTimeOffset EndedAt, TimeSpan Duration, bool Interrupted);
+    DateTimeOffset StartedAt, DateTimeOffset EndedAt, TimeSpan Duration, bool Interrupted)
+{
+    public IReadOnlyList<DingTalkSpeakerSample>? DingTalkSpeakerSamples { get; init; }
+}
 
 public sealed record CaptureMicrophone(string Id, string Name);
 

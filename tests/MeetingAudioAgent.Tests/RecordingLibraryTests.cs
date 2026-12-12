@@ -3,6 +3,7 @@ using MeetingAudioAgent.Core.Asr;
 using MeetingAudioAgent.Core.Audio;
 using MeetingAudioAgent.Core.Contracts;
 using MeetingAudioAgent.Core.Domain;
+using MeetingAudioAgent.Core.Intake;
 using MeetingAudioAgent.Core.Settings;
 using MeetingAudioAgent.Core.Storage;
 using Xunit;
@@ -11,6 +12,26 @@ namespace MeetingAudioAgent.Tests;
 
 public sealed class RecordingLibraryTests
 {
+    [Fact]
+    public async Task New_profile_queues_only_captures_made_after_speech_configuration()
+    {
+        await using var fixture = new Fixture();
+        var paths = new AppPaths(fixture.DataRoot);
+        var credentials = new SettingsService(paths);
+        var settings = credentials.Load();
+        using var client = new DashScopeClient(settings, credentials);
+        await using var engine = new AgentEngine(paths, settings, fixture.Store,
+            new AudioService(paths, settings), client, new FixtureVoice(), recordingSpeechDetector: fixture.Speech);
+
+        var beforeSetup = await engine.RegisterCapturedRecordingAsync(fixture.NewCapture(70));
+        Assert.Equal(RecordingState.Ready, fixture.Store.GetRecording(beforeSetup).State);
+        settings.ApiBaseUrl = "https://speech.invalid";
+        credentials.SaveApiKey("fixture-key");
+        var afterSetup = await engine.RegisterCapturedRecordingAsync(fixture.NewCapture(70));
+        Assert.Equal(RecordingState.Queued, fixture.Store.GetRecording(afterSetup).State);
+        Assert.Equal(RecordingState.Ready, fixture.Store.GetRecording(beforeSetup).State);
+    }
+
     [Fact]
     public async Task Import_and_capture_keep_the_original_library_creation_time()
     {
@@ -67,6 +88,9 @@ public sealed class RecordingLibraryTests
 
         await fixture.Engine.RestoreRecordingAsync(capture.Id);
         Assert.Empty(await fixture.Engine.GetExcludedRecordingsAsync(RecordingVisibility.Filtered));
+        Assert.Equal(RecordingState.Ready, Assert.Single(await fixture.Engine.GetRecordingsAsync()).State);
+        Assert.False(fixture.Store.HasAsrAttempts(capture.Id));
+        await fixture.Engine.EnqueueAsync([capture.Id]);
         Assert.Equal(RecordingState.Queued, Assert.Single(await fixture.Engine.GetRecordingsAsync()).State);
         Assert.True(fixture.Store.GetRecording(capture.Id).RecordingFilterChecked);
         Assert.Equal(0, fixture.Asr.Calls);
@@ -445,5 +469,149 @@ public sealed class RecordingLibraryTests
         public Task MergePersonsAsync(Guid sourcePersonId, Guid targetPersonId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task DeletePersonAsync(Guid personId, CancellationToken ct = default) => throw new NotSupportedException();
         public Task BackupAsync(string destinationPath, CancellationToken ct = default) => throw new NotSupportedException();
+    }
+
+    [Fact]
+    public async Task Queue_projection_obeys_library_visibility_order_and_keeps_observations_out_of_summaries()
+    {
+        await using var fixture = new Fixture();
+        var time = DateTimeOffset.UtcNow;
+        var capture = new CaptureMetadata(fixture.DataRoot, "meeting", time, time.AddMinutes(1), false)
+            { DingTalkSpeakerSamples = [new(400, true, "test")] };
+        Guid Add(RecordingState state, Guid? parent = null)
+        {
+            var id = Guid.NewGuid();
+            fixture.Store.SaveRecording(new(id, "item", null, null, "cfg", state) { Capture = capture, CombinedRecordingId = parent });
+            return id;
+        }
+        var complete = Add(RecordingState.Completed);
+        var manual = Add(RecordingState.Uncertain);
+        var next = Add(RecordingState.Queued);
+        var hidden = Add(RecordingState.Queued);
+        var eligible = Add(RecordingState.Matching);
+        Add(RecordingState.Queued, complete);
+        var active = Add(RecordingState.Transcribing);
+        fixture.Store.SaveRecordingExclusions([RecordingExclusion.Filtered(hidden, time, "short")]);
+        Assert.Equal(new[] { manual, next, eligible, active }, fixture.Store.GetAsrWorkRecordings().Select(r => r.Id));
+        var summaries = fixture.Store.GetLibrarySummaries((r, _, _) =>
+        {
+            Assert.Null(r.Capture!.DingTalkSpeakerSamples);
+            return new RecordingSummary(r.Id, r.Name, r.State, null, null, null, 0, 0, null);
+        });
+        Assert.Equal(6, summaries.Count);
+        Assert.DoesNotContain(summaries, r => r.Id == hidden);
+        Assert.Single(fixture.Store.GetRecording(complete).Capture!.DingTalkSpeakerSamples!);
+    }
+
+    [Fact]
+    public async Task Portable_layout_survives_a_rename_but_neither_changed_metadata_nor_changed_audio_is_accepted()
+    {
+        await using var fixture = new Fixture();
+        var id = Guid.NewGuid();
+        var audio = Path.Combine(fixture.DataRoot, "renamed.mp3");
+        await using (var file = File.Create(audio))
+        {
+            PortableCaptureTag.WritePlaceholder(file);
+            file.Write(new byte[130000]);
+        }
+        var reader = new CaptureArchiveReceipt(fixture.DataRoot, fixture.Settings.OutputDirectory);
+        ImportedCapture? Inspect()
+        {
+            var bytes = File.ReadAllBytes(audio);
+            var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+            return reader.Read(new(new(Guid.NewGuid(), audio, bytes.Length, DateTimeOffset.UtcNow, "test", sha), audio, sha), default);
+        }
+        Assert.Null(Inspect());
+        var time = DateTimeOffset.UtcNow;
+        await PortableCaptureTag.SealAsync(audio, id, time, time.AddMinutes(1), TimeSpan.FromMinutes(1), true, default);
+        var restored = Assert.IsType<ImportedCapture>(Inspect());
+        Assert.Equal(id, restored.Id);
+        Assert.Equal(time, restored.Metadata.StartedAt);
+        Assert.Equal(60000, restored.DurationMs);
+        Assert.True(restored.Metadata.Interrupted);
+        var original = File.ReadAllBytes(audio);
+        foreach (var offset in new[] { 32, 48, 73, 102, 129, original.Length - 1 })
+        {
+            var damaged = original.ToArray();
+            damaged[offset] ^= 1;
+            File.WriteAllBytes(audio, damaged);
+            Assert.Null(Inspect());
+        }
+    }
+
+    [Theory]
+    [InlineData("moved")]
+    [InlineData("not-moved")]
+    [InlineData("replaced")]
+    public async Task Interrupted_archive_moves_recover_only_a_verified_database_path(string state)
+    {
+        await using var fixture = new Fixture();
+        fixture.Settings.AutoProcessNewRecordings = false;
+        var clip = fixture.NewCapture(70);
+        var id = await fixture.Engine.RegisterCapturedRecordingAsync(clip);
+        var source = Assert.Single(fixture.Store.GetSources(id));
+        var destination = Path.Combine(clip.ArchiveRoot, "recovered.mp3");
+        var folder = Directory.CreateDirectory(Path.Combine(fixture.DataRoot, "pending-audio-moves"));
+        var path = Path.Combine(folder.FullName, source.Id.ToString("N") + ".json");
+        File.WriteAllText(path, System.Text.Json.JsonSerializer.Serialize(new AgentEngine.PendingAudioMove(id, source, clip.ArchiveRoot, destination)));
+        if (state != "not-moved") File.Move(source.Path, destination);
+        if (state == "replaced") File.WriteAllText(destination, "external");
+        await fixture.Engine.InitializeAsync(startScanner: false);
+        Assert.Equal(state == "moved" ? destination : source.Path, Assert.Single(fixture.Store.GetSources(id)).Path);
+        Assert.Equal(state == "replaced", File.Exists(path));
+        Assert.Equal(state == "not-moved", File.Exists(source.Path));
+        if (state == "replaced") Assert.Equal("external", File.ReadAllText(destination));
+    }
+
+    [Fact]
+    public async Task Rebuilding_the_list_index_preserves_capture_samples_sources_and_continuation_order()
+    {
+        await using var fixture = new Fixture();
+        var time = fixture.Clock.Now;
+        Guid Seed(int offset)
+        {
+            var id = Guid.NewGuid();
+            var name = $"archive-{offset}.mp3";
+            var when = time.AddSeconds(offset);
+            var capture = new CaptureMetadata(fixture.DataRoot, "例会需求评审", when, when.AddMinutes(1), false)
+            {
+                DingTalkSpeakerSamples = Enumerable.Range(0, 80).Select(i => new DingTalkSpeakerSample(i * 400, true, "样例")).ToArray()
+            };
+            fixture.Store.SaveRecording(new(id, name, id.ToString("N"), null, "cfg", RecordingState.Completed, DurationMs: 60_000)
+                { Capture = capture }, new SourceVersion(id, Path.Combine(fixture.DataRoot, name), 100, when, "original"));
+            return id;
+        }
+        var first = Seed(0);
+        var second = Seed(61);
+        var third = Seed(122);
+        fixture.Store.SaveRecordingExclusions([RecordingExclusion.Filtered(third, time, "短会议")]);
+        // A previous client can still write a complete JSON payload. A freshly added
+        // projection must not require a new capture or persist its stripped metadata.
+        using (var db = new Microsoft.Data.Sqlite.SqliteConnection(new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+            { DataSource = fixture.Store.Paths.DatabasePath, Pooling = false }.ToString()))
+        {
+            db.Open();
+            using var cmd = db.CreateCommand();
+            cmd.CommandText = "DROP INDEX recordings_list_brief; DROP INDEX sources_by_recording;";
+            cmd.ExecuteNonQuery();
+        }
+        fixture.Store.Initialize();
+        Assert.Equal(new[] { first, second }, fixture.Store.GetLibraryListing(default).Select(r => r.Metadata.Id));
+        var continuation = Assert.Single(await fixture.Engine.GetContinuationSuggestionsAsync());
+        Assert.Equal(first, continuation.FirstId);
+        Assert.Equal(second, continuation.SecondId);
+        Assert.Equal(1000L, continuation.GapMs);
+        var rows = await fixture.Engine.GetRecordingsAsync();
+        Assert.Equal(new[] { first, second }, rows.Select(r => r.Id));
+        Assert.All(rows, row => Assert.False(row.IsImported));
+        Assert.Equal(fixture.Store.GetSources(first).Single().Path, rows[0].SourcePath);
+        var original = fixture.Store.GetRecording(first);
+        fixture.Store.SaveRecording(original with { Name = "已更名", State = RecordingState.Failed, Error = "临时故障" });
+        Assert.Empty(await fixture.Engine.GetContinuationSuggestionsAsync());
+        var changed = (await fixture.Engine.GetRecordingsAsync()).First();
+        Assert.Equal("已更名", changed.Name);
+        Assert.Equal(RecordingState.Failed, changed.State);
+        Assert.All(fixture.Store.GetLibraryListing(default), row => Assert.Null(row.Metadata.Capture!.DingTalkSpeakerSamples));
+        Assert.All(new[] { first, second, third }, id => Assert.Equal(80, fixture.Store.GetRecording(id).Capture!.DingTalkSpeakerSamples!.Count));
     }
 }

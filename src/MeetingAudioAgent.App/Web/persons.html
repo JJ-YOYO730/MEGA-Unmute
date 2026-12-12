@@ -39,6 +39,9 @@
         <strong>还没有其他人物</strong>
         <p class="muted">在原始转写中确认人物归属后，即可在这里查看。</p>
       </div>
+      <button type="button" class="voice-tidy-entry" id="learningOpen" aria-haspopup="dialog" aria-controls="learningDialog">
+        <svg class="i" aria-hidden="true"><use href="#i-wave"/></svg><span>声纹学习记录</span>
+      </button>
       <button class="voice-tidy-entry" id="voiceTidyOpen" type="button" aria-haspopup="dialog" aria-controls="voiceTidyDialog">
         <svg class="i" aria-hidden="true"><use href="#i-wave"/></svg><span>声音整理</span><b id="voiceTidyCount"></b>
       </button>
@@ -129,6 +132,11 @@
   <dialog class="card person-more-dialog voice-tidy-dialog" id="voiceTidyDialog" aria-labelledby="voiceTidyTitle">
     <div class="card-h"><h2 id="voiceTidyTitle">声音整理</h2><span class="grow"></span><button type="button" class="btn text sm" id="voiceTidyClose">关闭</button></div>
     <div id="voiceTidyBody"></div>
+  </dialog>
+  <dialog class="card person-more-dialog voice-tidy-dialog" id="learningDialog" aria-labelledby="learningTitle">
+    <div class="card-h"><h2 id="learningTitle">声纹学习记录</h2><span class="grow"></span><button type="button" class="btn text sm" id="learningClose">关闭</button></div>
+    <p class="muted">仅显示本次启动后最近 200 条判断。模拟结果不写入人物档案，重启后清空。已保存的样本可在人物详情中试听和复核。</p>
+    <div id="learningList" role="status" class="selectable"></div>
   </dialog>
   <script src="persons.js"></script>
   <script src="persons-voices.js"></script>

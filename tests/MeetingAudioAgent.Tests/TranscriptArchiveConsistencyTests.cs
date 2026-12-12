@@ -2,6 +2,8 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using MeetingAudioAgent.Core;
 using MeetingAudioAgent.Core.Domain;
+using MeetingAudioAgent.Core.Export;
+using System.Security.Cryptography;
 
 namespace MeetingAudioAgent.Tests;
 
@@ -17,21 +19,21 @@ public sealed partial class MeetingMinutesCoordinatorTests
         var original = Path.GetDirectoryName(TranscriptFile(h))!;
         Assert.EndsWith("未命名会议", original);
         var start = new DateTimeOffset(2026, 11, 25, 10, 45, 0, TimeSpan.FromHours(8));
-        var bucket = Path.Combine(h.Settings.OutputDirectory, "原始转写", "2026-11-23至2026-11-29");
+        var bucket = Path.Combine(h.Settings.OutputDirectory, "2026-11-23至2026-11-29");
         var collision = Path.Combine(bucket, "2026-11-25 10-45 发布评审");
         Directory.CreateDirectory(collision);
         var note = Path.Combine(collision, "转写稿.txt");
         File.WriteAllText(note, "手工文件");
 
         await h.Minutes.SetMeetingMetadataAsync(id, "发布评审", start, null);
-        await Until(() => Task.FromResult(File.Exists(Path.Combine(collision + "-02", "转写稿.json"))
+        await Until(() => Task.FromResult(File.Exists(Path.Combine(collision + "-02", "2026-11-25_发布评审_转写稿.md"))
             && !Directory.Exists(Path.GetDirectoryName(original))));
         Assert.Equal("手工文件", File.ReadAllText(note));
         using var index = new FileStream(Path.Combine(h.Paths.DataRoot, "transcript-export-index.json"), FileMode.Open,
             FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         var reservation = Assert.Single(JsonSerializer.Deserialize<LegacyTranscriptLocation[]>(index)!);
         Assert.Equal(id, reservation.RecordingId);
-        Assert.Equal(collision + "-02", Path.Combine(reservation.Root, "原始转写", reservation.Week, reservation.Stem));
+        Assert.Equal(collision + "-02", Path.Combine(reservation.Root, reservation.Week, reservation.Stem));
     }
 
     [Fact]
@@ -43,7 +45,7 @@ public sealed partial class MeetingMinutesCoordinatorTests
         await h.Engine.RefreshExportsAsync(id);
         var original = TranscriptFile(h);
         var start = new DateTimeOffset(2026, 11, 25, 10, 45, 0, TimeSpan.FromHours(8));
-        var obstruction = Path.Combine(h.Settings.OutputDirectory, "原始转写", "2026-11-23至2026-11-29");
+        var obstruction = Path.Combine(h.Settings.OutputDirectory, "2026-11-23至2026-11-29");
         File.WriteAllText(obstruction, "occupied");
         await h.Minutes.SetMeetingMetadataAsync(id, "发布评审", start, null);
         await h.Engine.UpdateTextAsync(h.Store.GetUtterances(id).Single().Id, "saved while blocked");
@@ -66,11 +68,14 @@ public sealed partial class MeetingMinutesCoordinatorTests
         await h.Engine.RefreshExportsAsync(id);
         var original = TranscriptFile(h);
         var start = new DateTimeOffset(2026, 11, 17, 10, 34, 0, TimeSpan.FromHours(8));
-        using (File.Open(Path.ChangeExtension(original, ".srt"), FileMode.Open, FileAccess.Read, FileShare.Read))
+        using (File.Open(original, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
             await h.Minutes.SetMeetingMetadataAsync(id, "解除占用后重命名", start, null);
             await h.Engine.RefreshExportsAsync(id);
-            Assert.Equal(original, TranscriptFile(h));
+            Assert.True(File.Exists(original));
+            var index = File.ReadAllText(Path.Combine(h.Paths.DataRoot, "transcript-export-index.json"));
+            Assert.Contains("Retired", index);
+            Assert.Contains("PendingWrites", index);
         }
         await h.Engine.RefreshExportsAsync(id);
         Assert.False(File.Exists(original));
@@ -115,8 +120,12 @@ public sealed partial class MeetingMinutesCoordinatorTests
         File.WriteAllText(source, "provider response fixture");
         h.Store.SaveAttempt(new(Guid.NewGuid(), chunk.Id, 1, AttemptState.Completed, DateTimeOffset.UtcNow, RawResponsePath: source));
         await h.Engine.RefreshExportsAsync(id);
-        var folder = Path.GetDirectoryName(TranscriptFile(h))!;
+        var published = TranscriptFile(h);
+        Assert.False(Directory.Exists(Path.Combine(Path.GetDirectoryName(published)!, "原始响应")));
+        var folder = await CreateLegacyTranscript(h, id, withDigests: true, append: true);
         var raw = Path.Combine(folder, "原始响应", "chunk-00000-attempt-001.json");
+        Directory.CreateDirectory(Path.GetDirectoryName(raw)!);
+        File.Copy(source, raw);
         var timestamp = File.GetLastWriteTimeUtc(raw);
         var notices = new List<string>();
         h.Engine.StateChanged += (_, args) => { if (args.Message is not null) notices.Add(args.Message); };
@@ -132,7 +141,9 @@ public sealed partial class MeetingMinutesCoordinatorTests
         Assert.False(File.Exists(raw));
         Assert.Equal("user notes", File.ReadAllText(userFile));
         Assert.Equal("provider response fixture", File.ReadAllText(source));
-        Assert.DoesNotContain("RawResponsePath", File.ReadAllText(Path.Combine(folder, "转写稿.json")));
+        Assert.DoesNotContain("RawResponsePath", File.ReadAllText(published));
+        Assert.DoesNotContain("changed", File.ReadAllText(published));
+        Assert.False(File.Exists(Path.ChangeExtension(published, ".json")));
     }
 
     [Theory]
@@ -144,24 +155,26 @@ public sealed partial class MeetingMinutesCoordinatorTests
         var id = h.Seed(RecordingState.Completed);
         await h.Start(backfillTitles: false);
         await h.Engine.RefreshExportsAsync(id);
-        var json = TranscriptFile(h);
-        var dir = Path.GetDirectoryName(json)!;
+        var published = TranscriptFile(h);
+        var dir = Path.GetDirectoryName(published)!;
         var line = h.Store.GetUtterances(id).Single();
-        using (File.Open(Path.ChangeExtension(json, ".txt"), FileMode.Open, FileAccess.Read, FileShare.Read))
+        var index = Path.Combine(h.Paths.DataRoot, "transcript-export-index.json");
+        using (File.Open(published, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
             await h.Engine.UpdateTextAsync(line.Id, "interrupted-edit");
-            Assert.Contains("interrupted-edit", File.ReadAllText(json));
-            Assert.DoesNotContain("interrupted-edit", File.ReadAllText(Path.ChangeExtension(json, ".txt")));
+            Assert.Equal("interrupted-edit", h.Store.GetUtterances(id).Single().DisplayText);
+            Assert.DoesNotContain("interrupted-edit", File.ReadAllText(published));
+            Assert.Contains("PendingWrites", File.ReadAllText(index));
         }
         var userFile = Path.Combine(dir, "notes.txt");
         File.WriteAllText(userFile, "personal");
         await h.Engine.UpdateTextAsync(line.Id, revert ? null : "final-edit");
-        foreach (var extension in new[] { ".json", ".md", ".txt", ".srt" })
-        {
-            var content = File.ReadAllText(Path.ChangeExtension(json, extension));
-            Assert.DoesNotContain("interrupted-edit", content);
-            if (!revert) Assert.Contains("final-edit", content);
-        }
+        var content = File.ReadAllText(TranscriptFile(h));
+        Assert.DoesNotContain("interrupted-edit", content);
+        Assert.Contains(revert ? line.OriginalText : "final-edit", content);
+        Assert.DoesNotContain("PendingWrites", File.ReadAllText(index));
+        Assert.False(File.Exists(Path.ChangeExtension(published, ".json")));
+        Assert.False(File.Exists(Path.ChangeExtension(published, ".srt")));
         Assert.Equal("personal", File.ReadAllText(userFile));
     }
 
@@ -171,20 +184,20 @@ public sealed partial class MeetingMinutesCoordinatorTests
         await using var h = new Host();
         var id = h.Seed(RecordingState.Completed);
         await h.Start(backfillTitles: false);
-        await h.Engine.RefreshExportsAsync(id);
-        var oldJson = TranscriptFile(h);
+        var legacy = await CreateLegacyTranscript(h, id, withDigests: false);
+        var oldJson = Path.Combine(legacy, "转写稿.json");
         var indexPath = Path.Combine(h.Paths.DataRoot, "transcript-export-index.json");
-        var index = JsonNode.Parse(File.ReadAllText(indexPath))!.AsArray();
-        index.Single()!.AsObject().Remove("Digests");
-        File.WriteAllText(indexPath, index.ToJsonString());
 
         await h.Engine.UpdateTextAsync(h.Store.GetUtterances(id).Single().Id, "first edit after upgrade");
 
-        var entry = JsonNode.Parse(File.ReadAllText(indexPath))!.AsArray().Single()!;
-        var folder = Path.Combine(h.Settings.OutputDirectory, "原始转写", entry["Week"]!.ToString(), entry["Stem"]!.ToString());
+        var entries = JsonNode.Parse(File.ReadAllText(indexPath))!.AsArray();
+        var entry = Assert.Single(entries, node => node?["FileName"] is not null)!;
+        var folder = Path.Combine(h.Settings.OutputDirectory, entry["Week"]!.ToString(), entry["Stem"]!.ToString());
         Assert.NotEqual(Path.GetDirectoryName(oldJson), folder);
-        foreach (var extension in new[] { "json", "md", "txt", "srt" })
-            Assert.Contains("first edit after upgrade", File.ReadAllText(Path.Combine(folder, "转写稿." + extension)));
+        var current = Assert.Single(Directory.GetFiles(folder));
+        Assert.EndsWith("_转写稿.md", current);
+        Assert.Contains("first edit after upgrade", File.ReadAllText(current));
+        Assert.Equal(4, Directory.GetFiles(legacy).Length);
         Assert.DoesNotContain("first edit after upgrade", File.ReadAllText(oldJson));
     }
 
@@ -194,13 +207,8 @@ public sealed partial class MeetingMinutesCoordinatorTests
         await using var h = new Host();
         var id = h.Seed(RecordingState.Completed);
         await h.Start(backfillTitles: false);
-        await h.Engine.RefreshExportsAsync(id);
-        var json = TranscriptFile(h);
-        var text = Path.ChangeExtension(json, ".txt");
-        var indexPath = Path.Combine(h.Paths.DataRoot, "transcript-export-index.json");
-        var index = JsonNode.Parse(File.ReadAllText(indexPath))!.AsArray();
-        index.Single()!.AsObject().Remove("Digests");
-        File.WriteAllText(indexPath, index.ToJsonString());
+        var legacy = await CreateLegacyTranscript(h, id, withDigests: false);
+        var text = Path.Combine(legacy, "转写稿.txt");
         File.WriteAllText(text, "externally edited transcript");
         await h.Engine.RefreshExportsAsync(id);
         Assert.Equal("externally edited transcript", File.ReadAllText(text));
@@ -264,7 +272,7 @@ public sealed partial class MeetingMinutesCoordinatorTests
         await h.Start(backfillTitles: false);
         await h.Engine.RefreshExportsAsync(id);
         var old = Path.GetDirectoryName(TranscriptFile(h))!;
-        var archiveRoot = Path.Combine(h.Settings.OutputDirectory, "原始转写");
+        var archiveRoot = h.Settings.OutputDirectory;
         const string week = "2026-11-23至2026-11-29", stem = "2026-11-25 10-34 First change";
         var movedFolder = Path.Combine(archiveRoot, week, stem);
         Directory.CreateDirectory(Path.GetDirectoryName(movedFolder)!);
@@ -303,22 +311,18 @@ public sealed partial class MeetingMinutesCoordinatorTests
         await using var h = new Host();
         var id = h.Seed(RecordingState.Completed);
         await h.Start(backfillTitles: false);
-        await h.Engine.RefreshExportsAsync(id);
-        var folder = Path.GetDirectoryName(TranscriptFile(h))!;
+        var folder = await CreateLegacyTranscript(h, id, withDigests: !oldIndex);
         var index = Path.Combine(h.Paths.DataRoot, "transcript-export-index.json");
-        if (oldIndex)
-        {
-            var original = JsonNode.Parse(File.ReadAllText(index))!.AsArray();
-            original.Single()!.AsObject().Remove("Digests");
-            original.Single()!.AsObject().Remove("SuggestedStem");
-            File.WriteAllText(index, original.ToJsonString());
-        }
+        await h.Engine.RefreshExportsAsync(id);
+        var current = TranscriptFile(h);
+        Assert.NotEqual(folder, Path.GetDirectoryName(current));
         if (editedFile is not null) File.AppendAllText(Path.Combine(folder, editedFile), "  ");
 
         await h.Engine.DeleteRecordingsAsync([id], recycleImportedAudio: false);
         await h.Engine.PermanentlyDeleteRecordingAsync(id);
 
         Assert.Empty(JsonNode.Parse(File.ReadAllText(index))!.AsArray());
+        Assert.False(File.Exists(current));
         Assert.Equal(editedFile is not null, Directory.Exists(folder));
         if (editedFile is not null) Assert.EndsWith("  ", File.ReadAllText(Path.Combine(folder, editedFile)));
     }
@@ -341,7 +345,152 @@ public sealed partial class MeetingMinutesCoordinatorTests
     }
 
     private static string TranscriptFile(Host h) =>
-        Assert.Single(Directory.GetFiles(h.Settings.OutputDirectory, "转写稿.json", SearchOption.AllDirectories));
+        Assert.Single(Directory.GetFiles(h.Settings.OutputDirectory, "*_转写稿.md", SearchOption.AllDirectories));
+
+    private static async Task<string> CreateLegacyTranscript(Host h, Guid id, bool withDigests, bool append = false)
+    {
+        var root = h.Settings.OutputDirectory;
+        const string week = "日期未知", stem = "历史录音";
+        var directory = Directory.CreateDirectory(Path.Combine(root, "原始转写", week, stem)).FullName;
+        var transcript = await h.Engine.GetTranscriptAsync(id);
+        var hashes = new Dictionary<string, string>();
+        foreach (var (extension, format) in new[] { ("json", ExportFormat.Json), ("txt", ExportFormat.Txt),
+                     ("md", ExportFormat.Markdown), ("srt", ExportFormat.Srt) })
+        {
+            var name = $"转写稿.{extension}";
+            var path = Path.Combine(directory, name);
+            ExportService.Export(transcript, format, path);
+            hashes[name] = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)));
+        }
+        var index = Path.Combine(h.Paths.DataRoot, "transcript-export-index.json");
+        var entries = append ? JsonNode.Parse(File.ReadAllText(index))!.AsArray() : new JsonArray();
+        entries.Add(JsonSerializer.SerializeToNode(new { Root = root, RecordingId = id, Week = week, Stem = stem,
+            Digests = withDigests ? hashes : null }));
+        File.WriteAllText(index, entries.ToJsonString());
+        return directory;
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task Current_markdown_requires_verified_bytes_even_with_a_missing_digest(bool edit, bool missingDigest)
+    {
+        await using var h = new Host();
+        var id = h.Seed(RecordingState.Completed);
+        await h.Start(backfillTitles: false);
+        await h.Engine.RefreshExportsAsync(id);
+        var file = TranscriptFile(h);
+        var index = Path.Combine(h.Paths.DataRoot, "transcript-export-index.json");
+        if (missingDigest)
+        {
+            var data = JsonNode.Parse(File.ReadAllText(index))!.AsArray();
+            data.Single()!.AsObject().Remove("Digests");
+            File.WriteAllText(index, data.ToJsonString());
+        }
+        if (edit) File.AppendAllText(file, "manual");
+        await h.Engine.DeleteRecordingsAsync([id], false);
+        await h.Engine.PermanentlyDeleteRecordingAsync(id);
+        Assert.Equal(edit, File.Exists(file));
+        if (edit) Assert.EndsWith("manual", File.ReadAllText(file));
+        Assert.Empty(JsonNode.Parse(File.ReadAllText(index))!.AsArray());
+    }
 
     private sealed record LegacyTranscriptLocation(string Root, Guid RecordingId, string Week, string Stem);
+
+    [Fact]
+    public async Task File_locator_reports_missing_html_without_losing_the_valid_transcript_or_rewriting_a_user_move()
+    {
+        await using var h = new Host();
+        var id = h.Seed(RecordingState.Completed);
+        await h.Start(archiveMinutes: true, backfillTitles: false);
+        await h.Minutes.SetMeetingMetadataAsync(id, "文档核对", DateTimeOffset.UtcNow.AddMinutes(-1), null);
+        await h.Engine.RefreshExportsAsync(id);
+        await h.Minutes.QueueMeetingAsync(id);
+        await Until(async () => File.Exists((await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveTargetPath));
+        var row = (await h.Minutes.GetMeetingAsync(id)).Meeting;
+        var files = h.Minutes.InspectArchiveFiles(row);
+        Assert.True(File.Exists(files.MinutesFile));
+        Assert.True(File.Exists(files.TranscriptFile));
+        Assert.Equal(Path.GetDirectoryName(files.MinutesFile), files.Folder);
+        File.Move(files.MinutesFile!, files.MinutesFile + ".outside");
+        var missing = h.Minutes.InspectArchiveFiles(row);
+        Assert.Equal(files.Folder, missing.Folder);
+        Assert.Equal(files.TranscriptFile, missing.TranscriptFile);
+        Assert.Null(missing.MinutesFile);
+        Assert.Contains("纪要文件缺失", missing.Warning);
+        Assert.False(File.Exists(files.MinutesFile));
+        var requests = h.Generator.MeetingRequests;
+        var refreshed = await h.Minutes.RefreshArchiveFilesAsync(id);
+        Assert.Null(refreshed.Warning);
+        Assert.True(File.Exists(refreshed.MinutesFile));
+        Assert.True(File.Exists(files.MinutesFile + ".outside"));
+        Assert.Equal(requests, h.Generator.MeetingRequests);
+        Assert.Equal(0, h.Asr.Requests);
+    }
+
+    [Theory]
+    [InlineData("owned")]
+    [InlineData("busy")]
+    [InlineData("edited")]
+    public async Task Sole_speaker_exclusion_does_not_leak_through_a_previous_output_root(string mode)
+    {
+        await using var h = new Host();
+        var id = h.Seed(RecordingState.Completed);
+        await h.Start(archiveMinutes: true, backfillTitles: false);
+        await h.Engine.RefreshExportsAsync(id);
+        var old = TranscriptFile(h);
+        if (mode == "edited") File.AppendAllText(old, "人工批注");
+        h.Settings.OutputDirectory = Path.Combine(h.Paths.DataRoot, "new-output");
+        await h.Engine.RefreshExportsAsync(id);
+        Assert.True(File.Exists(old));
+        var speaker = Assert.Single((await h.Engine.GetTranscriptAsync(id)).Speakers);
+        using (var hold = mode == "busy" ? File.Open(old, FileMode.Open, FileAccess.Read, FileShare.Read) : null)
+        {
+            await h.Engine.SetSpeakerExclusionAsync(id, speaker.Key, true);
+            var detail = await h.Minutes.GetMeetingAsync(id);
+            Assert.Empty(detail.Source.Lines);
+            Assert.True(detail.Source.CanRefreshArchive);
+            var files = h.Minutes.InspectArchiveFiles(detail.Meeting);
+            Assert.DoesNotContain("首段", File.ReadAllText(files.TranscriptFile!));
+            Assert.Equal(mode != "owned", File.Exists(old));
+            if (mode != "owned") Assert.Contains(old, files.Warning);
+        }
+        var refreshed = await h.Minutes.RefreshArchiveFilesAsync(id);
+        Assert.Equal(mode == "edited", File.Exists(old));
+        if (mode == "edited")
+        {
+            Assert.Contains(old, refreshed.Warning);
+            Assert.EndsWith("人工批注", File.ReadAllText(old));
+        }
+        else Assert.Null(refreshed.Warning);
+        Assert.Equal(0, h.Generator.MeetingRequests);
+        Assert.Equal(0, h.Asr.Requests);
+    }
+
+    [Fact]
+    public async Task Offline_output_directory_keeps_its_checkpoint_until_the_redaction_can_be_verified()
+    {
+        await using var h = new Host();
+        var id = h.Seed(RecordingState.Completed);
+        await h.Start(archiveMinutes: true, backfillTitles: false);
+        await h.Engine.RefreshExportsAsync(id);
+        var original = h.Settings.OutputDirectory;
+        var old = TranscriptFile(h);
+        h.Settings.OutputDirectory = Path.Combine(h.Paths.DataRoot, "current");
+        Directory.Move(original, original + "-offline");
+        var speaker = Assert.Single((await h.Engine.GetTranscriptAsync(id)).Speakers);
+        await h.Engine.SetSpeakerExclusionAsync(id, speaker.Key, true);
+        var offline = await h.Minutes.RefreshArchiveFilesAsync(id);
+        Assert.Contains("恢复连接", offline.Warning);
+        Assert.False(Directory.Exists(original));
+        Directory.Move(original + "-offline", original);
+        Assert.True(File.Exists(old));
+        var online = await h.Minutes.RefreshArchiveFilesAsync(id);
+        Assert.Null(online.Warning);
+        Assert.False(File.Exists(old));
+        Assert.DoesNotContain("首段", File.ReadAllText(online.TranscriptFile!));
+        Assert.Equal(0, h.Generator.MeetingRequests);
+    }
 }

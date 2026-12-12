@@ -407,7 +407,7 @@ public partial class TodayView : System.Windows.Controls.UserControl
         return group;
     }
     public static string MinutesStateText(MeetingSummary meeting) => (meeting.Status switch
-    { MinutesJobState.NotRequested => "尚未整理", MinutesJobState.Queued => "等待整理", MinutesJobState.Generating => "正在整理", MinutesJobState.Completed when meeting.IsProvisionalMinutes => "分段稿 · 待核对", MinutesJobState.Completed => "整理完成", MinutesJobState.Failed => "整理失败", MinutesJobState.Uncertain => "结果不确定", _ => "尚未整理" })
+    { MinutesJobState.NotRequested when meeting.PreviousService is not null => "原配置 · 待核对", MinutesJobState.NotRequested => "尚未整理", MinutesJobState.Queued => "等待整理", MinutesJobState.Generating => "正在整理", MinutesJobState.Completed when meeting.IsProvisionalMinutes => "分段稿 · 待核对", MinutesJobState.Completed => "整理完成", MinutesJobState.Failed => "整理失败", MinutesJobState.Uncertain => "结果不确定", _ => "尚未整理" })
         + (meeting.HasMinutes && meeting.Status != MinutesJobState.Completed ? meeting.IsProvisionalMinutes ? " · 已保留分段稿" : " · 已保留上次纪要" : "")
         + (meeting.IsManuallyEdited ? " · 人工修订" : "") + (meeting.IsPartialMinutes ? " · 部分转写纪要" : "");
     private TextBlock Text(string value, bool caption = false)

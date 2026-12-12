@@ -30,6 +30,8 @@ public sealed partial class AgentEngine : IAsyncDisposable
     private readonly AsrRequestPacer asrPacer;
     private Task? runner;
     private volatile bool paused;
+    private int dingTalkSpeakerLabelsEnabled;
+    private int meetingPageSpeakerLabelsEnabled;
     private bool disposed;
     public AgentEngine(AppPaths paths, AppSettings settings, SqliteRepository store, IAudioService audio, IAsrClient asr, IVoiceService voice, TimeProvider? timeProvider = null,
         bool enableHistoricalVoiceBackfill = false, IRecordingSpeechDetector? recordingSpeechDetector = null,
@@ -48,6 +50,43 @@ public sealed partial class AgentEngine : IAsyncDisposable
     }
     public event EventHandler<AgentStateChangedEventArgs>? StateChanged;
     public bool IsPaused => paused;
+    private bool CanAutoTranscribe => settings.AutoProcessNewRecordings
+        && (asr is not DashScopeClient client || client.IsConfigured);
+    internal bool DingTalkSpeakerLabelsEnabled => Volatile.Read(ref dingTalkSpeakerLabelsEnabled) != 0;
+    internal bool MeetingPageSpeakerLabelsEnabled => Volatile.Read(ref meetingPageSpeakerLabelsEnabled) != 0;
+
+    public void SetDingTalkSpeakerLabelsEnabled(bool enabled)
+    {
+        var value = enabled ? 1 : 0;
+        if (Interlocked.Exchange(ref dingTalkSpeakerLabelsEnabled, value) != value) Changed();
+    }
+
+    public void SetMeetingPageSpeakerLabelsEnabled(bool enabled)
+    {
+        var value = enabled ? 1 : 0;
+        if (Interlocked.Exchange(ref meetingPageSpeakerLabelsEnabled, value) != value) Changed();
+    }
+
+    internal IReadOnlyDictionary<Guid, MeetingPageSpeakerLabel> GetMeetingPageLabels(Recording recording,
+        IReadOnlyList<Chunk> chunks, IReadOnlyList<Utterance> lines, IReadOnlyList<Utterance>? timingContext = null, bool learning = false)
+    {
+        var dingTalk = DingTalkSpeakerLabelsEnabled;
+        var otherProviders = MeetingPageSpeakerLabelsEnabled;
+        if ((!dingTalk && !otherProviders) || lines.Count == 0
+            || recording.Capture is not { MeetingPageSpeakerLabelsRevoked: false, DingTalkSpeakerSamples: { Count: > 1 } }
+            || recording.SegmentRecordingIds is { Count: > 0 })
+            return new Dictionary<Guid, MeetingPageSpeakerLabel>();
+
+        // Keep excluded speakers' utterances as timing barriers. Removing a competing turn
+        // could otherwise make an ambiguous cue look attributable to a remaining speaker.
+        timingContext ??= TranscriptSpeechProjection.Build(recording, chunks, store.GetUtterances(recording.Id)).Visible;
+        var visibleIds = lines.Select(line => line.Id).ToHashSet();
+        var timeline = lines.Concat(timingContext.Where(line => !visibleIds.Contains(line.Id))
+            .Select(line => line with { IsLocked = true, RawSpeakerId = null })).ToArray();
+        return DingTalkSpeakerAlignment.AlignDetailed(recording, chunks, timeline,
+            provider => provider == MeetingPageProvider.DingTalk ? dingTalk : otherProviders, learning);
+    }
+
     private void Changed(Guid? id = null, string? message = null)
     {
         WakePump();
@@ -58,6 +97,7 @@ public sealed partial class AgentEngine : IAsyncDisposable
     {
         if (runner is not null) return;
         store.Initialize(); paths.EnsureDirectories();
+        ReconcileAudioMoves(ct);
         recoveringSavedResponses = true;
         try { await RecoverAsrRequestsAsync(ct); }
         finally { recoveringSavedResponses = false; }
@@ -71,8 +111,8 @@ public sealed partial class AgentEngine : IAsyncDisposable
     {
         ct.ThrowIfCancellationRequested();
         var minutesPending = meetingsForLibrary?.ProcessingMeetingIds();
-        return Task.FromResult<IReadOnlyList<RecordingSummary>>(store.GetLibraryRecordings()
-            .Select(recording => Summary(recording, minutesPending: minutesPending)).ToArray());
+        return Task.FromResult(store.GetLibrarySummaries((recording, chunks, listing) =>
+            Summary(recording, chunks, minutesPending: minutesPending, listing: listing), ct));
     }
     public async Task<IReadOnlyList<MeetingSourceSnapshot>> GetMeetingSourceSnapshotsAsync(CancellationToken ct = default)
         => GetMeetingSourceSnapshots(await GetMeetingPersonNamesAsync(ct).ConfigureAwait(false), ct);
@@ -80,20 +120,42 @@ public sealed partial class AgentEngine : IAsyncDisposable
     internal async Task<IReadOnlyDictionary<Guid, string>> GetMeetingPersonNamesAsync(CancellationToken ct)
         => (await voice.GetPersonsAsync(ct).ConfigureAwait(false)).ToDictionary(person => person.Id, person => person.Name);
 
-    internal IReadOnlyList<MeetingSourceSnapshot> GetMeetingSourceSnapshots(IReadOnlyDictionary<Guid, string> names, CancellationToken ct)
+    internal IReadOnlyList<MeetingSourceSnapshot> GetMeetingSourceSnapshots(IReadOnlyDictionary<Guid, string> names, CancellationToken ct, Guid? recordingId = null)
     {
         ct.ThrowIfCancellationRequested();
-        var snapshots = store.GetRecordingTranscriptSnapshots();
-        return snapshots.Select(snapshot => new MeetingSourceSnapshot(snapshot, names)).ToArray();
+        var snapshots = store.GetRecordingTranscriptSnapshots(recordingId);
+        return snapshots.Select(snapshot =>
+        {
+            var recording = snapshot.Recording;
+            if (recording.Capture is { DingTalkSpeakerSamples: not null } capture)
+            {
+                var lines = snapshot.Utterances;
+                var labels = GetMeetingPageLabels(recording, snapshot.Chunks, lines, snapshot.MeetingPageAttributionTimeline);
+                if (labels.Count > 0)
+                    lines = lines.Select(line => labels.TryGetValue(line.Id, out var label)
+                        ? label.Apply(line) : line).ToArray();
+                // Source snapshots feed minutes and exports. Keep raw observations in the capture record only.
+                snapshot = snapshot with
+                {
+                    Recording = recording with { Capture = capture with { DingTalkSpeakerSamples = null } },
+                    Utterances = lines,
+                    MeetingPageAttributionTimeline = null
+                };
+            }
+            return new MeetingSourceSnapshot(snapshot, names);
+        }).ToArray();
     }
     private RecordingSummary Summary(Recording r, IReadOnlyList<Chunk>? chunks = null,
-        RecordingExclusion? exclusion = null, IReadOnlySet<Guid>? minutesPending = null)
+        RecordingExclusion? exclusion = null, IReadOnlySet<Guid>? minutesPending = null,
+        IReadOnlyDictionary<Guid, SqliteRepository.ListedRecording>? listing = null)
     {
+        IReadOnlyList<SourceVersion> Sources(Guid id) => listing?.GetValueOrDefault(id)?.Sources ?? store.GetSources(id);
+        Recording Part(Guid id) => listing?.GetValueOrDefault(id)?.Metadata ?? store.GetRecording(id);
         chunks ??= store.GetChunks(r.Id);
-        var sources = store.GetSources(r.Id);
+        var sources = Sources(r.Id);
         var source = sources.FirstOrDefault();
         var modified = r.SegmentRecordingIds is { Count: > 0 } parts
-            ? parts.SelectMany(store.GetSources).Select(item => (DateTimeOffset?)item.LastWriteUtc).Max()
+            ? parts.SelectMany(Sources).Select(item => (DateTimeOffset?)item.LastWriteUtc).Max()
             : source?.LastWriteUtc;
         var completed = chunks.Count(c => c.State == ChunkState.Completed);
         return new RecordingSummary(r.Id, r.Name, r.State, source?.Path, r.SnapshotPath, r.DurationMs,
@@ -103,7 +165,7 @@ public sealed partial class AgentEngine : IAsyncDisposable
             ExcludedAtUtc = exclusion?.SinceUtc, FilterReason = exclusion?.FilterReason,
             AudioWasRecycled = exclusion?.Audio.Any(item => item.Moved) == true,
             IsImported = r.SegmentRecordingIds is { Count: > 0 } ids
-                ? ids.Select(store.GetRecording).Any(part => store.GetSources(part.Id).Any(item => !IsManagedSource(part, item)))
+                ? ids.Select(Part).Any(part => Sources(part.Id).Any(item => !IsManagedSource(part, item)))
                 : sources.Count == 0 ? r.Capture is null : sources.Any(item => !IsManagedSource(r, item)),
             DeletionBlockReason = DeletionBlockReason(r, chunks, minutesPending),
             SegmentCount = r.SegmentRecordingIds?.Count ?? 0, SegmentRecordingIds = r.SegmentRecordingIds, CombinedRecordingId = r.CombinedRecordingId,
@@ -113,6 +175,9 @@ public sealed partial class AgentEngine : IAsyncDisposable
             CanRetranscribe = exclusion is null && CanRetranscribeRecording(r),
             SourceModifiedUtc = modified > DateTimeOffset.MinValue ? modified : null, Progress = GetAudioProgress(r, chunks, completed),
             ChannelLayout = r.ChannelLayout, MicrophoneSelfOnlyRequested = r.MicrophoneSelfOnlyRequested ?? settings.KeepOnlySelfOnMicrophone,
+            SavedMicrophoneRequest = r.MicrophoneSelfOnlyRequested, PreparationStarted = r.PreparationStartedAtUtc.HasValue,
+            HasMicrophoneTrack = r.MicrophoneSelfPersonId.HasValue || r.SegmentRecordingIds is { Count: > 0 }
+                && chunks.Any(c => c.Channel == AudioChannel.Microphone),
             CanConfigureMicrophoneFilter = CanConfigureRecordingMicrophoneFilter(r, chunks),
             CanToggleMicrophoneFilter = CanToggleRecordingMicrophoneFilter(r, chunks),
             CanRecheckStereoEcho = CanRecheckStereoEcho(r, chunks),
@@ -150,15 +215,19 @@ public sealed partial class AgentEngine : IAsyncDisposable
         var speech = new TranscriptSpeechFilter(exclusions);
         var names = people.ToDictionary(person => person.Id, person => person.Name);
         var projection = TranscriptSpeechProjection.Build(recording, chunks, raw);
+        var visible = speech.Visible(projection.Visible);
+        var labels = GetMeetingPageLabels(recording, chunks, visible, projection.Visible);
         var speakerNumbers = TranscriptSpeechProjection.NumberUnclusteredSpeakers(projection.All);
         Utterance NumberSpeaker(Utterance line)
         {
             // Keep filter evidence in local storage and out of the transcript export contract.
             if (line.MicrophoneSelfScore.HasValue || line.MicrophoneFilterRestored)
                 line = line with { MicrophoneSelfScore = null, MicrophoneFilterRestored = false };
+            if (labels.TryGetValue(line.Id, out var label))
+                line = label.Apply(line);
             return speakerNumbers.TryGetValue(line.Id, out var number) ? line with { MeetingSpeakerNumber = number } : line;
         }
-        var utterances = speech.Visible(projection.Visible).Select(NumberSpeaker).ToArray();
+        var utterances = visible.Select(NumberSpeaker).ToArray();
 
         var zone = settings.MeetingsTimeZoneId;
         DateTimeOffset? start;
@@ -182,7 +251,9 @@ public sealed partial class AgentEngine : IAsyncDisposable
             Speakers = speech.Speakers(projection.Visible, chunks, names), AudioSkips = speech.Skippable(raw, chunks),
             AllUtterances = projection.All.Select(NumberSpeaker).ToArray(), NonSpeechRanges = projection.NonSpeechRanges, SpeechProcessingNote = projection.Note,
             MicrophoneFilterApplied = projection.MicrophoneFilterApplied, MicrophoneReview = projection.MicrophoneReview,
-            MicrophoneFilterSafetyReason = projection.MicrophoneFilterSafetyReason
+            MicrophoneFilterSafetyReason = projection.MicrophoneFilterSafetyReason,
+            HasMeetingPageAttribution = recording.Capture is
+                { MeetingPageSpeakerLabelsRevoked: false, DingTalkSpeakerSamples: { Count: > 0 } }
         };
     }
 
@@ -227,7 +298,7 @@ public sealed partial class AgentEngine : IAsyncDisposable
             {
                 if (!await QueueScreenedRecordingAsync(recording, ct).ConfigureAwait(false)) continue;
             }
-            else if (chunks.Any(c => c.State == ChunkState.Pending)) store.SaveRecording(recording with { State = RecordingState.Transcribing, Error = null });
+            else if (chunks.Any(c => c.State == ChunkState.Pending)) store.SaveRecording(RebindUnsentSubmission(recording) with { State = RecordingState.Transcribing, Error = null });
             Changed(id);
         }
     }
@@ -298,8 +369,23 @@ public sealed partial class AgentEngine : IAsyncDisposable
         }
         finally { scanGate.Release(); }
     }
+    // Only an explicit user action may retarget an old unsent job. ConfigVersion remains the
+    // original import identity. Do not mix providers after any attempt, including uncertain sends.
+    private Recording RebindUnsentSubmission(Recording recording)
+    {
+        if (asr is not DashScopeClient client || !client.IsConfigured || store.HasAsrAttempts(recording.Id))
+            return recording;
+        return recording with { ProcessingConfigJson = ConfigurationForRetranscription(recording) };
+    }
+
     private void QueueManualRetry(Chunk chunk)
     {
+        if (asr is DashScopeClient && chunk.State is ChunkState.ConfigurationError or ChunkState.Failed)
+        {
+            var saved = store.GetRecording(chunk.RecordingId);
+            var rebound = RebindUnsentSubmission(saved);
+            if (rebound != saved) store.SaveRecording(SnapshotAsrVocabulary(rebound));
+        }
         store.SaveChunk(chunk with { State = ChunkState.Pending, Error = null, NextAttemptAtUtc = null,
             AutomaticRetryCount = 0, ManualRetryRequested = true, UncertainResultKept = false,
             UserRetryRevision = chunk.UserRetryRevision + 1 });
@@ -490,8 +576,24 @@ public sealed partial class AgentEngine : IAsyncDisposable
             foreach (var other in people.Where(person => person.Id != personId && person.SampleCount > 0))
             {
                 var samples = await voice.GetSamplesAsync(other.Id, ct);
-                foreach (var sample in samples.Where(sample => sample.FromAssignment && sample.RecordingId == recordingId))
+                foreach (var sample in samples.Where(sample => sample.FromAssignment))
                 {
+                    // A human correction can invalidate either turn, including the verification
+                    // meeting whose audio was deliberately never added to the profile.
+                    if (sample.FromAutomaticMeetingPage && (!sample.IsPaused || sample.IsMeetingCandidate)
+                        && sample.LearningProof is { } proof)
+                    {
+                        bool Corrected(VoiceSampleComponent part) => part.SourceRecordingId == recordingId &&
+                            corrected.SelectMany(items => items).Any(line => part.UtteranceId == line.Id
+                                && part.StartMs < line.LocalEndMs && line.LocalStartMs < part.EndMs);
+                        if (Corrected(proof.Primary) || Corrected(proof.Witness) ||
+                            proof.Verification is { } otherProof && (Corrected(otherProof.Primary) || Corrected(otherProof.Witness)))
+                        {
+                            await voice.ReviewSampleAsync(sample, sample.PersonId, true, VoiceSampleInfo.SourceCorrectionReason, ct);
+                            continue;
+                        }
+                    }
+                    if (sample.RecordingId != recordingId) continue;
                     if (sample.ChunkId is not { } chunkId || !corrected[chunkId].Any(line => sample.Components.Count > 0
                             ? sample.Components.Any(part => part.UtteranceId == line.Id && part.StartMs < line.LocalEndMs && line.LocalStartMs < part.EndMs)
                             : !line.IsOverlapping && sample.Ranges.Any(range => range.StartMs < line.LocalEndMs && line.LocalStartMs < range.EndMs)))
@@ -530,7 +632,8 @@ public sealed partial class AgentEngine : IAsyncDisposable
                             part.EndMs <= (line.VoiceEnrollmentEndMs ?? line.LocalEndMs) ||
                             coverage?.GetValueOrDefault(part.UtteranceId) is { } correctedClip &&
                             (part.EndMs <= correctedClip.StartMs || part.StartMs >= correctedClip.EndMs))).ToArray();
-                    if (remaining.Length > 0)
+                    // Correcting one slice does not confirm the rest of a page-enrolled example.
+                    if (remaining.Length > 0 && !sample.FromAutomaticMeetingPage)
                     {
                         var chunk = store.GetChunks(recordingId).Single(item => item.Id == chunkId);
                         await voice.RegisterConfirmedSampleAsync(new(sample.PersonId, recordingId, chunkId, chunk.WavPath,
@@ -674,7 +777,8 @@ public sealed partial class AgentEngine : IAsyncDisposable
     public async Task<ExportResult> ExportAsync(Guid recordingId, ExportFormat format, string destinationPath, CancellationToken ct = default) => ExportService.Export(await GetTranscriptAsync(recordingId, ct), format, destinationPath);
     public async Task RefreshExportsAsync(Guid? recordingId = null, CancellationToken ct = default)
     {
-        foreach (var recording in store.GetLibraryRecordings().Where(r => recordingId is null || r.Id == recordingId)) await WriteAutomaticExportsAsync(recording.Id, ct);
+        if (recordingId is { } target) await WriteAutomaticExportsAsync(target, ct).ConfigureAwait(false);
+        else foreach (var recording in store.GetLibraryRecordings()) await WriteAutomaticExportsAsync(recording.Id, ct).ConfigureAwait(false);
         NotifyVoiceAdvisoriesChanged(recordingId);
         Changed(recordingId);
     }
@@ -744,8 +848,22 @@ public sealed partial class AgentEngine : IAsyncDisposable
         archive.Purge(recordingId, responses, legacy);
     }
 
-    private async Task WriteAutomaticExportsAsync(Guid recordingId, CancellationToken ct)
+    internal async Task<string?> RefreshTranscriptArchiveAsync(Guid id, CancellationToken ct)
     {
+        string? issue = null;
+        await WriteAutomaticExportsAsync(id, ct, message => issue = issue is null ? message : issue + "\n" + message,
+            reconcileEarlierCopies: true).ConfigureAwait(false);
+        return issue;
+    }
+
+    private async Task WriteAutomaticExportsAsync(Guid recordingId, CancellationToken ct, Action<string>? report = null,
+        bool reconcileEarlierCopies = false)
+    {
+        void Warn(string message)
+        {
+            report?.Invoke(message);
+            Changed(recordingId, message);
+        }
         await exportGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
@@ -759,9 +877,19 @@ public sealed partial class AgentEngine : IAsyncDisposable
             var responses = ResponseFiles((document.Attempts ?? []).Select(a => (indexes[a.ChunkId], a)));
             if (filtered)
             {
-                archive.RetireIndexedResponses(recordingId, responses);
                 if (useCaptureExportRoot)
-                    TranscriptExportArchive.RetireLegacyCaptureResponses(recording, paths.ResponsesDirectory, responses);
+                {
+                    try
+                    {
+                        archive.RetireIndexedResponses(recordingId, responses);
+                        TranscriptExportArchive.RetireLegacyCaptureResponses(recording, paths.ResponsesDirectory, responses);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // A busy legacy response must not prevent refreshing the visible transcript.
+                        Warn("旧版原始响应可能仍包含被排除的内容。解除占用后请刷新归档重试。" + ex.Message);
+                    }
+                }
             }
             if (split && (recording.State != RecordingState.Completed || document.Chunks.Any(chunk => chunk.State != ChunkState.Completed))) return;
             if (document.Utterances.Count == 0 && !filtered) return;
@@ -775,65 +903,24 @@ public sealed partial class AgentEngine : IAsyncDisposable
                 recording.SegmentRecordingIds is { Count: > 0 });
             var localStart = MeetingTime.AtOffset(document.MeetingStartUtc, 0, document.MeetingTimeZoneId);
             var omitResponses = split || filtered;
-            var outputRoot = (useCaptureExportRoot ? recording.Capture?.ResultsDirectory : null) ?? settings.OutputDirectory;
+            var outputRoot = TranscriptOutputRoot(recording.Capture);
+            var dateOnly = localStart is null ? MeetingTime.FilenameDay(savedTitle) ?? MeetingTime.FilenameDay(recording.Name) : null;
             var targetFolder = archive.Write(outputRoot, recordingId, localStart, title,
-                omitResponses ? document with { Attempts = null } : document, responses, omitResponses);
-            RelocateOwnedRawAudio(recording, outputRoot, targetFolder, localStart, title);
+                omitResponses ? document with { Attempts = null } : document, responses, omitResponses,
+                ManagedArchivePaths(recordingId, outputRoot), dateOnly);
+            if (archive.Notice is { } notice) Warn(notice);
+            if (useCaptureExportRoot && filtered && reconcileEarlierCopies &&
+                archive.CheckEarlierCopies(recordingId, outputRoot, responses) is { } earlier) Warn(earlier);
+            if (!useCaptureExportRoot || !StringComparer.OrdinalIgnoreCase.Equals(Path.GetDirectoryName(targetFolder),
+                Path.Combine(PathPolicy.Normalize(outputRoot), UnifiedArchiveLayout.WeekBucket(localStart)))) return;
+            try { RelocateOwnedRawAudio(recording, outputRoot, targetFolder, localStart, title, ct); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException)
+            { Warn("转写稿已保存，原始录音归档需核对。" + ex.Message); }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Changed(recordingId, "自动导出失败，转写结果仍已保存在本机数据库：" + ex.Message); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Warn("自动导出失败，转写结果仍已保存在本机数据库：" + ex.Message); }
         finally { exportGate.Release(); }
     }
 
-    private void RelocateOwnedRawAudio(Recording recording, string outputRoot, string targetFolder, DateTimeOffset? localStart, string title)
-    {
-        if (recording.Capture is null && (recording.SegmentRecordingIds is null or { Count: 0 })) return;
-        var normalizedRoot = PathPolicy.Normalize(outputRoot);
-        var targetRecIds = recording.SegmentRecordingIds is { Count: > 0 } segs ? segs : [recording.Id];
-        var ownedSources = new List<SourceVersion>();
-        foreach (var rid in targetRecIds)
-        {
-            foreach (var src in store.GetSources(rid))
-            {
-                if (!File.Exists(src.Path)) continue;
-                var normSrc = PathPolicy.Normalize(src.Path);
-                if (!PathPolicy.IsWithinNormalized(normSrc, normalizedRoot)) continue;
-                if (normSrc.Contains(Path.DirectorySeparatorChar + UnifiedArchiveLayout.LegacyCleanupDirectoryName + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                ownedSources.Add(src);
-            }
-        }
-        if (ownedSources.Count == 0) return;
-
-        Directory.CreateDirectory(targetFolder);
-        for (var i = 0; i < ownedSources.Count; i++)
-        {
-            var src = ownedSources[i];
-            var ext = Path.GetExtension(src.Path);
-            var desiredName = UnifiedArchiveLayout.RawAudioFileName(localStart, title, string.IsNullOrWhiteSpace(ext) ? ".mp3" : ext,
-                ownedSources.Count > 1 ? i + 1 : null);
-            var desiredPath = Path.Combine(targetFolder, desiredName);
-            if (StringComparer.OrdinalIgnoreCase.Equals(Path.GetFullPath(src.Path), Path.GetFullPath(desiredPath)))
-                continue;
-            if (File.Exists(desiredPath))
-                continue;
-            try
-            {
-                var oldDir = Path.GetDirectoryName(src.Path);
-                File.Move(src.Path, desiredPath);
-                store.UpdateSourcePath(src with { Path = desiredPath });
-                if (!string.IsNullOrWhiteSpace(oldDir) && !StringComparer.OrdinalIgnoreCase.Equals(oldDir, targetFolder))
-                {
-                    try { Directory.Delete(oldDir, recursive: false); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-                    var oldWeek = Path.GetDirectoryName(oldDir);
-                    if (!string.IsNullOrWhiteSpace(oldWeek) && !StringComparer.OrdinalIgnoreCase.Equals(oldWeek, normalizedRoot))
-                    {
-                        try { Directory.Delete(oldWeek, recursive: false); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-                    }
-                }
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
-        }
-    }
     public async ValueTask DisposeAsync()
     {
         Task? exports;

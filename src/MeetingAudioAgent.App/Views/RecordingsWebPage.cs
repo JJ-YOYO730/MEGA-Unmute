@@ -24,6 +24,8 @@ internal sealed record RecordingsWebActions(
     Func<bool> ScanActive,
     Action TogglePause,
     Func<bool, bool> SetAutoRun,
+    Action OpenProcessingSettings,
+    Func<bool, Task> RetryMinutes,
     Func<Task> Continuations,
     Func<Task> ImportReport,
     Action OpenCapture,
@@ -31,6 +33,7 @@ internal sealed record RecordingsWebActions(
     Func<RecordingVisibility, IReadOnlyList<RecordingRow>> Excluded,
     Func<IReadOnlyCollection<Guid>, Task> Delete,
     Func<Guid, Task> Restore,
+    Func<Guid, Task> RestoreAndTranscribe,
     Func<Guid, Task> Purge,
     Func<Guid, Task> UndoTitle,
     Func<RecordingsWebInfo> Info);
@@ -156,8 +159,22 @@ internal sealed class RecordingsWebPage : IDisposable
         var recentlyDeleted = _actions.Excluded(RecordingVisibility.RecentlyDeleted);
         IReadOnlyList<RecordingRow> rows = library ? _vm.Recordings : _actions.Excluded(_visibility);
         var info = _actions.Info();
-        var voice = _vm.Settings.AutoProcessNewRecordings;
-        var text = _vm.Settings.AutoGenerateMinutes;
+        var automatic = _vm.SettingsService.AutomaticState(_vm.Settings, info.Paused, _services.IsReviewOnly);
+        var failures = rows.Where(row => row.Meeting?.Status == MinutesJobState.Failed)
+            .Select(row => row.Meeting!).ToList();
+        var quota = failures.Where(row => row.QuotaFailure).ToList();
+        var prior = rows.Select(row => row.Meeting?.PreviousService).OfType<PreviousTextAttempt>().ToArray();
+        var now = DateTimeOffset.UtcNow;
+        var priorResets = prior.Select(item => item.ResetAt).OfType<DateTimeOffset>().Where(at => at > now)
+            .Distinct().Order().ToArray();
+        var resets = quota.Select(row => row.QuotaResetAt).OfType<DateTimeOffset>().Where(at => at > now)
+            .Distinct().Order().ToArray();
+        var reset = resets.Length switch
+        {
+            0 => null,
+            1 => $"服务商预计 {resets[0].ToLocalTime():yyyy-MM-dd HH:mm} 恢复额度（本地时间）",
+            _ => $"服务商预计最早 {resets[0].ToLocalTime():yyyy-MM-dd HH:mm} 恢复，具体以各场提示为准"
+        };
         var zone = MeetingTime.GetTimeZone(_vm.Settings.MeetingsTimeZoneId);
         var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(DateTimeOffset.Now, zone).DateTime);
         var hasWork = rows.Any(r => Running(r) || r.Model.State == RecordingState.Queued);
@@ -169,7 +186,19 @@ internal sealed class RecordingsWebPage : IDisposable
             collection = CollectionName(_visibility),
             filteredCount = filtered.Count,
             deletedCount = recentlyDeleted.Count,
-            autoRun = voice == text ? (bool?)voice : null,
+            autoRun = automatic.Enabled, autoLabel = automatic.Label, autoHint = automatic.Details,
+            needsSetup = automatic.NeedsSetup,
+            previousMinutes = !library || _services.IsReviewOnly || prior.Length == 0 ? null : new
+            {
+                count = prior.Length, quota = prior.Count(item => item.Quota), uncertain = prior.Count(item => item.Uncertain),
+                reset = priorResets.Length == 1 ? $"原服务预计 {priorResets[0].ToLocalTime():yyyy-MM-dd HH:mm} 恢复额度（本地时间）" : null
+            },
+            failedMinutes = !library || _services.IsReviewOnly || failures.Count == 0 ? null : new
+            {
+                count = failures.Count, quota = quota.Count, reset,
+                retryable = failures.Count(row => row.CanRetryFailedMinutes),
+                retryableQuota = quota.Count(row => row.CanRetryFailedMinutes)
+            },
             queue = !library || _services.IsReviewOnly || !(hasWork || info.Paused || info.QueueWarn) ? null
                 : new { text = info.QueueText.Replace("\n", " · "), paused = info.Paused, canTogglePause = info.CanTogglePause, warn = info.QueueWarn || info.Paused },
             continuations = library ? info.Continuations : 0,
@@ -251,6 +280,7 @@ internal sealed class RecordingsWebPage : IDisposable
             hasMeeting = r.Meeting is not null,
             todo = Todo(r),
             problem = r.HasProblem,
+            previousService = r.Meeting?.PreviousService is not null,
             complete = r.IsComplete,
             running,
             search = r.SearchText
@@ -394,7 +424,7 @@ internal sealed class RecordingsWebPage : IDisposable
                 return null;
         }
         if (_services.IsReviewOnly) throw new InvalidOperationException("离线预览中不能处理录音。");
-        if (method is "merge" or "retry-failed" or "retranscribe" && (!_host.IsVisible || _visibility != RecordingVisibility.Library))
+        if (method is "merge" or "retry-failed" or "retry-minutes" or "retry-quota-minutes" or "retranscribe" && (!_host.IsVisible || _visibility != RecordingVisibility.Library))
             return false;
         switch (method)
         {
@@ -402,6 +432,9 @@ internal sealed class RecordingsWebPage : IDisposable
             case "confirm": await _actions.Confirm(Ids()); break;
             case "merge": return await _actions.Merge(Ids());
             case "retry-failed": return await _actions.RetryFailed(Ids());
+            case "retry-minutes": await _actions.RetryMinutes(false); break;
+            case "retry-quota-minutes": await _actions.RetryMinutes(true); break;
+            case "processing-settings": _actions.OpenProcessingSettings(); break;
             case "retranscribe": return await _actions.Retranscribe(Id());
             case "import": await _actions.Import(); break;
             case "scan": await _actions.Scan(); break;
@@ -410,6 +443,9 @@ internal sealed class RecordingsWebPage : IDisposable
             case "continuations": await _actions.Continuations(); break;
             case "delete":
                 await _actions.Delete(Ids());
+                break;
+            case "restore-transcribe":
+                await _actions.RestoreAndTranscribe(Id());
                 break;
             case "restore":
                 await _actions.Restore(Id());

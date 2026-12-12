@@ -416,4 +416,48 @@ public sealed class TextCompletionClientTests : IDisposable
         Assert.False(test.Success); Assert.DoesNotContain(Secret, test.Message); Assert.Equal(0, handler.Count);
     }
     public void Dispose() { if (Directory.Exists(root)) Directory.Delete(root, true); }
+
+    [Theory]
+    [InlineData("usage_limit_reached", null, "limit exceeded")]
+    [InlineData(null, "insufficient_quota", "limit exceeded")]
+    [InlineData("rate_limit_error", "insufficient_quota", "limit exceeded")]
+    [InlineData(null, null, "You have exceeded your weekly usage quota.")]
+    [InlineData(null, null, "Weekly usage limit reached.")]
+    [InlineData(null, null, "本周用量已达上限")]
+    [InlineData(null, null, "本月额度已耗尽")]
+    public async Task Confirmed_plan_exhaustion_stops_immediately_and_displays_known_reset(
+        string? code, string? type, string message)
+    {
+        var reset = DateTimeOffset.UtcNow.AddDays(1);
+        var handler = new Handler((_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(new { error = new { code, type, message, resets_at = reset.ToUnixTimeSeconds() } })),
+            Headers = { RetryAfter = new(TimeSpan.Zero) }
+        }));
+        using var http = new HttpClient(handler);
+        using var client = new TextCompletionClient(settings, Credentials, http);
+        var ex = await Assert.ThrowsAsync<GenerationFailureException>(() => client.CompleteAsync(TextApiConfiguration.From(settings), "test", "fixture"));
+        Assert.False(ex.Uncertain);
+        Assert.Contains("额度已用尽", ex.Message);
+        Assert.Contains(reset.ToLocalTime().ToString("yyyy-MM-dd HH:mm"), ex.Message);
+        Assert.Equal(1, handler.Count);
+    }
+
+    [Theory]
+    [InlineData("Tokens per minute quota exceeded")]
+    [InlineData("每分钟请求量已达上限")]
+    [InlineData("The weekly quota is not exhausted. Please retry in 5 seconds.")]
+    public async Task Short_throttles_are_retried_without_an_account_exhaustion_warning(string message)
+    {
+        int calls = 0;
+        var handler = new Handler((_, _) => Task.FromResult(++calls == 1 ? new HttpResponseMessage(HttpStatusCode.TooManyRequests)
+        {
+            Content = new StringContent(JsonSerializer.Serialize(new { error = new { message } })),
+            Headers = { RetryAfter = new(TimeSpan.Zero) }
+        } : Reply()));
+        using var http = new HttpClient(handler);
+        using var client = new TextCompletionClient(settings, Credentials, http);
+        Assert.Equal("OK", await client.CompleteAsync(TextApiConfiguration.From(settings), "test", "fixture"));
+        Assert.Equal(2, handler.Count);
+    }
 }

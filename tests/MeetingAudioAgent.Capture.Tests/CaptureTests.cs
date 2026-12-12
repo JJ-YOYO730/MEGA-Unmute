@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
 using MeetingAudioAgent.App.Capture;
+using MeetingAudioAgent.Core.Domain;
+using MeetingAudioAgent.Core.Intake;
 using NAudio.Wave;
 using Xunit;
 
@@ -13,6 +15,118 @@ public sealed class CaptureTests : IDisposable
     private readonly string _root = Path.Combine(Path.GetTempPath(), "MeetingAudioAgent.Capture.Tests", Guid.NewGuid().ToString("N"));
     private string ArchiveRoot => Path.Combine(_root, "测试归档");
     private string StateRoot => Path.Combine(_root, "state");
+
+    [Fact]
+    public async Task DingTalkCaptureUsesFrameTimeAndStopsReadingWhenDisabled()
+    {
+        var clock = new TestClock();
+        var options = new RecordingCaptureOptions { ArchiveRoot = ArchiveRoot };
+        var registered = new TaskCompletionSource<CapturedRecording>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var firstRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFrame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nextRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        async Task<DingTalkWindowReading> Read(int processId, CancellationToken ct)
+        {
+            Assert.Equal(725, processId);
+            if (Interlocked.Increment(ref reads) == 1)
+            {
+                firstRead.TrySetResult();
+                await releaseFrame.Task.WaitAsync(ct);
+                var frameTime = clock.GetTimestamp();
+                clock.Advance(TimeSpan.FromMilliseconds(750));
+                return new(true, "测试发言人", frameTime);
+            }
+            nextRead.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            return default;
+        }
+
+        var platform = TestPlatform(clock, new FakeEndpoints(clock)) with
+        {
+            Scan = _ => new([new(725, "DingTalk", "测试会议", "test-out")], true),
+            CreateDingTalkSpeakerReader = () => Read
+        };
+        await using var controller = new RecordingCaptureController(() => options, value => options = value,
+            (capture, _) => { registered.TrySetResult(capture); return Task.CompletedTask; }, StateRoot, false, platform);
+        var timeout = TimeSpan.FromSeconds(6);
+        await controller.InitializeAsync();
+        await controller.StartManualAsync();
+        Assert.Equal(0, Volatile.Read(ref reads));
+
+        clock.Advance(1);
+        await controller.UpdateOptionsAsync(value => value with { MeetingPageSpeakerLabelsEnabled = true });
+        await firstRead.Task.WaitAsync(timeout);
+        clock.Advance(TimeSpan.FromMilliseconds(250));
+        releaseFrame.SetResult();
+        await nextRead.Task.WaitAsync(timeout);
+        await controller.UpdateOptionsAsync(value => value with { MeetingPageSpeakerLabelsEnabled = false });
+        clock.Advance(TimeSpan.FromMilliseconds(200));
+        await controller.StopAsync().WaitAsync(timeout);
+
+        var recording = await registered.Task.WaitAsync(timeout);
+        var observations = Assert.IsAssignableFrom<IReadOnlyList<MeetingAudioAgent.Core.Domain.DingTalkSpeakerSample>>(recording.DingTalkSpeakerSamples);
+        var named = Assert.Single(observations, sample => sample.Name is not null);
+        Assert.Equal(1250, named.AtMs);
+        Assert.Equal("测试发言人", named.Name);
+        Assert.Contains(observations, sample => sample.AtMs == 2000 && !sample.Available);
+    }
+
+    [Theory]
+    [InlineData("wwmapp", MeetingPageProvider.WeCom, null)]
+    [InlineData("Feishu", MeetingPageProvider.Feishu, AudioChannel.Computer)]
+    public async Task SupportedMeetingCapturePersistsPageProvenance(string process, MeetingPageProvider expectedSource, AudioChannel? lane)
+    {
+        var clock = new TestClock();
+        var options = new RecordingCaptureOptions { ArchiveRoot = ArchiveRoot, MeetingPageSpeakerLabelsEnabled = true };
+        var firstRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseFrame = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var nextRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var registered = new TaskCompletionSource<CapturedRecording>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        async Task<DingTalkWindowReading> Read(int processId, CancellationToken ct)
+        {
+            Assert.Equal(725, processId);
+            if (Interlocked.Increment(ref reads) == 1)
+            {
+                firstRead.TrySetResult();
+                await releaseFrame.Task.WaitAsync(ct);
+                clock.Advance(TimeSpan.FromMilliseconds(300));
+                return new(true, "测试发言人", clock.GetTimestamp()) { ViewHandle = 43, ReliableName = true, LaneHint = lane };
+            }
+            nextRead.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            return default;
+        }
+        var platform = TestPlatform(clock, new FakeEndpoints(clock)) with
+        {
+            Scan = _ => new([new(725, process, "测试会议", "test-out")], true),
+            CreateMeetingPageSpeakerReader = provider =>
+            {
+                Assert.Equal(expectedSource, provider);
+                return Read;
+            }
+        };
+        await using var controller = new RecordingCaptureController(() => options, value => options = value,
+            (capture, _) => { registered.TrySetResult(capture); return Task.CompletedTask; }, StateRoot, false, platform);
+        var timeout = TimeSpan.FromSeconds(6);
+        await controller.InitializeAsync();
+        await controller.StartManualAsync();
+        await firstRead.Task.WaitAsync(timeout);
+        clock.Advance(1);
+        releaseFrame.TrySetResult();
+        await nextRead.Task.WaitAsync(timeout);
+        clock.Advance(TimeSpan.FromMilliseconds(200));
+        await controller.StopAsync().WaitAsync(timeout);
+
+        var recording = await registered.Task.WaitAsync(timeout);
+        var observation = Assert.Single(recording.DingTalkSpeakerSamples!, sample => sample.Name is not null);
+        Assert.Equal(expectedSource, observation.Provider);
+        Assert.Equal(lane, observation.LaneHint);
+        Assert.True(observation.ReliableName);
+        Assert.Equal(1300, observation.AtMs);
+        Assert.Contains(recording.DingTalkSpeakerSamples!, sample => !sample.Available && sample.Provider == expectedSource);
+    }
 
     [Fact]
     public void TimelinePreservesGapsAndOnlyErasesMicrophoneAtTheMuteBoundary()
@@ -740,5 +854,93 @@ public sealed class CaptureTests : IDisposable
         }
         public void Stop() => Stopped = true;
         public void Dispose() => Stop();
+    }
+
+    [Fact]
+    public async Task Capture_publish_refuses_a_foreign_destination_and_resumes_after_the_user_moves_it()
+    {
+        var archive = new CaptureArchive(StateRoot);
+        var entry = archive.Prepare(ArchiveRoot, "同名会议", null, DateTimeOffset.Now, false);
+        WriteSynthesizedMp3(entry.PartialPath);
+        var end = entry.StartedAt.AddSeconds(2);
+        var report = new CaptureReport(entry.Id, entry.Title, entry.StartedAt, end, end - entry.StartedAt,
+            false, null, null, null, "", 0, 0, 0, 0, 0, []);
+        var pending = archive.Seal(entry, report, false);
+        File.WriteAllText(entry.FinalPath, "user-owned");
+        await Assert.ThrowsAsync<IOException>(() => archive.PublishAsync(pending));
+        Assert.Equal("user-owned", File.ReadAllText(entry.FinalPath));
+        Assert.Equal(entry.PartialPath, CaptureArchive.Pending(pending).LocalPath);
+        Assert.False(File.Exists(archive.ReceiptPath(entry)));
+        File.Move(entry.FinalPath, entry.FinalPath + ".external");
+        var published = await archive.PublishAsync(pending);
+        Assert.True(PortableCaptureTag.HasMarker(published.FilePath));
+        Assert.Equal(published, await archive.PublishAsync(Assert.Single(archive.Load())));
+        File.Delete(archive.ReceiptPath(entry));
+        await Assert.ThrowsAsync<IOException>(() => archive.PublishAsync(pending));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Archive_start_failure_retries_only_with_new_scans_and_stops_after_four_delays(bool permanentFailure)
+    {
+        var clock = new TestClock();
+        var options = new RecordingCaptureOptions { ArchiveRoot = ArchiveRoot, AutoRecordMeetings = true, EndDebounceSeconds = 1 };
+        var meeting = new AudioMeeting(22, "Zoom", "synthetic meeting", "test-out");
+        int scans = 0;
+        var platform = TestPlatform(clock, new FakeEndpoints(clock)) with
+        {
+            Scan = _ => { Interlocked.Increment(ref scans); return new([meeting], true); }
+        };
+        Directory.CreateDirectory(_root);
+        File.WriteAllText(ArchiveRoot, "synthetic block");
+        await using var controller = new RecordingCaptureController(() => options, v => options = v, (_, _) => Task.CompletedTask,
+            StateRoot, false, platform);
+        await controller.InitializeAsync();
+        await WaitForAsync(() => Volatile.Read(ref scans) >= 1);
+        async Task ScanAfter(int seconds)
+        {
+            var previous = Volatile.Read(ref scans);
+            clock.Advance(seconds);
+            await WaitForAsync(() => Volatile.Read(ref scans) > previous);
+            await controller.RefreshOptionsAsync();
+        }
+        for (int i = 0; i < 7 && controller.Current.Issue is null; i++) await ScanAfter(1);
+        Assert.Contains("无法开始录音", controller.Current.Issue);
+        Assert.False(controller.Current.IsRecording);
+        Assert.False(controller.Current.AutoRecordSuppressed);
+        for (int i = 0; i < 3; i++) await controller.RefreshOptionsAsync();
+        Assert.Contains("1/4", controller.Current.Issue);
+        if (permanentFailure)
+        {
+            foreach (var delay in new[] { 3, 10, 30, 60 }) await ScanAfter(delay + 2);
+            Assert.Contains("自动重试已用完", controller.Current.Issue);
+        }
+        Assert.Equal("synthetic block", File.ReadAllText(ArchiveRoot));
+        File.Delete(ArchiveRoot);
+        Directory.CreateDirectory(ArchiveRoot);
+        for (int i = 0; i < 6 && !controller.Current.IsRecording; i++) await ScanAfter(20);
+        Assert.Equal(!permanentFailure, controller.Current.IsRecording);
+        Assert.Empty(controller.Current.Pending);
+    }
+
+    [Fact]
+    public void Empty_indexed_folders_and_unopened_capture_journals_are_reserved_by_meeting_id()
+    {
+        var archive = new CaptureArchive(StateRoot);
+        var at = DateTimeOffset.Now;
+        var prior = archive.Prepare(ArchiveRoot, "同名会议", null, at, false);
+        Assert.True(archive.DiscardUnopened(prior));
+        var folder = new DirectoryInfo(Path.GetDirectoryName(prior.FinalPath)!);
+        var index = new { Root = ArchiveRoot, RecordingId = Guid.NewGuid(), Week = folder.Parent!.Name,
+            Stem = folder.Name, FileName = "旧稿.md" };
+        File.WriteAllText(Path.Combine(_root, "transcript-export-index.json"), JsonSerializer.Serialize(new[] { index }));
+        var first = archive.Prepare(ArchiveRoot, "同名会议", null, at, false);
+        var second = new CaptureArchive(StateRoot).Prepare(ArchiveRoot, "同名会议", null, at, false);
+        Assert.NotEqual(prior.FinalPath, first.FinalPath);
+        Assert.NotEqual(first.FinalPath, second.FinalPath);
+        Assert.NotEqual(prior.FinalPath, second.FinalPath);
+        Assert.True(archive.DiscardUnopened(first));
+        Assert.True(archive.DiscardUnopened(second));
     }
 }

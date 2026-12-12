@@ -41,7 +41,7 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
     private (TranscriptDocument? Document, TranscriptAssignmentScope Scope, PersonOption? Person, HashSet<Guid> Seeds,
         TranscriptAssignmentTargets Targets)? _assignmentPlan;
     private string? _assignmentValidationWarning;
-    private (TranscriptAssignmentScope Scope, bool MeetingNoise)? _assignmentHint;
+    private (TranscriptAssignmentScope Scope, bool MeetingNoise, bool PageNamed)? _assignmentHint;
     private bool _changingExclusion;
     private const string AssignmentHint = "确认人物归属后，软件会从符合条件的已确认发言中提取本机声音样本。";
     private const string MeetingNoiseLabel = "路人杂音（仅本场）";
@@ -113,6 +113,7 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         PlayRecordingButton.IsEnabled = _document is not null;
         ExportButton.IsEnabled = _document is not null && _document.Utterances.Count > 0;
         RematchButton.IsEnabled = _document is not null && _document.Utterances.Count > 0;
+        UpdateRevokePageSpeakerLabels();
         var count = _drafts.Count(x => _savedTexts.TryGetValue(x.Key, out var text) && x.Value.Text != text);
         SaveAllTextButton.IsEnabled = count > 0 && !_savingAll && _saving.Count == 0;
         SaveAllTextButton.Visibility = count > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -130,7 +131,8 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         if (AssignButton is null || AssignmentFeedback is null) return;
         var person = PersonChoice.SelectedItem as PersonOption;
         var noise = person?.MeetingNoise == true;
-        AssignButton.Content = noise ? "标记为路人杂音" : "确认人物归属";
+        var hasPageName = selected is not null && PageSpeakerName(selected) is not null;
+        AssignButton.Content = noise ? "标记为路人杂音" : hasPageName ? "更正人物归属" : "确认人物归属";
         EnrollVoice.Visibility = LockIdentity.Visibility = noise ? Visibility.Collapsed : Visibility.Visible;
         ClipEditor.Visibility = !noise && selected?.IsOverlapping == true && _vm?.IsReviewOnly == false
             ? Visibility.Visible : Visibility.Collapsed;
@@ -139,8 +141,8 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         AssignButton.IsEnabled = !_assigningPerson && warning is null;
         if (_assigningPerson) return;
         // The normal hint doubles as the empty-selection state.
-        var inlineWarning = selected is null ? null : warning;
-        var hint = (AssignmentScope, noise);
+        var inlineWarning = selected is null || (hasPageName && person?.Id is null && !noise) ? null : warning;
+        var hint = (AssignmentScope, noise, hasPageName);
         if (_assignmentValidationWarning == inlineWarning && _assignmentHint == hint) return;
         _assignmentHint = hint;
         _assignmentValidationWarning = inlineWarning;
@@ -152,7 +154,13 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
     {
         _assignmentValidationWarning = null;
         var noise = (PersonChoice.SelectedItem as PersonOption)?.MeetingNoise == true;
-        _assignmentHint = (AssignmentScope, noise);
+        var hasPageName = Sentences.SelectedItem is UtteranceRow { Model: var line } && PageSpeakerName(line) is not null;
+        _assignmentHint = (AssignmentScope, noise, hasPageName);
+        if (!noise && hasPageName)
+        {
+            UiFeedback.Show(AssignmentFeedback, "已使用会议页面姓名自动标注。需要更正时可手动选择人物。");
+            return;
+        }
         UiFeedback.Show(AssignmentFeedback, noise ? MeetingNoiseHint : AssignmentScope == TranscriptAssignmentScope.MeetingSpeaker
             ? "按住 Ctrl 可多选声音组，一次归属给同一人物。无跨片关联时仅匹配本片。"
             : _vm?.IsReviewOnly == true ? "确认后将归属保存到离线核对副本。" : AssignmentHint);
@@ -297,7 +305,8 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
             var label = clock is { } actual
                 ? actual.ToString(actual.Date == firstClock?.Date ? "HH:mm:ss" : "MM-dd HH:mm:ss", CultureInfo.InvariantCulture)
                 : firstClock.HasValue && line.StartMs >= 0 ? "+" + MainViewModel.FormatTime(line.StartMs) : null;
-            var candidate = line.PersonId is null && line.AdvisoryPersonId is { } possible ? document.PersonNames.GetValueOrDefault(possible) : null;
+            var candidate = PageSpeakerName(line) is null && line.PersonId is null && line.AdvisoryPersonId is { } possible
+                ? document.PersonNames.GetValueOrDefault(possible) : null;
             return new UtteranceRow(line, name, label, candidate, document.MicrophoneReview.GetValueOrDefault(line.Id), foldedTargets.Contains(line.Id));
         }).ToList();
         rows = FilterParticipantRows(document, WithStamps(rows));
@@ -374,7 +383,7 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         ClipStart.Text = (row.Model.VoiceEnrollmentStartMs - row.Model.LocalStartMs)?.ToString() ?? "";
         ClipEnd.Text = (row.Model.VoiceEnrollmentEndMs - row.Model.LocalStartMs)?.ToString() ?? "";
         Editor.Text = row.Model.DisplayText; LockIdentity.IsChecked = row.Model.IsLocked || row.Model.IdentitySource != IdentitySource.Manual;
-        SelectPersonOption(row.Model.PersonId);
+        SelectPersonOption(PageSpeakerName(row.Model) is null ? row.Model.PersonId : null);
         ScopeChoice.SelectedIndex = (int)TranscriptAssignmentTargets.DefaultScope(row.Model, _document?.Chunks.Count > 1, _reviewingMicrophone);
         if (_drafts.TryGetValue(row.Model.Id, out var draft))
         {
@@ -920,11 +929,18 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
     private async void Export_Click(object sender, RoutedEventArgs e) => await _run(async () =>
     {
         if (_document is null) throw new InvalidOperationException("请先打开一条录音。");
-        var formats = new[] { MeetingAudioAgent.Core.Domain.ExportFormat.Markdown, MeetingAudioAgent.Core.Domain.ExportFormat.Txt, MeetingAudioAgent.Core.Domain.ExportFormat.Srt, MeetingAudioAgent.Core.Domain.ExportFormat.Json };
-        var extensions = new[] { ".md", ".txt", ".srt", ".json" }; var ext = extensions[ExportFormat.SelectedIndex];
+        var (format, ext) = ExportFormat.SelectedIndex switch
+        {
+            0 => (MeetingAudioAgent.Core.Domain.ExportFormat.Markdown, ".md"),
+            1 => (MeetingAudioAgent.Core.Domain.ExportFormat.Txt, ".txt"),
+            2 => (MeetingAudioAgent.Core.Domain.ExportFormat.Srt, ".srt"),
+            3 => (MeetingAudioAgent.Core.Domain.ExportFormat.ShareJson, ".json"),
+            4 => (MeetingAudioAgent.Core.Domain.ExportFormat.Json, ".json"),
+            _ => throw new InvalidOperationException("请选择导出格式。")
+        };
         var dialog = new Microsoft.Win32.SaveFileDialog { Title = "导出转写", FileName = Path.GetFileNameWithoutExtension(_document.Recording.Name) + ext, DefaultExt = ext, Filter = $"转写文件 (*{ext})|*{ext}", InitialDirectory = Directory.Exists(_vm.Settings.OutputDirectory) ? _vm.Settings.OutputDirectory : null };
         if (dialog.ShowDialog() != true) return;
-        await ExportToAsync(formats[ExportFormat.SelectedIndex], dialog.FileName);
+        await ExportToAsync(format, dialog.FileName);
     });
     public async Task<ExportResult> ExportToAsync(MeetingAudioAgent.Core.Domain.ExportFormat format, string destination)
     {

@@ -176,4 +176,44 @@ public sealed class DashScopeClientTests : IDisposable
     {
         if (Directory.Exists(root)) Directory.Delete(root, true);
     }
+
+    [Theory]
+    [InlineData("address")]
+    [InlineData("workspace")]
+    [InlineData("key")]
+    [InlineData("removed")]
+    [InlineData("unchanged")]
+    public async Task Scheduled_request_rechecks_scope_before_recording_an_attempt(string change)
+    {
+        var paths = new AppPaths(root);
+        var service = new SettingsService(paths);
+        var settings = new AppSettings { ApiBaseUrl = "https://asr.invalid", Workspace = "original" };
+        service.Save(settings);
+        service.SaveApiKey(DummyKey);
+        var wav = Path.Combine(root, "pending.wav");
+        WavePcm.Write(wav, new(16000, 1, 16, new byte[32_000]));
+        var handler = new ResponseHandler("{}", HttpStatusCode.OK);
+        using var http = new HttpClient(handler);
+        using var client = new DashScopeClient(settings, service, http);
+        var chunk = new Chunk(Guid.NewGuid(), Guid.NewGuid(), 0, "fixture", wav, 0, 16000, 16000, "dummy-hash");
+        var attempts = 0;
+        async Task<AsrResponse?> WaitThenSend(Func<Task<AsrResponse>> send)
+        {
+            if (change == "address") settings.ApiBaseUrl = "https://new.invalid";
+            if (change == "workspace") settings.Workspace = "new";
+            if (change == "key") service.SaveApiKey(DummyKey + "-new");
+            if (change == "removed") File.Delete(paths.CredentialPath);
+            return await send();
+        }
+
+        Task<AsrResponse?> Dispatch() => client.TranscribeScheduledAsync(new(chunk, null), WaitThenSend, default, () =>
+        {
+            Assert.Equal(0, handler.Count);
+            attempts++;
+        });
+        if (change == "unchanged") Assert.NotNull(await Dispatch());
+        else await Assert.ThrowsAsync<AsrConfigurationException>(Dispatch);
+        Assert.Equal(change == "unchanged" ? 1 : 0, attempts);
+        Assert.Equal(attempts, handler.Count);
+    }
 }

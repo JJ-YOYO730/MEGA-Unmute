@@ -79,7 +79,7 @@ public sealed partial class MeetingMinutesCoordinator
 
     private bool ProcessPendingDayDigests(CancellationToken ct)
     {
-        if (!enableAutomaticDayDigest || !credentials.HasTextApiKey) return false;
+        if (!enableAutomaticDayDigest || !TextServiceReady) return false;
         var zone = Zone;
         var changed = false;
         foreach (var key in repository.GetDueDayDigests(clock.GetUtcNow().UtcTicks))
@@ -100,7 +100,7 @@ public sealed partial class MeetingMinutesCoordinator
 
     private void ScheduleDayDigest(DateOnly day, string zone, bool explicitRetry = false)
     {
-        if (!credentials.HasTextApiKey)
+        if (!TextServiceReady)
         {
             if (explicitRetry) throw new InvalidOperationException("请先在设置中配置会议纪要服务和 API 密钥。");
             return;

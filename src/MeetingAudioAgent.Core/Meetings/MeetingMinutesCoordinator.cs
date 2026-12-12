@@ -104,17 +104,18 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
     }
     private string Zone => string.IsNullOrWhiteSpace(settings.MeetingsTimeZoneId) ? "Asia/Shanghai" : settings.MeetingsTimeZoneId;
     private static string Fingerprint<T>(T value) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(value))));
+    private bool TextServiceReady => generator is MinutesGenerator { UsesSavedTextService: true }
+        ? credentials.TextConfigured(settings) : credentials.HasTextApiKey;
     private TextApiConfiguration Configuration => TextApiConfiguration.From(settings);
     private string ConfigurationVersion => Fingerprint(Configuration);
     private static string DayKey(DateOnly day, string zone) => zone + "|" + day.ToString("yyyy-MM-dd");
 
     private async Task<bool> ImportSourcesAsync(bool baseline, CancellationToken ct,
-        IReadOnlyDictionary<Guid, string>? personNames = null)
+        IReadOnlyDictionary<Guid, string>? personNames = null, bool allowAutoQueue = true, Guid? onlyMeeting = null)
     {
         var changed = false;
         IReadOnlyList<MeetingPersonName>? roster = null;
-        var snapshots = personNames is null ? await engine.GetMeetingSourceSnapshotsAsync(ct)
-            : engine.GetMeetingSourceSnapshots(personNames, ct);
+        var snapshots = engine.GetMeetingSourceSnapshots(personNames ?? await engine.GetMeetingPersonNamesAsync(ct), ct, onlyMeeting);
         foreach (var snapshot in snapshots)
         {
             ct.ThrowIfCancellationRequested();
@@ -143,7 +144,10 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
                     speaker, u.IdentitySource.ToString(), u.DisplayText, u.TimingWarning is null && u.StartMs >= 0 && u.EndMs > u.StartMs, speakerIdentity)
                 {
                     RecognitionWarning = pending ? "历史人物匹配缺少输入，等待重新核实。" : partialIdentity ? "重叠发言，主讲人仅覆盖清晰切片。" : u.EditedText is null ? u.RecognitionWarning : null,
-                    MeetingSpeakerNumber = u.MeetingSpeakerNumber
+                    MeetingSpeakerNumber = u.MeetingSpeakerNumber,
+                    DingTalkSpeakerName = u.DingTalkSpeakerName,
+                    MeetingPageSpeakerName = u.MeetingPageSpeakerName,
+                    MeetingPageSpeakerSource = u.MeetingPageSpeakerSource
                 };
             }).ToArray();
             Dictionary<Guid, MeetingVoiceCandidate>? voiceCandidates = null;
@@ -191,6 +195,7 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
                 old?.CurrentVersionId, old?.CandidateVersionId, startTimeSource)
             {
                 Capture = capture,
+                IsCombinedRecording = raw.Recording.SegmentRecordingIds is { Count: > 0 },
                 TitleBackfill = old?.TitleBackfill,
                 ManualMinutesTitle = old?.ManualMinutesTitle,
                 VoiceCandidates = voiceCandidates
@@ -206,10 +211,10 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
                 }
                 changed = true;
             }
-            if (complete && lines.Length > 0 && autoEligible && settings.AutoGenerateMinutes)
+            if (allowAutoQueue && complete && lines.Length > 0 && autoEligible && settings.AutoGenerateMinutes)
             {
                 // Enqueue idempotently before consuming eligibility so a transient queue failure can recover.
-                if (credentials.HasTextApiKey && !repository.HasLegacySegmentRequests(meeting.Id))
+                if (TextServiceReady && !repository.HasLegacySegmentRequests(meeting.Id))
                     EnsureMeetingJob(meeting, false, roster: roster ??= await ReadNameRosterAsync(ct),
                         recordingEndedAt: EstimatedCaptureEnd(meeting, raw));
                 // Consume this completion even if configuration is missing; enabling a key later does not batch-charge history.
@@ -221,13 +226,15 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
     }
 
     private MinutesJob EnsureMeetingJob(StoredMeeting meeting, bool allowPartial, bool force = false,
-        DateTimeOffset? recordingEndedAt = null, IReadOnlyList<MeetingPersonName>? roster = null)
+        DateTimeOffset? recordingEndedAt = null, IReadOnlyList<MeetingPersonName>? roster = null,
+        TextApiConfiguration? reviewedConfiguration = null)
     {
-        var configuration = Configuration; var configVersion = Fingerprint(configuration);
+        var configuration = reviewedConfiguration ?? Configuration;
+        var configVersion = Fingerprint(configuration);
         var key = "meeting|" + meeting.Id.ToString("N") + "|" + meeting.Source.InputVersion + "|" + configVersion + "|" + generator.TemplateVersion;
         var job = new MinutesJob(Guid.NewGuid(), MinutesJobKind.Meeting, meeting.Id.ToString(), key,
             MinutesJobState.Queued, meeting.Source.InputVersion, configVersion, generator.TemplateVersion,
-            JsonSerializer.Serialize(meeting.Source with { PersonRoster = roster }), JsonSerializer.Serialize(configuration), clock.GetUtcNow(), AllowPartial: allowPartial)
+            JsonSerializer.Serialize(meeting.Source with { PersonRoster = MeetingPersonNames.ForRequest(meeting.Source, roster) }), JsonSerializer.Serialize(configuration), clock.GetUtcNow(), AllowPartial: allowPartial)
         {
             SourceSpeakerExclusionVersion = meeting.Source.SpeakerExclusionVersion,
             RecordingEndedAtUtc = recordingEndedAt
@@ -264,7 +271,7 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
         if (meeting.Source.SpeakerExclusionVersion != exclusions)
         {
             await operations.WaitAsync(ct);
-            try { await ImportSourcesAsync(false, ct); }
+            try { await ImportSourcesAsync(false, ct, onlyMeeting: meetingId); }
             finally { operations.Release(); Wake(); }
             (meeting, storedVersions) = repository.ReadMeetingWithVersions(meetingId);
         }
@@ -293,7 +300,7 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
         var jobs = repository.GetJobBriefs().ToLookup(job => job.Target, StringComparer.Ordinal);
         IReadOnlyList<MeetingSummary> summaries = rows
             .Where(row => !hidden.Contains(row.Meeting.Id))
-            .Select(row => Summary(row.Meeting, row.Version, jobs[row.Meeting.Id.ToString()])).ToArray();
+            .Select(row => Summary(row.Meeting, row.Version, jobs[row.Meeting.Id.ToString()], row.HasLines)).ToArray();
         return Task.FromResult(summaries);
     }
 
@@ -351,17 +358,36 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
         return Summary(meeting, version, repository.GetJobBriefs());
     }
 
-    private MeetingSummary Summary(StoredMeeting meeting, MinutesVersionBrief? storedVersion, IEnumerable<MinutesJob> jobs)
+    private MeetingSummary Summary(StoredMeeting meeting, MinutesVersionBrief? storedVersion, IEnumerable<MinutesJob> jobs, bool? hasLines = null)
     {
         var hidden = storedVersion is not null && storedVersion.SourceSpeakerExclusionVersion != meeting.Source.SpeakerExclusionVersion;
         var current = hidden ? null : storedVersion;
-        var configVersion = ConfigurationVersion;
+        var destinationConfig = Configuration;
+        var configVersion = Fingerprint(destinationConfig);
         if (jobs is not MinutesJob[]) jobs = jobs.ToArray();
         var active = jobs.LastOrDefault(j => j.Kind == MinutesJobKind.Meeting && j.Target == meeting.Id.ToString()
             && j.State is MinutesJobState.Queued or MinutesJobState.Generating);
         var job = active ?? jobs.LastOrDefault(j => j.Kind == MinutesJobKind.Meeting && j.Target == meeting.Id.ToString()
             && j.InputVersion == meeting.Source.InputVersion && j.ConfigurationVersion == configVersion && j.TemplateVersion == generator.TemplateVersion);
-        var prior = job is null ? jobs.LastOrDefault(j => j.Kind == MinutesJobKind.Meeting && j.Target == meeting.Id.ToString()
+        // A changed model or address gives the meeting a different request key. Preserve
+        // the last failure as a separate, non-retryable notice. Never reuse the former
+        // service's partial steps or display its raw response as a new-service error.
+        var last = job is null && current is null ? jobs.LastOrDefault(j =>
+            j.Kind == MinutesJobKind.Meeting && j.Target == meeting.Id.ToString()) : null;
+        PreviousTextAttempt? previousService = null;
+        if (last is { State: MinutesJobState.Failed or MinutesJobState.Uncertain, AllowPartial: false }
+            && last.InputVersion == meeting.Source.InputVersion && last.TemplateVersion == generator.TemplateVersion
+            && last.ConfigurationVersion != configVersion && meeting.Source.IsComplete
+            && (hasLines ?? meeting.Source.Lines is { Count: > 0 }))
+        {
+            var quota = last.State == MinutesJobState.Failed && Net.ServiceQuota.IsQuotaNotice(last.Error);
+            var destination = Uri.TryCreate(destinationConfig.BaseUrl, UriKind.Absolute, out var uri)
+                && uri.Scheme == Uri.UriSchemeHttps ? $"{uri.Authority} · {destinationConfig.Model}" : "尚未配置文字服务";
+            previousService = new(last.State == MinutesJobState.Uncertain, quota,
+                quota ? Net.ServiceQuota.MessageResetAt(last.Error) : null, destination,
+                Fingerprint(new { last.AttemptKey, last.InputVersion, last.TemplateVersion, configVersion }));
+        }
+        var prior = job is null && previousService is null ? jobs.LastOrDefault(j => j.Kind == MinutesJobKind.Meeting && j.Target == meeting.Id.ToString()
             && j.TemplateVersion != generator.TemplateVersion
             && j.State is MinutesJobState.Failed or MinutesJobState.Uncertain) : null;
         var reviewLegacySegment = job is null && current is null
@@ -373,6 +399,10 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
             MinutesJobState.Failed => prior.Error == MeetingMinutesRepository.UpgradedJobWithSteps ? prior.Error : "上一轮整理在旧版未完成，可用新版流程重新整理。",
             _ => null
         });
+        if (previousService is { } old)
+            error = (old.Uncertain ? "原配置的整理结果不确定，请先核对服务记录。"
+                : old.Quota ? "上次整理时原配置的文字服务额度不足。" : "上次使用原配置整理纪要失败。")
+                + "文字服务配置已变更。请先核对当前服务，再决定是否重新整理。";
         if (error is null && reviewLegacySegment)
             error = "旧版有分段请求记录。整场整理会发起新的文字请求，请确认后继续。";
         var stale = current is not null && (current.InputVersion != meeting.Source.InputVersion
@@ -380,7 +410,7 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
             || current.TemplateVersion != generator.TemplateVersion && !UsesPreviousTemplate(current.TemplateVersion));
         stale |= active is not null && (active.InputVersion != meeting.Source.InputVersion
             || active.ConfigurationVersion != configVersion || active.TemplateVersion != generator.TemplateVersion);
-        var archive = hidden ? null : archives.GetValueOrDefault(meeting.Id);
+        var archive = archives.GetValueOrDefault(meeting.Id);
         if (archive is not null && archive.Key != ArchiveKeyFor(meeting))
             archive = null;
         var shortSummary = current is { IsManualEdit: false, Summary: { } generated } ? MinutesIdentityText.Clean(generated) : current?.Summary;
@@ -390,10 +420,16 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
             meeting.Source.IsComplete, meeting.Source.CoverageMessage, job?.State ?? (current is null ? MinutesJobState.NotRequested : MinutesJobState.Completed),
             stale, current is not null, current?.IsManualEdit ?? false, error, current?.Id,
             null, meeting.TimeCandidate, meeting.SourceState, job?.State == MinutesJobState.Generating ? job.Stage : null,
-            shortSummary, current?.IsPartial ?? false, meeting.StartTimeSource, archive?.Directory, archive?.Error)
+            shortSummary, current?.IsPartial ?? false, meeting.StartTimeSource, hidden ? null : archive?.Directory, archive?.Error ?? archive?.Warning)
             {
-                RequiresGenerationConfirmation = prior is not null || reviewLegacySegment, Progress = MinutesProgress.For(job),
-                ArchiveTargetPath = archive?.TargetPath,
+                RequiresGenerationConfirmation = previousService is not null || prior is not null || reviewLegacySegment,
+                PreviousService = previousService, Progress = MinutesProgress.For(job),
+                CanRetryFailedMinutes = job is { State: MinutesJobState.Failed, AllowPartial: false }
+                    && job.Error != MeetingMinutesRepository.UpgradedJobWithSteps && current?.IsManualEdit != true
+                    && meeting.Source.IsComplete && (hasLines ?? meeting.Source.Lines is { Count: > 0 }),
+                ArchiveTargetPath = hidden ? null : archive?.TargetPath,
+                TranscriptOutputRoot = engine.TranscriptOutputRoot(meeting.Capture),
+                HasExcludedSpeakers = meeting.Source.SpeakerExclusionVersion is not null,
                 MinutesPresentationVersion = current is null ? null : meeting.Source.InputVersion,
                 HasHiddenMinutes = hidden,
                 IsProvisionalMinutes = current?.IsProvisional ?? false,
@@ -401,7 +437,7 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
                 MinutesCreatedAtUtc = current?.CreatedAtUtc,
                 SourceLabel = sourceLabel,
                 ProcessingAttempt = (job ?? prior) is { } attempt
-                    ? $"{attempt.Id:N}:{(attempt.StageStartedAtUtc ?? attempt.CreatedAtUtc).UtcTicks}" : null,
+                    ? attempt.AttemptKey : null,
                 CanUndoTitleBackfill = canUndoTitle,
                 HasExplicitTitle = meeting.UserTitle is not null || meeting.ManualMinutesTitle is not null
                     || meeting.TitleBackfill is { Undone: true }
@@ -419,15 +455,11 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
         return metadataTitle;
     }
 
-    private static string ArchiveTitle(StoredMeeting meeting, MinutesVersion version, string? metadataTitle)
-    {
-        var generatedTitle = version.Artifact.Auxiliary.Title;
-        return metadataTitle ?? (string.IsNullOrWhiteSpace(generatedTitle) || MeetingTitles.GenericLabel(generatedTitle) is not null
-            ? MeetingTitles.Original(meeting) : generatedTitle);
-    }
+    private static string ArchiveTitle(StoredMeeting meeting, string? metadataTitle) =>
+        MeetingTitles.ForTranscriptExport(metadataTitle, meeting.Capture?.Title, meeting.RecordingName, meeting.IsCombinedRecording);
 
     private ArchiveKey ArchiveKeyFor(StoredMeeting meeting) =>
-        new(meeting.CurrentVersionId, meeting.Source.InputVersion, settings.OutputDirectory,
+        new(meeting.CurrentVersionId, meeting.Source.InputVersion, engine.MinutesOutputRoot(meeting.Capture),
             meeting.Capture?.ResultsDirectory, meeting.StartUtc,
             meeting.StartUtc is null && meeting.TimeCandidate is not null
                 ? MeetingTime.FilenameDay(meeting.UserTitle) ?? MeetingTime.FilenameDay(meeting.RecordingName)
@@ -447,7 +479,7 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
         {
             var key = ArchiveKeyFor(meeting);
             var (day, clock) = key.LocalStart();
-            return MinutesArchive.FileStem(day, clock, key.DurationMs, ArchiveTitle(meeting, version, key.Title));
+            return MinutesArchive.FileStem(day, clock, key.DurationMs, ArchiveTitle(meeting, key.Title));
         }
 
         var (exportDay, exportClock) = ArchiveLocalStart(detail.Meeting.StartUtc,
@@ -463,12 +495,12 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
         return (DateOnly.FromDateTime(local), TimeOnly.FromDateTime(local));
     }
 
-    private bool ReconcileArchive(StoredMeeting meeting, bool backgroundScan = false)
+    private bool ReconcileArchive(StoredMeeting meeting, bool backgroundScan = false, bool force = false, bool startup = false)
     {
         if (!archiveMinutes || meeting.CurrentVersionId is not { } versionId) return false;
         var key = ArchiveKeyFor(meeting);
         var previous = archives.GetValueOrDefault(meeting.Id);
-        if (previous is { Error: null } && (backgroundScan || !previous.ExistingOnly)
+        if (!force && previous is { Error: null } && (backgroundScan || !previous.ExistingOnly)
             && previous.Key == key)
             return false;
 
@@ -478,13 +510,16 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
         try
         {
             var existingOnly = backgroundScan && version.TemplateVersion != generator.TemplateVersion;
-            string? directory = null;
+            string? directory = null, warning = null;
             if (version.SourceSpeakerExclusionVersion != meeting.Source.SpeakerExclusionVersion)
-                minutesArchive.Retire(meeting.Id);
+            {
+                if (minutesArchive.Retire(meeting.Id, rememberEdits: true) is { } kept)
+                    warning = $"已保留手工修改的纪要，可能含已排除的发言。请核对 {kept}";
+            }
             else if (!version.IsPartial)
             {
                 var presented = PresentVersion(meeting, version).Version;
-                var title = ArchiveTitle(meeting, presented, key.Title);
+                var title = ArchiveTitle(meeting, key.Title);
                 var (day, clock) = key.LocalStart();
                 if (existingOnly)
                 {
@@ -494,15 +529,22 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
                         version.Artifact);
                     if (directory is null && Directory.Exists(legacy)) directory = legacy;
                 }
-                else directory = minutesArchive.Save(key.OutputDirectory, day, title, presented, clock, key.DurationMs);
+                else
+                {
+                    if (previous is null && startup) directory = minutesArchive.ExistingLocation(key.OutputDirectory, presented);
+                    directory ??= minutesArchive.Save(key.OutputDirectory, day, title, presented, clock, key.DurationMs,
+                        engine.ManagedArchivePaths(meeting.Id, key.OutputDirectory));
+                }
             }
             var target = directory is null ? null : minutesArchive.ResolveTargetPath(directory, meeting.Id);
-            next = new(key, directory, null, existingOnly, target);
+            next = new(key, directory, null, existingOnly, target, warning);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
             or InvalidDataException or NotSupportedException or System.Security.SecurityException or JsonException)
         {
-            next = new(key, null, "纪要已保存。归档失败，程序会重试。" + ex.Message);
+            var scopeChanged = version.SourceSpeakerExclusionVersion != meeting.Source.SpeakerExclusionVersion;
+            next = new(key, null, (scopeChanged ? "旧纪要仍可能含已排除的内容。请解除文件占用，程序会重试清理。"
+                : "纪要已保存。归档失败，程序会重试。") + ex.Message);
         }
         archives[meeting.Id] = next;
         return next != previous;
@@ -600,19 +642,31 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
             });
     }
 
-    public async Task QueueMeetingAsync(Guid meetingId, bool force = false, bool allowPartial = false, CancellationToken ct = default)
+    public Task QueueMeetingAsync(Guid meetingId, bool force = false, bool allowPartial = false, CancellationToken ct = default) =>
+        QueueMeetingCoreAsync(meetingId, force, allowPartial, null, ct);
+
+    internal Task QueueReviewedMeetingAsync(Guid meetingId, string reviewKey, CancellationToken ct = default) =>
+        QueueMeetingCoreAsync(meetingId, false, false, reviewKey, ct);
+
+    private async Task QueueMeetingCoreAsync(Guid meetingId, bool force, bool allowPartial, string? reviewKey, CancellationToken ct)
     {
         EnsureInitialized(); await operations.WaitAsync(ct);
         try
         {
             EnsureMeetingVisible(meetingId);
-            await ImportSourcesAsync(false, ct);
+            if (reviewKey is null) await ImportSourcesAsync(false, ct);
+            else await ImportSourcesAsync(false, ct, allowAutoQueue: false, onlyMeeting: meetingId);
             var meeting = repository.GetMeeting(meetingId) ?? throw new KeyNotFoundException("会议不存在");
             if (!meeting.Source.IsComplete && !allowPartial) throw new InvalidOperationException("转写尚未完整完成；如需整理已有内容，请明确允许部分转写");
             if (meeting.Source.Lines.Count == 0) throw new InvalidOperationException("尚无有效转写文字");
-            if (!credentials.HasTextApiKey) throw new InvalidOperationException("请先配置独立文本 API 密钥");
+            if (!TextServiceReady) throw new InvalidOperationException("请先核对文字服务的地址、模型和独立 API 密钥。");
             // Explicit regeneration gets one durable nonce; repeated clicks during queued/in-flight work reuse it.
-            EnsureMeetingJob(meeting, allowPartial, force, roster: await ReadNameRosterAsync(ct));
+            var roster = await ReadNameRosterAsync(ct);
+            var reviewedConfiguration = reviewKey is null ? null : Configuration;
+            if (reviewKey is not null && (reviewKey != Summary(meeting).PreviousService?.ReviewKey
+                || reviewedConfiguration != Configuration))
+                throw new InvalidOperationException("会议、任务或服务配置已改变。请重新核对后再整理。");
+            EnsureMeetingJob(meeting, allowPartial, force, roster: roster, reviewedConfiguration: reviewedConfiguration);
             if (repository.GetMeeting(meetingId) is { } adopted && adopted.CurrentVersionId != meeting.CurrentVersionId)
             {
                 ReconcileArchive(adopted, backgroundScan: true);
@@ -634,7 +688,7 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
             var job = repository.GetJobs().LastOrDefault(j => j.Kind == MinutesJobKind.Meeting && j.Target == meetingId.ToString()
                 && j.InputVersion == meeting.Source.InputVersion && j.ConfigurationVersion == ConfigurationVersion && j.TemplateVersion == generator.TemplateVersion);
             if (job is null) throw new InvalidOperationException("当前内容尚未加入整理队列");
-            if (!credentials.HasTextApiKey) throw new InvalidOperationException("请先配置独立文本 API 密钥");
+            if (!TextServiceReady) throw new InvalidOperationException("请先核对文字服务的地址、模型和独立 API 密钥。");
             repository.RetryJob(job.Id);
         }
         finally { operations.Release(); }
@@ -664,7 +718,7 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
             });
             await ImportSourcesAsync(false, ct);
             var updated = repository.GetMeeting(meetingId)!;
-            ReconcileArchive(updated, backgroundScan: true);
+            ReconcileArchive(updated, backgroundScan: true, force: true);
             MarkDayDigestChanged(MeetingTime.GetDay(old.StartUtc, Zone));
             MarkDayDigestChanged(MeetingTime.GetDay(updated.StartUtc, Zone));
         }
@@ -948,7 +1002,7 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
         public (DateOnly? Day, TimeOnly? Clock) LocalStart() => ArchiveLocalStart(StartUtc, DateWithoutTime, Zone);
     }
     private sealed record ArchiveState(ArchiveKey Key, string? Directory, string? Error, bool ExistingOnly = false,
-        string? TargetPath = null);
+        string? TargetPath = null, string? Warning = null);
     private sealed record VersionPresentation(string SourceVersion, MinutesVersion Version, MinutesSpeakerNames? Names);
     private sealed record DayGenerationInput(DateOnly Day, string Zone, IReadOnlyList<DayMeetingInput> Meetings,
         IReadOnlyDictionary<Guid, string?>? ExclusionVersions = null);

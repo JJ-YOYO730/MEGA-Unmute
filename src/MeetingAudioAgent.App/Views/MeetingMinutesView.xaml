@@ -28,7 +28,11 @@
                 <MenuItem Header="纯文字…" Click="ExportText_Click"/>
                 <MenuItem Header="在浏览器中打开" Click="OpenHtml_Click"/>
               </MenuItem>
-              <MenuItem x:Name="OpenArchive" Header="打开纪要归档" Click="OpenArchive_Click" Visibility="Collapsed"/>
+              <MenuItem x:Name="LocateMinutes" Header="定位纪要文件" Click="LocateMinutes_Click" Visibility="Collapsed"/>
+              <MenuItem x:Name="LocateTranscript" Header="定位转写稿" Click="LocateTranscript_Click" Visibility="Collapsed"/>
+              <MenuItem x:Name="OpenArchive" Header="打开归档目录" Click="OpenArchive_Click" Visibility="Collapsed"/>
+              <MenuItem x:Name="RefreshArchive" Header="刷新本场归档" Click="RefreshArchive_Click" Visibility="Collapsed"
+                        ToolTip="只更新本地归档，不重新转写或生成纪要。外部编辑的旧稿会保留。"/>
               <MenuItem x:Name="Generate" Header="重新整理" Click="Generate_Click" IsEnabled="False" Visibility="Collapsed"/>
               <MenuItem x:Name="DeleteMeetingMenu" Header="删除这场会议" Click="DeleteMeeting_Click"
                         Foreground="{DynamicResource Brush.Danger.Foreground}" ToolTipService.ShowOnDisabled="True" Visibility="Collapsed"/>

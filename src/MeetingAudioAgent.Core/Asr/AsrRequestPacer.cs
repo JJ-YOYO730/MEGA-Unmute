@@ -102,6 +102,7 @@ internal sealed class AsrRequestPacer : IDisposable
         {
             using var json = JsonDocument.Parse(response.RawJson);
             var value = json.RootElement;
+            if (response.StatusCode == 429 && Net.ServiceQuota.IsExhausted(value)) return AsrRejectionKind.None;
             if (value.ValueKind == JsonValueKind.Object && value.TryGetProperty("error", out var error)
                 && error.ValueKind == JsonValueKind.Object && error.TryGetProperty("code", out var nested)
                 && nested.ValueKind == JsonValueKind.String)

@@ -4,6 +4,7 @@ let menuAnchor = null;
 let scanActive = false;
 let merging = false;
 let retrying = false;
+let previousOnly = false;
 const selected = new Set(), collapsed = new Set();
 const call = (method, args) => bridge.call(method, args).catch(e => { toast(e.message, null, 'error'); throw e; });
 const collectionFor = v => v === 5 ? 'filtered' : v === 6 ? 'deleted' : 'library';
@@ -40,6 +41,11 @@ async function fillRoster(target) {
 function render(s) {
   if (state?.rosterRevision !== s.rosterRevision) rosters = new Map();
   state = s;
+  if (!s.previousMinutes && previousOnly) {
+    previousOnly = false;
+    setChip(0, false);
+    selected.clear(); anchorId = null;
+  }
   window.__renders = (window.__renders || 0) + 1;
   if (s.collection === collectionFor(chip)) {
     const ids = new Set(s.rows.map(r => r.id));
@@ -49,15 +55,43 @@ function render(s) {
   $('#scanBtn').disabled = s.readOnly || scanActive;
   const sw = $('#autoSwitch');
   sw.disabled = s.readOnly;
-  sw.setAttribute('aria-checked', String(s.autoRun === true));
+  sw.setAttribute('role', s.autoRun === null ? 'checkbox' : 'switch');
+  sw.setAttribute('aria-checked', s.autoRun === null ? 'mixed' : String(s.autoRun === true));
   sw.classList.toggle('on', s.autoRun === true); sw.classList.toggle('mixed', s.autoRun === null); sw.classList.toggle('disabled', s.readOnly);
-  sw.title = s.autoRun === null ? '转写与纪要的自动处理设置不一致，点击统一开启' : '新录音结束后，自动转写并生成纪要';
+  sw.title = s.autoHint || '会议自动录音在设置中单独控制';
+  $('#autoLabel').textContent = s.autoLabel || '自动运行';
+  sw.setAttribute('aria-label', '自动运行，' + $('#autoLabel').textContent + '。' + sw.title);
+  sw.classList.toggle('waiting', !!s.needsSetup);
   renderNotes(s);
   renderList();
 }
 
 function renderNotes(s) {
   const notes = [];
+  if (s.needsSetup && !s.readOnly) {
+    const hint = (s.autoHint || '').split('。')[0];
+    notes.push('<div class="note-bar info"><span class="grow">' + esc(hint) +
+      '。会议自动录音单独控制。</span><button class="btn plain sm" data-call="processing-settings">检查设置</button></div>');
+  }
+  if (s.failedMinutes) {
+    const failed = s.failedMinutes;
+    const quota = failed.quota ? '，其中 ' + failed.quota + ' 场额度不足' : '';
+    const reset = failed.reset ? '<small>' + esc(failed.reset) + '</small>' : '';
+    const quotaAction = failed.retryableQuota ? '<button class="btn plain sm" data-call="retry-quota-minutes">仅重试额度不足（' + failed.retryableQuota + '）</button>' : '';
+    const allAction = failed.retryable > failed.retryableQuota ? '<button class="btn plain sm" data-call="retry-minutes">重试全部失败纪要（' + failed.retryable + '）</button>' : '';
+    const retry = quotaAction || allAction ? '<div class="minutes-retry">' + quotaAction + allAction + '</div>' : '';
+    notes.push('<div class="note-bar warn minutes-failures"><span class="grow">共有 ' + failed.count + ' 场纪要整理失败' +
+      quota + (retry ? '。确认后只重试纪要。' : '。请在会议详情中核对。') + reset + '</span>' + retry + '</div>');
+  }
+  if (s.previousMinutes && !s.readOnly) {
+    const prior = s.previousMinutes;
+    const reason = [prior.quota ? prior.quota + ' 场额度不足' : '', prior.uncertain ? prior.uncertain + ' 场结果不确定' : ''].filter(Boolean).join('，');
+    notes.push('<div class="note-bar warn minutes-failures"><span class="grow">原配置有 ' + prior.count + ' 场纪要待核对' +
+      (reason ? '，其中 ' + reason : '') + '。文字服务配置已变更，批量重试会跳过这些会议。' +
+      (prior.reset ? '<small>' + esc(prior.reset) + '</small>' : '') +
+      '</span><button class="btn plain sm" id="previousMinutes" aria-pressed="' + previousOnly + '">' +
+      (previousOnly ? '返回全部录音' : '查看这些会议') + '</button></div>');
+  }
   if (s.queue) {
     const pauseControl = s.queue.canTogglePause ? `<button class="btn ${s.queue.paused ? 'primary' : 'plain'} sm" data-call="pause-toggle">${s.queue.paused ? '恢复转写' : '暂停转写'}</button>` : '';
     notes.push(`<div class="note-bar ${s.queue.warn ? 'warn' : 'info'}"><span class="grow">${esc(s.queue.text)}</span>${pauseControl}</div>`);
@@ -69,7 +103,7 @@ function renderNotes(s) {
   $('#notes').innerHTML = notes.join('');
 }
 
-const matches = r => (!filterText || r.search.toLowerCase().includes(filterText.toLowerCase()))
+const matches = r => (!previousOnly || r.previousService) && (!filterText || r.search.toLowerCase().includes(filterText.toLowerCase()))
   && (chip === 0 || chip > 4 || (chip === 1 && r.todo) || (chip === 2 && r.problem) || (chip === 3 && r.complete) || (chip === 4 && r.running));
 
 function visibleRows() { return state?.collection === collectionFor(chip) ? state.rows.filter(matches) : []; }
@@ -208,6 +242,7 @@ function showRowMenu(anchor, r) {
   closeRowMenu();
   const menu = $('#recMenu');
   menu.innerHTML = `
+    ${state.collection === 'filtered' ? '<button type="button" role="menuitem" data-library-action="restore-transcribe">恢复并转写</button>' : ''}
     ${r.canRetryFailed ? `<button type="button" role="menuitem" data-library-action="retry-failed"${retrying ? ' disabled' : ''}>重试失败片段</button>` : ''}
     ${r.canRetranscribe ? '<button type="button" role="menuitem" data-library-action="retranscribe">重新转写</button>' : ''}
     ${r.canUndoTitle ? '<button type="button" role="menuitem" data-library-action="undo-title">恢复原标题</button>' : ''}
@@ -239,6 +274,16 @@ document.addEventListener('click', e => {
   if (!t.closest('#recMenu,[data-act="more"]')) closeRowMenu();
   const generic = t.closest('[data-call]');
   if (generic) { if (!generic.disabled) call(generic.dataset.call); return; }
+  if (t.id === 'previousMinutes' && state?.previousMinutes) {
+    const on = !previousOnly;
+    setChip(on ? 2 : 0);
+    previousOnly = on;
+    selected.clear(); collapsed.clear(); anchorId = null;
+    setFilterText('', true);
+    renderNotes(state); renderList();
+    $('#previousMinutes')?.focus({ preventScroll: true });
+    return;
+  }
   if (t.id === 'resetFilters') { setChip(0); setFilterText('', true); renderList(); return; }
   const day = t.closest('[data-day]');
   if (day) {
@@ -312,6 +357,10 @@ document.addEventListener('keydown', e => {
 
 /* filters */
 function setChip(v, sync = true) {
+  if (previousOnly) {
+    previousOnly = false;
+    if (state) renderNotes(state);
+  }
   const collection = collectionFor(v);
   if (collectionFor(chip) !== collection) {
     selected.clear(); collapsed.clear(); anchorId = null;

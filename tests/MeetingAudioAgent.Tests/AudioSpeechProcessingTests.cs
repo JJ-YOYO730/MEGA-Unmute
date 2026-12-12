@@ -182,8 +182,11 @@ public sealed class AudioSpeechProcessingTests : IDisposable
         Assert.Equal(MicrophoneReviewState.Hidden, document.MicrophoneReview[microphoneEcho.Id]);
         Assert.Equal(selfVerified ? 1 : 2, document.MicrophoneReview.Values.Count(state => state == MicrophoneReviewState.Unconfirmed));
         await engine.RefreshExportsAsync(recording.Id);
-        using var archive = JsonDocument.Parse(File.ReadAllText(Assert.Single(
-            Directory.GetFiles(settings.OutputDirectory, "转写稿.json", SearchOption.AllDirectories))));
+        var markdown = Assert.Single(Directory.GetFiles(settings.OutputDirectory, "*_转写稿.md", SearchOption.AllDirectories));
+        Assert.All(document.Utterances, line => Assert.Contains(line.DisplayText, File.ReadAllText(markdown)));
+        var manual = Path.Combine(root, "share.json");
+        await engine.ExportAsync(recording.Id, ExportFormat.Json, manual);
+        using var archive = JsonDocument.Parse(File.ReadAllText(manual));
         Assert.Equal(expected, archive.RootElement.GetProperty("Utterances").EnumerateArray()
             .Select(line => (long?)line.GetProperty("StartMs").GetInt64()));
         await engine.RestoreMicrophoneSpeechAsync(recording.Id, microphoneEcho.Id);
@@ -326,8 +329,15 @@ public sealed class AudioSpeechProcessingTests : IDisposable
         Assert.True(finished.MicrophoneFilterApplied);
         Assert.Contains(finished.Utterances, line => line.OriginalSentenceText?.Contains("PRIVATE_NEARBY_WORDS", StringComparison.Ordinal) == true);
         var files = Directory.GetFiles(capture.ResultsDirectory, "*", SearchOption.AllDirectories);
-        Assert.Equal(4, files.Length);
-        foreach (var file in files)
+        Assert.EndsWith("_转写稿.md", Assert.Single(files));
+        var exported = new List<string>(files);
+        foreach (var format in new[] { ExportFormat.Json, ExportFormat.Txt, ExportFormat.Srt })
+        {
+            var share = Path.Combine(root, $"private-check.{format}");
+            await engine.ExportAsync(recording.Id, format, share);
+            exported.Add(share);
+        }
+        foreach (var file in exported)
         {
             var text = File.ReadAllText(file);
             Assert.DoesNotContain("PRIVATE_NEARBY_WORDS", text);

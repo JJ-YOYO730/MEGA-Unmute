@@ -220,9 +220,12 @@ internal static class WindowsMeetingMute
             var root = Path.Combine(Path.GetFullPath(localAppData), "Feishu");
             var versionDirectory = Path.GetDirectoryName(normalized);
             var version = Path.GetFileName(versionDirectory);
+            // Feishu ships both a fixed "app" directory and versioned "app.<build>" directories.
+            var supportedDirectory = string.Equals(version, "app", StringComparison.OrdinalIgnoreCase) ||
+                version is { Length: > 4 } && version.StartsWith("app.", StringComparison.OrdinalIgnoreCase) &&
+                !version.EndsWith('.') && !version.EndsWith(' ') && !version.Contains(':');
             if (!string.Equals(Path.GetDirectoryName(versionDirectory), root, StringComparison.OrdinalIgnoreCase) ||
-                version is not { Length: > 4 } || !version.StartsWith("app.", StringComparison.OrdinalIgnoreCase) ||
-                version.EndsWith('.') || version.EndsWith(' ') || version.Contains(':') ||
+                !supportedDirectory ||
                 !string.Equals(Path.GetFileName(normalized), "Feishu.exe", StringComparison.OrdinalIgnoreCase)) return false;
 
             readAttributes ??= File.GetAttributes;

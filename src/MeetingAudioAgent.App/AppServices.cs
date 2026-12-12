@@ -71,13 +71,35 @@ public sealed class AppServices : IAsyncDisposable
         if (enableCapture && !reviewOnly)
         {
             var preferences = new CapturePreferences(paths, Settings);
-            Capture = new RecordingCaptureController(preferences.Load, preferences.Save,
+            Capture = new RecordingCaptureController(
+                () =>
+                {
+                    var options = preferences.Load();
+                    ApplySpeakerOptions(options);
+                    return options;
+                },
+                options =>
+                {
+                    preferences.Save(options);
+                    ApplySpeakerOptions(options);
+                },
                 async (recording, ct) => { return Engine.GetRecordingVisibility(await Engine.RegisterCapturedRecordingAsync(
                     new CapturedAudio(recording.Id, recording.FilePath, recording.ArchiveRoot, recording.Title,
-                        recording.StartedAt, recording.EndedAt, recording.Duration, recording.Interrupted), ct)) == RecordingVisibility.Library; },
+                        recording.StartedAt, recording.EndedAt, recording.Duration, recording.Interrupted)
+                    {
+                        DingTalkSpeakerSamples = recording.DingTalkSpeakerSamples
+                    }, ct)) == RecordingVisibility.Library; },
                 Path.Combine(paths.DataRoot, "capture"), allowLegacyCaptureMigration);
         }
     }
+    private void ApplySpeakerOptions(RecordingCaptureOptions options)
+    {
+        Engine.SetDingTalkSpeakerLabelsEnabled(options.MeetingPageSpeakerLabelsEnabled);
+        Engine.SetMeetingPageSpeakerLabelsEnabled(options.MeetingPageSpeakerLabelsEnabled);
+        Engine.SetMeetingPageSpeakerLearningEnabled(options.LearnVoiceFromMeetingPage && options.MeetingPageSpeakerLabelsEnabled,
+            options.WriteMeetingPageVoices);
+    }
+
     public async ValueTask DisposeAsync()
     {
         Calendar.Dispose();

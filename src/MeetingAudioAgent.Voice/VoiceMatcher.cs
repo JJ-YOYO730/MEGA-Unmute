@@ -4,7 +4,14 @@ namespace MeetingAudioAgent.Voice;
 
 public sealed record VoiceVector(Guid PersonId, string ModelVersion, string PreprocessingVersion, float[] Embedding)
 {
+    public Guid? AutomaticMeetingRecordingId { get; init; }
     public Guid SampleId { get; init; }
+    internal Guid SourceRecordingId { get; init; }
+    internal string SourceHash { get; init; } = "";
+    internal bool Candidate { get; init; }
+    internal MeetingLearningProof? Learning { get; init; }
+    internal bool FromMeeting(Guid id) => AutomaticMeetingRecordingId == id ||
+        Learning?.VerifiedBy == id || Learning?.ReferenceRecordings.Contains(id) == true;
 }
 
 public static class VoiceMatcher
@@ -15,6 +22,10 @@ public static class VoiceMatcher
     public const float AdvisoryThreshold = 0.55f;
     public const float AdvisoryMargin = 0.05f;
     public const float MeetingClusterThreshold = 0.65f;
+
+    internal static bool SamePageSpeaker(float[] first, float[] second, float threshold) =>
+        first.Length == second.Length && Cosine(Normalize(first), Normalize(second))
+            >= Math.Max(threshold, AutomaticThreshold + SingleProfileThresholdIncrease);
 
     public static float[] Normalize(IReadOnlyList<float> vector)
     {
@@ -51,8 +62,12 @@ public static class VoiceMatcher
 
     public static IReadOnlyList<VoiceClusterMatch> MatchMeeting(IReadOnlyList<VoiceScopeEmbedding> scopes,
         IReadOnlyList<VoiceVector> samples, string modelVersion, string preprocessingVersion,
-        CancellationToken ct = default)
+        CancellationToken ct = default, float threshold = AutomaticThreshold, float margin = AutomaticMargin)
     {
+        if (!float.IsFinite(threshold) || threshold is < 0 or > 1 || !float.IsFinite(margin) || margin is < 0 or > 1)
+            throw new ArgumentOutOfRangeException(nameof(threshold), "会议声音匹配阈值无效。");
+        threshold = Math.Max(AutomaticThreshold, threshold);
+        margin = Math.Max(AutomaticMargin, margin);
         // Key order (shorter numeric speaker IDs first) also breaks exact score ties, independent of input order.
         var order = Enumerable.Range(0, scopes.Count).OrderBy(i => scopes[i].SpeakerScopeKey.Length)
             .ThenBy(i => scopes[i].SpeakerScopeKey, StringComparer.Ordinal).ThenBy(i => scopes[i].ChunkId).ToArray();
@@ -70,7 +85,7 @@ public static class VoiceMatcher
             ct.ThrowIfCancellationRequested();
             var full = group.Where(i => !ordered[i].ClusteringOnly && ordered[i].CanCluster && vectors[i] is not null).ToArray();
             var profile = full.Length == 0 ? unknown : Rank(Centroid(full.Select(i => vectors[i]!).ToArray()),
-                references, AutomaticThreshold, AutomaticMargin, advisory: true);
+                references, threshold, margin, advisory: true);
             foreach (var i in group.Where(i => !ordered[i].ClusteringOnly))
             {
                 ct.ThrowIfCancellationRequested();
@@ -91,15 +106,15 @@ public static class VoiceMatcher
                     // Compare the target's own evidence when a named anchor competes with enrolled profiles.
                     // Including that anchor in the query centroid would artificially favor its identity.
                     var competingProfile = scores.Count != 0 && full.Length > 1
-                        ? Rank(vectors[i]!, references, AutomaticThreshold, AutomaticMargin, advisory: true) : profile;
-                    match = RankMeetingAnchors(competingProfile, scores);
+                        ? Rank(vectors[i]!, references, threshold, margin, advisory: true) : profile;
+                    match = RankMeetingAnchors(competingProfile, scores, threshold, margin);
                 }
                 var candidate = match.PersonId ?? match.AdvisoryPersonId;
                 if (candidate is not null && (scope.ConfirmedPersonId is { } confirmed && confirmed != candidate ||
                     full.Any(member => ordered[member].ConfirmedPersonId is { } known && known != candidate)))
                     match = match with { PersonId = null, AdvisoryPersonId = null, Reason = "与已确认的人物归属冲突。" };
                 var local = scope.CanCluster && scope.MicrophoneSelfPersonId is { } self && vectors[i] is { } vector
-                    ? Rank(vector, references, AutomaticThreshold, AutomaticMargin, advisory: false, self) : null;
+                    ? Rank(vector, references, threshold, margin, advisory: false, self) : null;
                 matches[order[i]] = new(scope.SpeakerScopeKey, ordered[group[0]].SpeakerScopeKey, match) { MicrophoneScopeMatch = local };
             }
             var shortMembers = group.Where(i => ordered[i].ClusteringOnly).ToArray();
@@ -123,7 +138,7 @@ public static class VoiceMatcher
         return matches;
     }
 
-    private static VoiceMatchResult RankMeetingAnchors(VoiceMatchResult profile, Dictionary<Guid, float> anchors)
+    private static VoiceMatchResult RankMeetingAnchors(VoiceMatchResult profile, Dictionary<Guid, float> anchors, float threshold, float margin)
     {
         if (anchors.Count == 0) return profile;
         // The same person may have both kinds of evidence. Only another identity is a runner-up.
@@ -139,8 +154,8 @@ public static class VoiceMatcher
         var runnerScore = second ?? float.NegativeInfinity;
         var hasAnchor = anchors.TryGetValue(person, out var anchorScore);
         if (!hasAnchor && profile.BestScore == best && profile.SecondScore == second) return profile;
-        var anchorAccepts = hasAnchor && anchorScore >= AutomaticThreshold && anchorScore - runnerScore + 1e-7f >= AutomaticMargin;
-        var profileAccepts = profile.PersonId == person && profile.BestScore - runnerScore + 1e-7f >= AutomaticMargin;
+        var anchorAccepts = hasAnchor && anchorScore >= threshold && anchorScore - runnerScore + 1e-7f >= margin;
+        var profileAccepts = profile.PersonId == person && profile.BestScore - runnerScore + 1e-7f >= margin;
         if (profileAccepts && (!anchorAccepts || profile.BestScore >= anchorScore))
             return profile with { SecondScore = second, Reason = "本地人物样本匹配，已核对会议内候选。" };
         if (anchorAccepts) return new(person, best, second, "本场会议已确认的声音相似。");
@@ -161,17 +176,29 @@ public static class VoiceMatcher
     private sealed record Profile(Guid Id, float[] Center, VoiceVector[] Samples);
     private sealed record ReferenceLibrary(Profile[] Profiles, string Revision, string Model, string Preprocessing);
 
+    // A set of automatic supplements gets at most a quarter of the final weight.
+    // Human references always take precedence over any kind of automatic sample.
+    private static float[] ProfileCenter(VoiceVector[] samples)
+    {
+        var basis = samples.Where(s => !s.AutomaticMeetingRecordingId.HasValue).ToArray();
+        if (basis.Length == 0) basis = samples.Where(s => s.Learning?.IsSupplement != true).ToArray();
+        var center = Centroid(basis.Select(s => s.Embedding).ToArray());
+        if (basis.Length == samples.Length) return center;
+        var extra = Centroid(samples.Except(basis).Select(s => s.Embedding).ToArray());
+        return Normalize(center.Zip(extra, (a,b) => 3 * a + b).ToArray());
+    }
+
     private static ReferenceLibrary ProfileCenters(IReadOnlyList<VoiceVector> samples, string modelVersion,
         string preprocessingVersion)
     {
         var eligible = samples.Where(x => x.ModelVersion == modelVersion && x.PreprocessingVersion == preprocessingVersion)
             .OrderBy(x => x.PersonId).ThenBy(x => x.SampleId).ToArray();
         var profiles = eligible.GroupBy(x => x.PersonId).Select(group => new Profile(group.Key,
-            Centroid(group.Select(x => x.Embedding).ToArray()), group.ToArray())).ToArray();
+            ProfileCenter(group.ToArray()), group.ToArray())).ToArray();
         // Sample vectors are immutable. Reassignment, suspension and replacement all change this membership digest.
-        var membership = string.Join(',', eligible.Select(x => $"{x.PersonId:N}/{x.SampleId:N}"));
+        var membership = string.Join(',', eligible.Select(x => $"{x.PersonId:N}/{x.SampleId:N}/{x.AutomaticMeetingRecordingId:N}/{x.Learning?.IsSupplement}"));
         var revision = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-            System.Text.Encoding.UTF8.GetBytes("person-centroid-v1|" + membership)));
+            System.Text.Encoding.UTF8.GetBytes("person-centroid-v2|" + membership)));
         return new(profiles, revision, modelVersion, preprocessingVersion);
     }
 
@@ -193,20 +220,21 @@ public static class VoiceMatcher
         float? without = null;
         if (first.Samples.Length > 1 && bestSample is not null)
         {
-            var remaining = first.Samples.Where(x => x.SampleId != bestSample.SampleId).Select(x => x.Embedding).ToArray();
+            var remaining = first.Samples.Where(x => x.SampleId != bestSample.SampleId).ToArray();
             // The remaining directions can cancel exactly. A diagnostic must never veto the actual decision.
-            try { without = Cosine(query, Centroid(remaining)); }
+            try { without = Cosine(query, ProfileCenter(remaining)); }
             catch (ArgumentException) { }
         }
+        var effectiveThreshold = Math.Min(1f, threshold + (second.HasValue ? 0 : SingleProfileThresholdIncrease));
         var evidence = new VoiceDecisionEvidence(library.Revision, library.Model, library.Preprocessing, first.Id,
             first.Score, rankings.Length > 1 ? rankings[1].Id : null, second,
-            threshold + (second.HasValue ? 0 : SingleProfileThresholdIncrease), margin, bestSample, without);
+            effectiveThreshold, margin, bestSample, without);
         VoiceMatchResult Result(Guid? person, string reason, Guid? candidate = null) =>
             new(person, first.Score, second, reason) { MicrophoneSelfScore = selfScore, AdvisoryPersonId = candidate, Evidence = evidence };
         var gap = second is { } runnerUp ? first.Score - runnerUp : float.PositiveInfinity;
         // Scores are single-precision. Allow the rounding error of a cosine subtraction at the boundary.
         const float precision = 0.0000001f;
-        if (first.Score >= threshold + (second.HasValue ? 0 : SingleProfileThresholdIncrease) && gap + precision >= margin)
+        if (first.Score >= effectiveThreshold && gap + precision >= margin)
             return Result(first.Id, advisory ? "本地声音相似度自动认定。" : "本地声音相似度建议，待人工确认。");
         if (!second.HasValue && first.Score >= threshold)
             return Result(null, "本地声音相似度候选。", first.Id);

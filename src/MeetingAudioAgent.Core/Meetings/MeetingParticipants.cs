@@ -42,7 +42,7 @@ public sealed record MeetingParticipants(IReadOnlyList<MeetingParticipant> Speak
                 pending.AddRange(group);
                 continue;
             }
-            speakers.Add(Make(reader.Value.Display(group.First().Line), null, MeetingParticipantKind.Anonymous, group));
+            speakers.Add(Make(reader.Value.DisplayParticipant(group.First().Line), null, MeetingParticipantKind.Anonymous, group));
         }
         if (pending.Count != 0)
             speakers.Add(Make("待确认的发言", null, MeetingParticipantKind.Pending, pending.OrderBy(entry => entry.Index)));

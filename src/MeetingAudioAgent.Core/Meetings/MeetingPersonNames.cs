@@ -38,6 +38,37 @@ internal sealed partial class MeetingPersonNames
         .OrderBy(person => person.Name, StringComparer.Ordinal).ThenBy(person => person.Id)
         .Select(person => new MeetingPersonName(person.Id, person.Name.Trim(), PersonAliases.ForProfile(person, selfPersonId))).ToArray();
 
+    // Select locally before persisting a job and again before transport (including old jobs).
+    // Never attach the rest of a profile's aliases just because a speaker is known.
+    internal static IReadOnlyList<MeetingPersonName>? ForRequest(MeetingTranscript source, IReadOnlyList<MeetingPersonName>? profiles)
+    {
+        if (profiles is not { Count: > 0 }) return profiles;
+        var visible = new HashSet<Guid>();
+        var evidence = new Dictionary<Guid, HashSet<string>>();
+        var resolver = new MeetingPersonNames(profiles);
+        foreach (var line in source.Lines.Where(line => line.RecognitionWarning is null && !string.IsNullOrWhiteSpace(line.Text)))
+        {
+            if (MinutesSpeakerLabels.IsConfirmed(line) && line.SpeakerIdentity is { } identity && TryPersonId(identity, out var id)
+                && resolver.roster.TryGetValue(id, out var speaker) && string.Equals(line.Speaker, speaker.Name, StringComparison.Ordinal))
+                visible.Add(id);
+            // With exclusions a name in the remaining text could refer to the excluded speaker.
+            // Do not supplement those meetings from the local directory.
+            if (source.SpeakerExclusionVersion is not null) continue;
+            foreach (var mention in resolver.Mentions(line.Text))
+            {
+                var key = mention.Person.PersonId;
+                visible.Add(key);
+                if (!evidence.TryGetValue(key, out var forms))
+                    evidence.Add(key, forms = new(StringComparer.OrdinalIgnoreCase));
+                forms.Add(Normalize(mention.Spoken));
+            }
+        }
+        return profiles.Where(person => visible.Contains(person.PersonId))
+            .Select(person => person with { Aliases = evidence.TryGetValue(person.PersonId, out var forms)
+                ? person.Aliases.Where(alias => forms.Contains(Normalize(alias)) && alias != person.Name).ToArray()
+                : [] }).ToArray();
+    }
+
     internal Presentation PresentText(string text) => Present(text, Mentions(text));
 
     internal Presentation PresentRole(string text, string? identity = null, string? evidenceSpelling = null)

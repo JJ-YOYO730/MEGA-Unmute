@@ -221,7 +221,7 @@ public sealed partial class AgentEngine
             var markerSuffix = settings.CompletionMarkerSuffix;
             var minimumDuration = settings.RecordingMinimumSeconds;
             var minimumSpeech = settings.RecordingSpeechMinimumSeconds;
-            var autoProcess = settings.AutoProcessNewRecordings;
+            var autoProcess = CanAutoTranscribe;
             var config = CurrentConfiguration();
             var inputScopes = isImported
                 ? [RecordingIntake.ScopeFor(settings, importedDirectory!, recursive)]
@@ -233,9 +233,10 @@ public sealed partial class AgentEngine
                 return (Scope: scope, Key: key, WasScanned: store.HasScanBaseline(key));
             }).ToArray();
             var (recordings, sourcesByPath) = store.ReadIntakeIndex();
+            var receipts = new CaptureArchiveReceipt(paths.DataRoot, output);
             var pendingManagedPaths = sourcesByPath.Where(group => group.Any(source =>
                     recordings[source.RecordingId].State is RecordingState.WaitingStable or RecordingState.WaitingConfirmation)
-                && File.Exists(group.Key + ".capture.json"))
+                && CaptureArchiveReceipt.HasEvidence(group.Key))
                 .Select(group => group.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
             progress?.Report(new(ScanPhase.Discovering, 0, 0));
             var files = intake.Discover(inputScopes, extensions, output, isImported, errors, pendingManagedPaths, progress, ct);
@@ -306,14 +307,14 @@ public sealed partial class AgentEngine
                     var sameVersionDuration = existing.Source is { } prior && SourceSnapshot.SameVersion(prior, version)
                         ? recording.DurationMs : null;
                     var hasCaptureReceipt = (isImported || pendingManagedPaths.Contains(file)) && version.Length > 0
-                        && File.Exists(file + ".capture.json");
+                        && (CaptureArchiveReceipt.HasEvidence(file) || isImported && CaptureArchiveReceipt.LooksLikeArchive(file));
                     SnapshotResult? sealedSnapshot = null;
                     ImportedCapture? restoredCapture = null;
                     SnapshotResult CreateSnapshot() => SourceSnapshot.Create(version, Path.Combine(paths.CacheDirectory, "snapshots"), ct);
                     if (candidate.State != RecordingState.Ready && !stableSnapshot && hasCaptureReceipt)
                     {
                         sealedSnapshot = CreateSnapshot();
-                        restoredCapture = CaptureArchiveReceipt.Read(sealedSnapshot);
+                        restoredCapture = receipts.Read(sealedSnapshot, ct);
                     }
                     if (candidate.State != RecordingState.Ready && !stableSnapshot && restoredCapture is null)
                     {
@@ -337,7 +338,7 @@ public sealed partial class AgentEngine
                         }
                         continue;
                     }
-                    if (hasCaptureReceipt && recording.Capture is null) restoredCapture ??= CaptureArchiveReceipt.Read(snapshot);
+                    if (hasCaptureReceipt && recording.Capture is null) restoredCapture ??= receipts.Read(snapshot, ct);
                     if (restoredCapture is not null && existing.Recording is null && !recordings.ContainsKey(restoredCapture.Id)
                         && !store.RemovedMeetingIds().Contains(restoredCapture.Id))
                         recording = recording with { Id = restoredCapture.Id };
@@ -425,7 +426,7 @@ public sealed partial class AgentEngine
             bool ScopeCurrent() => output == settings.OutputDirectory && policy == settings.CompletionPolicy
                 && stableSeconds == settings.StableSeconds && markerSuffix == settings.CompletionMarkerSuffix
                 && minimumDuration == settings.RecordingMinimumSeconds && minimumSpeech == settings.RecordingSpeechMinimumSeconds
-                && autoProcess == settings.AutoProcessNewRecordings && config == CurrentConfiguration()
+                && autoProcess == CanAutoTranscribe && config == CurrentConfiguration()
                 && extensions.SequenceEqual(settings.AudioExtensions, StringComparer.OrdinalIgnoreCase)
                 && (isImported || (inputDirectories.SequenceEqual(settings.InputDirectories, StringComparer.OrdinalIgnoreCase)
                     && inputScopes.All(scope => scope.Recursive == settings.IsRecursiveInputDirectory(scope.Directory))));

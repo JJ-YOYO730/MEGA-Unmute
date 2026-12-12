@@ -118,7 +118,8 @@ public sealed class MinutesGeneratorTests
     {
         var person = new PersonProfile(Guid.NewGuid(), "顾明轩", 0, null) { AliasText = "顾明轩\n明轩\n明宣" };
         var line = MinutesTemplateTests.Line("L001", "明宣下周提交合成清单。", 0, true);
-        var source = MinutesTemplateTests.Source([line]) with { PersonRoster = MeetingPersonNames.Roster([person], person.Id) };
+        var other = new PersonProfile(Guid.NewGuid(), "无关参会者", 0, null) { AliasText = "名单外别名" };
+        var source = MinutesTemplateTests.Source([line]) with { PersonRoster = MeetingPersonNames.Roster([person, other], person.Id) };
         var client = new FixtureClient
         {
             ConfigureFacts = (_, facts) => facts["tasks"] = new JsonArray(TaskFact("T1", "提交合成清单", "assigned", "L001", "顾明轩"))
@@ -128,7 +129,9 @@ public sealed class MinutesGeneratorTests
         var call = Assert.Single(client.Calls);
         var roster = Assert.Single(call.User["people"]!.AsArray())!;
         Assert.Equal("顾明轩", roster["name"]!.GetValue<string>());
-        Assert.Contains(roster["aliases"]!.AsArray(), alias => alias!.GetValue<string>() == "明宣");
+        Assert.Equal("明宣", Assert.Single(roster["aliases"]!.AsArray())!.GetValue<string>());
+        Assert.DoesNotContain(other.Name, call.User.ToString());
+        Assert.DoesNotContain("名单外别名", call.User.ToString());
         Assert.Equal(line.Text, call.User["lines"]![0]![5]!.GetValue<string>());
         var owner = Assert.Single(output.Auxiliary.ActionEvidence!);
         Assert.Equal("顾明轩", owner.Owner);

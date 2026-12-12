@@ -10,7 +10,7 @@ public sealed partial class MeetingMinutesCoordinator
         EnsureInitialized();
         var entries = new List<ProfileMinutes>();
         var excluded = engine.ExcludedMeetingIds();
-        foreach (var (meeting, brief) in repository.GetMeetingSummaryRows())
+        foreach (var (meeting, brief, _) in repository.GetMeetingSummaryRows())
         {
             ct.ThrowIfCancellationRequested();
             if (excluded.Contains(meeting.Id) || brief is null || brief.IsProvisional || brief.InputVersion != meeting.Source.InputVersion

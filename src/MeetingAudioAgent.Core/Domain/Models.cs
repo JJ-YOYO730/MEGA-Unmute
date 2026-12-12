@@ -50,6 +50,9 @@ public sealed record Chunk(Guid Id, Guid RecordingId, int Index, string ConfigVe
     public Guid? MicrophoneSelfPersonId { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<AudioNonSpeechRange>? NonSpeechRanges { get; init; }
+    [System.Text.Json.Serialization.JsonInclude]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    internal DingTalkLaneSilence? DingTalkLaneSilence { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public Guid? SourceRecordingId { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -66,6 +69,17 @@ public sealed record Chunk(Guid Id, Guid RecordingId, int Index, string ConfigVe
 public sealed record Attempt(Guid Id, Guid ChunkId, int Number, AttemptState State, DateTimeOffset StartedAt, DateTimeOffset? EndedAt = null, int? HttpStatus = null, string? RequestId = null, string? UsageJson = null, string? RawResponsePath = null, string? RawResponseHash = null, string? Error = null, string? ParserVersion = null, bool ResponseRedacted = false);
 public sealed record Utterance(Guid Id, Guid RecordingId, Guid ChunkId, int Index, string OriginalText, string? EditedText, string? RawSpeakerId, long? StartMs, long? EndMs, long? LocalStartMs, long? LocalEndMs, Guid? SuggestedPersonId = null, Guid? ManualPersonId = null, IdentitySource IdentitySource = IdentitySource.Unknown, bool IsLocked = false, string? TimingWarning = null, bool IsOverlapping = false, string? OriginalSentenceText = null, string? OriginalWordsJson = null)
 {
+    /// <summary>A meeting-scoped display name projected from DingTalk evidence, independent of person identity.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? DingTalkSpeakerName { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? MeetingPageSpeakerName { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? MeetingPageSpeakerSource { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool MeetingPageSpeakerReliable { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public MeetingNameConfidence MeetingPageConfidence { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public Contracts.VoiceDecisionEvidence? VoiceEvidence { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
@@ -152,6 +166,12 @@ public sealed record RecordingSummary(Guid Id, string Name, RecordingState State
     [System.Text.Json.Serialization.JsonIgnore]
     public bool CanConfigureMicrophoneFilter { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
+    public bool? SavedMicrophoneRequest { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool PreparationStarted { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasMicrophoneTrack { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
     public bool CanRecheckStereoEcho { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public bool CanToggleMicrophoneFilter { get; init; }
@@ -177,6 +197,8 @@ public sealed record ChunkSummary(Guid Id, int Index, ChunkState State, long Sta
 }
 public sealed record TranscriptDocument(RecordingSummary Recording, IReadOnlyList<ChunkSummary> Chunks, IReadOnlyList<Utterance> Utterances, IReadOnlyDictionary<Guid, string> PersonNames, IReadOnlyList<Attempt>? Attempts = null)
 {
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasMeetingPageAttribution { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public IReadOnlyDictionary<Guid, MicrophoneReviewState> MicrophoneReview { get; init; } = new Dictionary<Guid, MicrophoneReviewState>();
 

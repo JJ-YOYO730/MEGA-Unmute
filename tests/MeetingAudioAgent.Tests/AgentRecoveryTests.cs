@@ -465,7 +465,7 @@ public sealed class AgentRecoveryTests
         Assert.True(recording.Capture.Interrupted);
         Assert.Equal(5600, recording.DurationMs);
         Assert.Equal(new long?[] { 100, 4_700 }, (await h.Engine.GetTranscriptAsync(combined.Id)).Utterances.Select(line => line.StartMs));
-        Assert.Single(Directory.GetFiles(recording.Capture.ResultsDirectory, "转写稿.json", SearchOption.AllDirectories));
+        Assert.Single(Directory.GetFiles(recording.Capture.ResultsDirectory, "*_转写稿.md", SearchOption.AllDirectories));
         Assert.False(Directory.Exists(h.Settings.OutputDirectory));
         Assert.Equal(0, h.Asr.Count);
 
@@ -558,15 +558,20 @@ public sealed class AgentRecoveryTests
         await h.Engine.EnqueueAsync([recording.Id]);
 
         var output = h.Settings.OutputDirectory;
-        var extensions = new[] { ".txt", ".md", ".srt", ".json" };
-        // The JSON file is written before the other formats, so it only proves that the export has started.
-        await Until(() => Task.FromResult(Directory.Exists(output) && extensions.All(extension =>
-            Directory.EnumerateFiles(output, "转写稿" + extension, SearchOption.AllDirectories).Any())));
-        var textFile = Assert.Single(Directory.GetFiles(output, "转写稿.txt", SearchOption.AllDirectories));
+        await Until(() => Task.FromResult(Directory.Exists(output) &&
+            Directory.EnumerateFiles(output, "*_转写稿.md", SearchOption.AllDirectories).Any()));
+        var textFile = Assert.Single(Directory.GetFiles(output, "*", SearchOption.AllDirectories));
+        Assert.EndsWith("_转写稿.md", textFile);
 
         var utterance = Assert.Single((await h.Engine.GetTranscriptAsync(recording.Id)).Utterances);
         await h.Engine.UpdateTextAsync(utterance.Id, "updated locally");
         Assert.Contains("updated locally", File.ReadAllText(textFile));
+        foreach (var format in new[] { ExportFormat.Json, ExportFormat.Markdown, ExportFormat.Srt, ExportFormat.Txt })
+        {
+            var file = Path.Combine(h.Paths.DataRoot, $"edited.{format}");
+            await h.Engine.ExportAsync(recording.Id, format, file);
+            Assert.Contains("updated locally", File.ReadAllText(file));
+        }
         Assert.Equal(1, h.Asr.Count);
     }
     [Fact] public async Task Enabled_auto_processing_only_sends_new_files_after_initial_scan()
@@ -769,7 +774,7 @@ public sealed class AgentRecoveryTests
         Assert.Equal(line, Assert.Single(host.Store.GetUtterances(recording.Id)));
         Assert.Equal(RecordingState.Completed, host.Store.GetRecording(recording.Id).State);
         Assert.Equal(RecordingState.Completed, Assert.Single(await host.Engine.GetMeetingSourceSnapshotsAsync()).Recording.Recording.State);
-        Assert.Contains(Directory.EnumerateFiles(host.Settings.OutputDirectory, "*.txt", SearchOption.AllDirectories),
+        Assert.Contains(Directory.EnumerateFiles(host.Settings.OutputDirectory, "*_转写稿.md", SearchOption.AllDirectories),
             file => File.ReadAllText(file).Contains("saved edit"));
     }
 
@@ -831,7 +836,7 @@ public sealed class AgentRecoveryTests
             ParserVersion: AsrResponseParser.Version));
         await host.Engine.InitializeAsync(startScanner: false);
         Assert.Equal(RecordingState.Completed, host.Store.GetRecording(recording.Id).State);
-        Assert.Contains(Directory.EnumerateFiles(host.Settings.OutputDirectory, "*.txt", SearchOption.AllDirectories),
+        Assert.Contains(Directory.EnumerateFiles(host.Settings.OutputDirectory, "*_转写稿.md", SearchOption.AllDirectories),
             file => File.ReadAllText(file).Contains("previous speech"));
         Assert.Equal(0, host.Asr.Count);
     }

@@ -74,4 +74,37 @@ public static class SourceSnapshot
     }
 
     public static bool Verify(SourceVersion expected) { try { var current = CaptureVersion(expected.Path, true); return SameVersion(expected, current) && expected.Sha256 == current.Sha256; } catch (IOException) { return false; } catch (UnauthorizedAccessException) { return false; } }
+
+    [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle OpenForRename(string name, uint access, FileShare share, IntPtr security,
+        FileMode disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool SetFileInformationByHandle(SafeFileHandle handle, int infoClass, byte[] info, uint size);
+
+    // A path can be replaced between hashing it and File.Move. Pin the file through verification
+    // and rename the verified handle with replace=false. No cross-volume copy/delete fallback.
+    internal static void RenameVerified(SourceVersion expected, string destination, CancellationToken ct)
+    {
+        const uint readAndDelete = 0x80000000 | 0x00010000;
+        const uint openReparsePoint = 0x00200000;
+        using var handle = OpenForRename(expected.Path, readAndDelete, FileShare.Read, IntPtr.Zero, FileMode.Open,
+            openReparsePoint, IntPtr.Zero);
+        if (handle.IsInvalid) throw new IOException("无法独占原始录音，文件可能正在使用。", new System.ComponentModel.Win32Exception());
+        if (!GetFileInformationByHandle(handle, out var info) ||
+            ((FileAttributes)info.Attributes).HasFlag(FileAttributes.ReparsePoint) || info.Links != 1)
+            throw new IOException("无法确认原始录音的独立归属，文件已保留原位。");
+        using var input = new FileStream(handle, FileAccess.Read, 65536);
+        if (expected.Sha256 is null || !SameVersion(expected, FromHandle(expected.Path, input)) ||
+            !string.Equals(expected.Sha256, HashAndCopy(input, null, ct), StringComparison.OrdinalIgnoreCase))
+            throw new IOException("原始录音已被替换或修改，文件已保留原位。");
+        var name = System.Text.Encoding.Unicode.GetBytes(Path.GetFullPath(destination));
+        var lengthOffset = 2 * IntPtr.Size;
+        var rename = new byte[lengthOffset + sizeof(uint) + name.Length + 2];
+        BitConverter.TryWriteBytes(rename.AsSpan(lengthOffset), name.Length);
+        name.CopyTo(rename, lengthOffset + sizeof(uint));
+        ct.ThrowIfCancellationRequested();
+        const int fileRenameInfo = 3;
+        if (!SetFileInformationByHandle(handle, fileRenameInfo, rename, (uint)rename.Length))
+            throw new IOException("无法移动原始录音，请检查目标文件占用、权限或同名冲突。", new System.ComponentModel.Win32Exception());
+    }
 }
