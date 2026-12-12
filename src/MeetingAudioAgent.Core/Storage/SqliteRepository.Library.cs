@@ -258,6 +258,24 @@ public sealed partial class SqliteRepository
         }
     }
 
+    internal void RegisterArchiveCopy(Guid recordingId, SourceVersion original, SourceVersion copy)
+    {
+        lock (gate)
+        {
+            using var connection = Open();
+            using var transaction = connection.BeginTransaction();
+            var sources = ReadRecordingRows<SourceVersion>(connection, transaction, "sources", recordingId);
+            if (!copy.ArchivedCopy || copy.Sha256 is null || copy.Sha256 != original.Sha256 ||
+                !sources.Contains(original) || sources.Any(s => StringComparer.OrdinalIgnoreCase.Equals(s.Path, copy.Path)))
+                throw new IOException("录音来源已变更，未登记归档副本。");
+            LibraryWrite(connection, transaction,
+                "INSERT INTO sources(id,recording_id,path,payload) VALUES($id,$recording,$path,$payload)",
+                ("$id", copy.Id.ToString()), ("$recording", recordingId.ToString()),
+                ("$path", copy.Path), ("$payload", JsonSerializer.Serialize(copy)));
+            transaction.Commit();
+        }
+    }
+
     internal void UpdateSourcePath(Guid recordingId, SourceVersion expected, string destination)
     {
         lock (gate)

@@ -1,5 +1,4 @@
 using System.Text.Json;
-using System.Windows.Threading;
 
 namespace MeetingAudioAgent.App;
 
@@ -40,18 +39,6 @@ public partial class MainWindow
                     && options.LearnVoiceFromMeetingPage && options.MeetingPageSpeakerLabelsEnabled },
                 _ => throw new ArgumentException("未知录音设置。")
             });
-        }
-        else if (args.GetString() == "archive")
-        {
-            if (capture.Current.IsRecording || capture.Current.IsStarting) throw new InvalidOperationException("录音结束后可更改归档目录。");
-            await Dispatcher.Yield(DispatcherPriority.Background);
-            var picker = new Microsoft.Win32.OpenFolderDialog { Title = "选择录音归档文件夹", InitialDirectory = capture.Options.ArchiveRoot };
-            if (picker.ShowDialog(this) == true) await capture.UpdateOptionsAsync(options => options with { ArchiveRoot = picker.FolderName });
-        }
-        else if (args.GetString() == "open-archive")
-        {
-            if (!Directory.Exists(capture.Options.ArchiveRoot)) throw new IOException("归档文件夹暂不存在。");
-            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(capture.Options.ArchiveRoot) { UseShellExecute = true });
         }
         else if (args.GetString() == "status") Navigate(AppPage.Capture);
         RefreshRecordingSettings();

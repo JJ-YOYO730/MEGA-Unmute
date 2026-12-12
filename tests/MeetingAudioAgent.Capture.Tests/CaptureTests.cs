@@ -356,7 +356,8 @@ public sealed class CaptureTests : IDisposable
         var capture = Assert.Single(captures);
         Assert.Equal(ArchiveRoot, capture.ArchiveRoot);
         Assert.StartsWith(ArchiveRoot, capture.FilePath);
-        Assert.EndsWith("_原始录音.mp3", capture.FilePath);
+        Assert.Equal("原始录音.mp3", Path.GetFileName(capture.FilePath));
+        Assert.Equal(4, Path.GetRelativePath(ArchiveRoot, capture.FilePath).Split(Path.DirectorySeparatorChar).Length);
         Assert.False(capture.Interrupted);
         Assert.True(capture.Duration < TimeSpan.FromSeconds(10));
         Assert.All(endpoints.Opened, device => Assert.True(device.Stopped));
@@ -932,7 +933,7 @@ public sealed class CaptureTests : IDisposable
         var prior = archive.Prepare(ArchiveRoot, "同名会议", null, at, false);
         Assert.True(archive.DiscardUnopened(prior));
         var folder = new DirectoryInfo(Path.GetDirectoryName(prior.FinalPath)!);
-        var index = new { Root = ArchiveRoot, RecordingId = Guid.NewGuid(), Week = folder.Parent!.Name,
+        var index = new { Root = ArchiveRoot, RecordingId = Guid.NewGuid(), Week = Path.GetRelativePath(ArchiveRoot, folder.Parent!.FullName),
             Stem = folder.Name, FileName = "旧稿.md" };
         File.WriteAllText(Path.Combine(_root, "transcript-export-index.json"), JsonSerializer.Serialize(new[] { index }));
         var first = archive.Prepare(ArchiveRoot, "同名会议", null, at, false);

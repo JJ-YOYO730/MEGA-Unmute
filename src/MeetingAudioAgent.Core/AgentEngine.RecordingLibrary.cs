@@ -25,6 +25,7 @@ public sealed partial class AgentEngine
         if (meetingsForLibrary == coordinator) meetingsForLibrary = null;
     }
 
+    internal bool IsCombinedPart(Guid id) => store.FindRecording(id)?.CombinedRecordingId.HasValue == true;
     internal IReadOnlySet<Guid> ExcludedMeetingIds() => store.GetRecordingExclusions().Keys.ToHashSet();
     internal IReadOnlySet<Guid> RecordedMeetingIds() => store.GetRecordingIds();
     internal IReadOnlySet<Guid> DeletedMeetingIds() => store.RemovedMeetingIds();
@@ -271,7 +272,7 @@ public sealed partial class AgentEngine
     }
 
     private static bool IsManagedSource(Recording recording, SourceVersion source) =>
-        !source.ImportedContentAlias && (source.CapturedByUnmute || recording.Capture is not null && source.Id == recording.Id);
+        !source.ImportedContentAlias && (source.ArchivedCopy || source.CapturedByUnmute || recording.Capture is not null && source.Id == recording.Id);
 
     private void RecycleRecordingSources(RecordingExclusion entry, IReadOnlySet<string> protectedSources)
     {
@@ -364,7 +365,7 @@ public sealed partial class AgentEngine
         }
         var current = CheckRestoredSource(source);
         return current with { Id = source.Id, ImportedContentAlias = source.ImportedContentAlias,
-            CapturedByUnmute = source.CapturedByUnmute };
+            CapturedByUnmute = source.CapturedByUnmute, ArchivedCopy = source.ArchivedCopy };
     }
 
     private static SourceVersion CheckRestoredSource(SourceVersion source)

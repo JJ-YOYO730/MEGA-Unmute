@@ -18,6 +18,9 @@ public sealed class CaptureStabilityTests : IDisposable
         var capture = new CapturePreferences(paths, settings);
         var options = capture.Load();
         Assert.True(options.AutoRecordMeetings);
+        Assert.True(settings.ArchiveImportedAudio);
+        settings.OutputDirectory = Path.Combine(_root, "..", "new-archive");
+        Assert.Equal(settings.OutputDirectory, capture.Load().ArchiveRoot);
         Assert.True(settings.AutoProcessNewRecordings);
         Assert.True(settings.AutoGenerateMinutes);
         Assert.False(options.MeetingPageSpeakerLabelsEnabled);
@@ -29,6 +32,7 @@ public sealed class CaptureStabilityTests : IDisposable
         service.Save(settings);
         capture.Save(options with { AutoRecordMeetings = false });
         Assert.False(capture.Load().AutoRecordMeetings);
+        Assert.Equal(settings.OutputDirectory, capture.Load().ArchiveRoot);
         Assert.False(service.Load().AutoProcessNewRecordings);
         Assert.False(service.Load().AutoGenerateMinutes);
     }

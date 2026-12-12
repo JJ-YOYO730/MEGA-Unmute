@@ -18,6 +18,7 @@ internal sealed class CaptureArchiveReceipt(string stateRoot, string defaultOutp
     public static bool HasEvidence(string path) => File.Exists(path + ".capture.json") || PortableCaptureTag.HasMarker(path);
 
     public static bool LooksLikeArchive(string path) =>
+        Path.GetFileName(path).Equals("原始录音.mp3", StringComparison.OrdinalIgnoreCase) ||
         Path.GetFileName(path).EndsWith("_原始录音.mp3", StringComparison.OrdinalIgnoreCase) ||
         Path.GetFileNameWithoutExtension(path).Contains("_capture_", StringComparison.OrdinalIgnoreCase);
 
@@ -82,6 +83,13 @@ internal sealed class CaptureArchiveReceipt(string stateRoot, string defaultOutp
             var legacy = directory;
             while (legacy is not null && legacy.Name != "原始录音") legacy = legacy.Parent;
             if (legacy?.Parent is { } archive) root = archive.FullName;
+        }
+        else if (stem == "原始录音" && directory?.Parent is { Parent: { Parent: { } archiveRoot } week } calendar &&
+            UnifiedArchiveLayout.TrySplitDay(calendar.Name, out var date) && week.Name == UnifiedArchiveLayout.WeekBucket(date))
+        {
+            root = archiveRoot.FullName;
+            if (string.IsNullOrWhiteSpace(title) && directory.Name.IndexOf(' ') is > 0 and var space)
+                title = directory.Name[(space + 1)..];
         }
         else if (stem.EndsWith("_原始录音", StringComparison.Ordinal) && stem.Length > 16 &&
             DateOnly.TryParseExact(stem[..10], "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,

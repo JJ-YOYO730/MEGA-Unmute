@@ -71,7 +71,7 @@ public sealed class SpeakerExclusionTests : IDisposable
             Assert.True(snapshot.HasSpeakerExclusions);
             Assert.Equal(await engine.GetSpeakerExclusionVersionAsync(recording.Id), snapshot.SpeakerExclusionVersion);
             Assert.Equal(keep.Id, Assert.Single(snapshot.Utterances).Id);
-            var rendered = Assert.Single(Directory.EnumerateFiles(settings.OutputDirectory, "*_转写稿.md", SearchOption.AllDirectories));
+            var rendered = Assert.Single(Directory.EnumerateFiles(settings.OutputDirectory, "原始转写稿.md", SearchOption.AllDirectories));
             Assert.Contains("retained decision", await File.ReadAllTextAsync(rendered));
             Assert.DoesNotContain("excluded turn", await File.ReadAllTextAsync(rendered));
             Assert.Equal(3, reopened.GetUtterances(recording.Id).Count);
@@ -264,7 +264,7 @@ public sealed class SpeakerExclusionTests : IDisposable
         Assert.Contains(transcript.Speakers, speaker => speaker.IsExcluded && speaker.Name == "片段 2 · 说话人 speaker:0");
         Assert.Contains(transcript.Speakers, speaker => speaker.IsExcluded && speaker.Name == removed.Name && speaker.UtteranceCount == 2);
         Assert.Equal("retained scope", Assert.Single(Assert.Single(store.GetRecordingTranscriptSnapshots(), snapshot => snapshot.Recording.Id == combined.Id).Utterances).DisplayText);
-        var rendered = await File.ReadAllTextAsync(Assert.Single(Directory.EnumerateFiles(settings.OutputDirectory, "*_转写稿.md", SearchOption.AllDirectories)));
+        var rendered = await File.ReadAllTextAsync(Assert.Single(Directory.EnumerateFiles(settings.OutputDirectory, "原始转写稿.md", SearchOption.AllDirectories)));
         Assert.Contains("retained scope", rendered);
         Assert.DoesNotContain("removed", rendered);
 

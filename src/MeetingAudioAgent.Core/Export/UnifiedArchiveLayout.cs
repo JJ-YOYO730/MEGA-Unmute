@@ -55,15 +55,54 @@ public static class UnifiedArchiveLayout
     public static string WeekBucket(DateTimeOffset? localStart) =>
         localStart is { } start ? WeekBucket(DateOnly.FromDateTime(start.DateTime)) : UnknownDate;
 
+    // The existing index field "Week" is a relative bucket. Older entries have a single
+    // component. Only accept a second component if it exactly matches a generated calendar path.
+    private const string Weekdays = "日一二三四五六";
+    public static string DayBucket(DateOnly? day) =>
+        day is { } date ? Path.Combine(WeekBucket(day),
+            FormattableString.Invariant($"{date:yyyy-MM-dd} 星期{Weekdays[(int)date.DayOfWeek]}")) : UnknownDate;
+
+    public static string DayBucket(DateTimeOffset? localStart) =>
+        DayBucket(localStart is { } start ? DateOnly.FromDateTime(start.DateTime) : (DateOnly?)null);
+
+    internal static bool IsDayBucket(string? bucket)
+    {
+        if (string.IsNullOrEmpty(bucket)) return false;
+        return TrySplitDay(Path.GetFileName(bucket), out var day) && bucket == DayBucket(day);
+    }
+
+    internal static bool TrySplitDay(string? directory, out DateOnly day)
+    {
+        day = default;
+        if (directory is not { Length: 14 } || !DateOnly.TryParseExact(directory.AsSpan(0, 10), "yyyy-MM-dd",
+            CultureInfo.InvariantCulture, DateTimeStyles.None, out day)) return false;
+        return directory == Path.GetFileName(DayBucket(day));
+    }
+
+    internal static void DeleteEmptyBucket(string root, string bucket)
+    {
+        var folder = Path.Combine(root, bucket);
+        DeleteIfEmpty(folder);
+        if (IsDayBucket(bucket)) DeleteIfEmpty(Path.GetDirectoryName(folder)!);
+    }
+
+    internal static void DeleteIfEmpty(string folder)
+    {
+        try
+        {
+            if (Directory.Exists(folder) && StringComparer.OrdinalIgnoreCase.Equals(Path.GetFullPath(folder),
+                Intake.PathPolicy.Normalize(folder))) Directory.Delete(folder, recursive: false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
     public static string FolderStem(DateOnly? day, TimeOnly? startTime, string? title)
     {
         var safeTitle = CleanTitle(title);
-        if (day is not { } known)
-            return $"{UnknownDate} {safeTitle}";
-
+        if (day is null) return $"{UnknownDate} {safeTitle}";
         return startTime is { } time
-            ? FormattableString.Invariant($"{known:yyyy-MM-dd} {time:HH-mm} {safeTitle}")
-            : FormattableString.Invariant($"{known:yyyy-MM-dd} {safeTitle}");
+            ? FormattableString.Invariant($"{time:HH-mm} {safeTitle}")
+            : $"时间未知 {safeTitle}";
     }
 
     public static string FolderStem(DateTimeOffset? localStart, string? title) =>
@@ -85,21 +124,14 @@ public static class UnifiedArchiveLayout
     public static string RawAudioFileName(DateOnly? day, string? title, string extension, int? segmentIndex = null)
     {
         var ext = string.IsNullOrWhiteSpace(extension) ? ".mp3" : extension.StartsWith('.') ? extension : "." + extension;
-        var prefix = FilePrefix(day, title);
         return segmentIndex is { } index
-            ? FormattableString.Invariant($"{prefix}_原始录音-{index:00}{ext}")
-            : $"{prefix}_原始录音{ext}";
+            ? FormattableString.Invariant($"原始录音-{index:00}{ext}")
+            : $"原始录音{ext}";
     }
 
     public static string RawAudioFileName(DateTimeOffset? localStart, string? title, string extension, int? segmentIndex = null) =>
         RawAudioFileName(localStart is { } start ? DateOnly.FromDateTime(start.DateTime) : null, title, extension, segmentIndex);
 
-    public static string TranscriptFileName(DateOnly? day, string? title) =>
-        $"{FilePrefix(day, title)}_转写稿.md";
-
-    public static string TranscriptFileName(DateTimeOffset? localStart, string? title) =>
-        $"{FilePrefix(localStart, title)}_转写稿.md";
-
-    public static string MinutesFileName(DateOnly? day, string? title) =>
-        $"{FilePrefix(day, title)}_会议纪要.html";
+    public const string TranscriptName = "原始转写稿.md";
+    public const string MinutesName = "会议纪要.html";
 }

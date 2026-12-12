@@ -79,7 +79,7 @@ public sealed class MinutesArchiveTests : IDisposable
         Assert.Equal(oldWeek, entry.GetProperty("Requested").GetProperty("Week").GetString());
         Assert.Equal(oldStem, entry.GetProperty("Requested").GetProperty("Stem").GetString());
         var current = saved.RootElement[1];
-        Assert.Equal(newStem, current.GetProperty("Current").GetProperty("Location").GetProperty("Stem").GetString());
+        Assert.Equal(hasTime ? "11-21 会议" : "时间未知 会议", current.GetProperty("Current").GetProperty("Location").GetProperty("Stem").GetString());
         Assert.Equal(Published(Week, newStem, "会议"), archive.ResolveTargetPath(ArchiveRoot, version.MeetingId));
     }
 
@@ -442,6 +442,9 @@ public sealed class MinutesArchiveTests : IDisposable
         Assert.Equal(Path.GetDirectoryName(html), Target());
         archive.Retire(first.MeetingId);
         Directory.Delete(Path.GetDirectoryName(html)!);
+        var day = Path.Combine(ArchiveRoot, Week, "2026-11-17 星期二");
+        Assert.Equal(day, Target());
+        Directory.Delete(day);
         Assert.Equal(Path.Combine(ArchiveRoot, Week), Target());
         Directory.Delete(Path.Combine(ArchiveRoot, Week));
         Assert.Equal(ArchiveRoot, Target());
@@ -474,8 +477,12 @@ public sealed class MinutesArchiveTests : IDisposable
 
     private string Published(string week, string folder, string title)
     {
-        var prefix = week == "日期未知" ? "" : folder[..10] + "_";
-        return Path.Combine(ArchiveRoot, week, folder, $"{prefix}{title}_会议纪要.html");
+        if (week == "日期未知") return Path.Combine(ArchiveRoot, week, folder, "会议纪要.html");
+        var stamp = folder[..10];
+        var day = stamp switch { "2026-11-17" => "星期二", "2027-01-01" => "星期五", _ => throw new ArgumentException(stamp) };
+        var name = folder[11..];
+        if (name.Length < 6 || name[2] != '-' || name[5] != ' ') name = "时间未知 " + name;
+        return Path.Combine(ArchiveRoot, week, stamp + " " + day, name, "会议纪要.html");
     }
 
     private void AssertPublished(string week, string folder, string title, MinutesVersion version)

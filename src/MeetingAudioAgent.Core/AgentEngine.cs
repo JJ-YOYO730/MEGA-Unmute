@@ -872,6 +872,9 @@ public sealed partial class AgentEngine : IAsyncDisposable
             var document = await ReadTranscriptAsync(recording, ct).ConfigureAwait(false);
             var split = document.Chunks.Any(chunk => chunk.Channel != AudioChannel.Mixed);
             var filtered = document.Speakers.Any(s => s.IsExcluded) || document.AllUtterances.Count > document.Utterances.Count;
+            // A combined meeting owns the public archive. Still reconcile exclusions on
+            // pre-existing part exports, but never recreate ordinary part folders on refresh.
+            if (recording.CombinedRecordingId.HasValue && !filtered) return;
             var archive = new TranscriptExportArchive(paths.DataRoot);
             var indexes = document.Chunks.ToDictionary(c => c.Id, c => c.Index);
             var responses = ResponseFiles((document.Attempts ?? []).Select(a => (indexes[a.ChunkId], a)));
@@ -912,7 +915,7 @@ public sealed partial class AgentEngine : IAsyncDisposable
             if (useCaptureExportRoot && filtered && reconcileEarlierCopies &&
                 archive.CheckEarlierCopies(recordingId, outputRoot, responses) is { } earlier) Warn(earlier);
             if (!useCaptureExportRoot || !StringComparer.OrdinalIgnoreCase.Equals(Path.GetDirectoryName(targetFolder),
-                Path.Combine(PathPolicy.Normalize(outputRoot), UnifiedArchiveLayout.WeekBucket(localStart)))) return;
+                Path.Combine(PathPolicy.Normalize(outputRoot), UnifiedArchiveLayout.DayBucket(localStart is { } at ? DateOnly.FromDateTime(at.DateTime) : dateOnly)))) return;
             try { RelocateOwnedRawAudio(recording, outputRoot, targetFolder, localStart, title, ct); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException)
             { Warn("转写稿已保存，原始录音归档需核对。" + ex.Message); }

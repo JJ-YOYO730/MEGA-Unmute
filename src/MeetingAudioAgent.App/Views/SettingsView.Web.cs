@@ -16,7 +16,7 @@ public partial class SettingsView
 {
     private static readonly string[] ServiceFields =
     [
-        "InputDirectories", "OutputDirectory", "RecordingMinimumSeconds", "RecordingSpeechMinimumSeconds",
+        "InputDirectories", "OutputDirectory", "ArchiveImportedAudio", "RecordingMinimumSeconds", "RecordingSpeechMinimumSeconds",
         "Recursive", "Extensions", "CompletionPolicy", "StableSeconds", "MarkerSuffix", "KeepOnlySelf",
         "ApiBaseUrl", "ApiKey", "AutoProcess", "Workspace", "AsrModel", "Concurrency", "TimeoutSeconds", "RateRetries",
         "TextApiBaseUrl", "TextApiModel", "TextApiKey", "AutoGenerateMinutes", "TextConcurrency", "MeetingsTimeZone",

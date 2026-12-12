@@ -8,6 +8,22 @@ namespace MeetingAudioAgent.Tests;
 
 public sealed class UnifiedArchiveLayoutTests : IDisposable
 {
+    [Fact]
+    public void Daily_paths_are_calendar_checked_across_years_and_reject_untrusted_index_segments()
+    {
+        const string week = "2026-12-28至2027-01-03";
+        var friday = Path.Combine(week, "2027-01-01 星期五");
+        Assert.Equal(friday, UnifiedArchiveLayout.DayBucket(new DateOnly(2027, 1, 1)));
+        Assert.True(UnifiedArchiveLayout.IsDayBucket(friday));
+        Assert.True(UnifiedArchiveLayout.IsDayBucket(Path.Combine(week, "2027-01-03 星期日")));
+        Assert.False(UnifiedArchiveLayout.IsDayBucket(Path.Combine(week, "2027-01-04 星期一")));
+        Assert.False(UnifiedArchiveLayout.IsDayBucket(Path.Combine(week, "2027-01-03 星期四")));
+        Assert.False(UnifiedArchiveLayout.IsDayBucket(Path.Combine(week, "..", "2027-01-01 星期五")));
+        Assert.False(UnifiedArchiveLayout.IsDayBucket(Path.Combine(week, "2027-02-30 星期日")));
+        Assert.False(UnifiedArchiveLayout.IsDayBucket(friday + " "));
+        Assert.False(UnifiedArchiveLayout.IsDayBucket(null));
+    }
+
     private readonly DirectoryInfo root = Directory.CreateTempSubdirectory("unified-archive-");
     private string DataRoot => Path.Combine(root.FullName, "app-data");
     private string ArchiveRoot => Path.Combine(root.FullName, "Unmute");
@@ -19,11 +35,11 @@ public sealed class UnifiedArchiveLayoutTests : IDisposable
         var time = new TimeOnly(10, 29);
         Assert.EndsWith(Path.DirectorySeparatorChar + "Unmute", UnifiedArchiveLayout.DefaultRootPath);
         Assert.Equal("2026-12-07至2026-12-13", UnifiedArchiveLayout.WeekBucket(day));
-        Assert.Equal("2026-12-10 10-29 示例项目／季度评审", UnifiedArchiveLayout.FolderStem(day, time, "示例项目/季度评审"));
-        Assert.Equal("2026-12-10_示例项目／季度评审_原始录音.mp3", UnifiedArchiveLayout.RawAudioFileName(day, "示例项目/季度评审", ".mp3"));
-        Assert.Equal("2026-12-10_示例项目／季度评审_原始录音-02.mp3", UnifiedArchiveLayout.RawAudioFileName(day, "示例项目/季度评审", ".mp3", 2));
-        Assert.Equal("2026-12-10_示例项目／季度评审_转写稿.md", UnifiedArchiveLayout.TranscriptFileName(day, "示例项目/季度评审"));
-        Assert.Equal("2026-12-10_示例项目／季度评审_会议纪要.html", UnifiedArchiveLayout.MinutesFileName(day, "示例项目/季度评审"));
+        Assert.Equal("10-29 示例项目／季度评审", UnifiedArchiveLayout.FolderStem(day, time, "示例项目/季度评审"));
+        Assert.Equal("原始录音.mp3", UnifiedArchiveLayout.RawAudioFileName(day, "示例项目/季度评审", ".mp3"));
+        Assert.Equal("原始录音-02.mp3", UnifiedArchiveLayout.RawAudioFileName(day, "示例项目/季度评审", ".mp3", 2));
+        Assert.Equal("原始转写稿.md", UnifiedArchiveLayout.TranscriptName);
+        Assert.Equal("会议纪要.html", UnifiedArchiveLayout.MinutesName);
         Assert.True(UnifiedArchiveLayout.IsIgnoredDirectoryName("_旧归档待清理"));
         Assert.True(UnifiedArchiveLayout.IsIgnoredDirectoryName("_backup"));
         Assert.False(UnifiedArchiveLayout.IsIgnoredDirectoryName("2026-12-07至2026-12-13"));
@@ -53,7 +69,7 @@ public sealed class UnifiedArchiveLayoutTests : IDisposable
         var folder = tArchive.Write(ArchiveRoot, id, localStart, title, doc,
             new Dictionary<string, string> { ["chunk-00000-attempt-001.json"] = rawResponse }, omitResponses: false);
 
-        var expectedFolder = Path.Combine(ArchiveRoot, "2026-12-07至2026-12-13", "2026-12-10 10-29 " + title);
+        var expectedFolder = Path.Combine(ArchiveRoot, "2026-12-07至2026-12-13", "2026-12-10 星期四", "10-29 " + title);
         Assert.Equal(expectedFolder, folder);
 
         var mArchive = new MinutesArchive(DataRoot);
@@ -64,8 +80,8 @@ public sealed class UnifiedArchiveLayoutTests : IDisposable
         var files = Directory.GetFiles(expectedFolder).Select(p => Path.GetFileName(p)!).Order().ToArray();
         Assert.Equal(new[]
         {
-            $"2026-12-10_{title}_会议纪要.html",
-            $"2026-12-10_{title}_转写稿.md"
+            "会议纪要.html",
+            "原始转写稿.md"
         }, files);
         Assert.Empty(Directory.GetDirectories(expectedFolder));
         Assert.False(Directory.Exists(Path.Combine(ArchiveRoot, "原始转写")));
@@ -77,13 +93,13 @@ public sealed class UnifiedArchiveLayoutTests : IDisposable
             new Dictionary<string, string>(), omitResponses: false);
         mArchive.Save(ArchiveRoot, new DateOnly(2026, 12, 10), newTitle, version, new TimeOnly(10, 29), 360_000);
 
-        var expectedNewFolder = Path.Combine(ArchiveRoot, "2026-12-07至2026-12-13", "2026-12-10 10-29 " + newTitle);
+        var expectedNewFolder = Path.Combine(ArchiveRoot, "2026-12-07至2026-12-13", "2026-12-10 星期四", "10-29 " + newTitle);
         Assert.Equal(expectedNewFolder, newFolder);
         Assert.False(Directory.Exists(expectedFolder));
         Assert.Equal(new[]
         {
-            $"2026-12-10_{newTitle}_会议纪要.html",
-            $"2026-12-10_{newTitle}_转写稿.md"
+            "会议纪要.html",
+            "原始转写稿.md"
         }, Directory.GetFiles(expectedNewFolder).Select(p => Path.GetFileName(p)!).Order().ToArray());
     }
 

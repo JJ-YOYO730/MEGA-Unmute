@@ -60,16 +60,17 @@ internal sealed partial class TranscriptExportArchive(string dataRoot)
             var entries = ReadIndex();
             var previous = entries.Find(e => !e.Legacy && e.RecordingId == recordingId && Paths.Equals(e.Root, root));
             var day = localStart is { } start ? DateOnly.FromDateTime(start.DateTime) : dateOnly;
-            var week = UnifiedArchiveLayout.WeekBucket(day);
+            var week = UnifiedArchiveLayout.DayBucket(day);
             var requested = UnifiedArchiveLayout.FolderStem(day,
                 localStart is { } clock ? TimeOnly.FromDateTime(clock.DateTime) : null, title);
-            var name = UnifiedArchiveLayout.TranscriptFileName(day, title);
+            var name = UnifiedArchiveLayout.TranscriptName;
             var folders = new MeetingArchiveFolders(dataRoot, root, recordingId, ownedRaw);
             var bucket = Path.Combine(root, week);
-            if (!IsContainer(bucket))
+            if (!IsContainer(bucket) || UnifiedArchiveLayout.IsDayBucket(week) && !IsContainer(Path.GetDirectoryName(bucket)!))
             {
                 // A blocked destination must not leave the only accessible copy unredacted.
-                if (previous is null || !folders.CanUse(previous.Week, previous.Stem)) RequireContainer(bucket);
+                if (previous is null || !folders.CanUse(previous.Week, previous.Stem))
+                    throw new IOException("转写归档目录已被文件或链接占用。");
                 if (previous is null) throw new IOException("转写稿目标目录不可用。");
                 week = previous.Week;
                 requested = previous.SuggestedStem ?? previous.Stem;
@@ -169,7 +170,7 @@ internal sealed partial class TranscriptExportArchive(string dataRoot)
             File.Delete(path);
         }
         DeleteEmpty(Path.GetDirectoryName(path)!);
-        DeleteEmpty(Path.Combine(root, old.Week));
+        UnifiedArchiveLayout.DeleteEmptyBucket(root, old.Week);
         return true;
     }
 
@@ -226,7 +227,7 @@ internal sealed partial class TranscriptExportArchive(string dataRoot)
     }
 
     internal static (string Week, string Stem) GetSuggestedLocation(DateTimeOffset? localStart, string title) =>
-        (UnifiedArchiveLayout.WeekBucket(localStart), UnifiedArchiveLayout.FolderStem(localStart, title));
+        (UnifiedArchiveLayout.DayBucket(localStart), UnifiedArchiveLayout.FolderStem(localStart, title));
 
     private List<Entry> ReadIndex()
     {
@@ -237,12 +238,12 @@ internal sealed partial class TranscriptExportArchive(string dataRoot)
             var entries = JsonSerializer.Deserialize<List<Entry>>(File.ReadAllText(IndexPath));
             if (entries is null || entries.Any(entry => entry is null || string.IsNullOrWhiteSpace(entry.Root)
                 || !Path.IsPathFullyQualified(entry.Root) || !Paths.Equals(entry.Root, Path.GetFullPath(entry.Root))
-                || entry.RecordingId == Guid.Empty || !IsSafeComponent(entry.Week) || !IsSafeComponent(entry.Stem)
+                || entry.RecordingId == Guid.Empty || !IsSafeBucket(entry.Week) || !IsSafeComponent(entry.Stem)
                 || !IsSafeComponent(entry.EffectiveFileName) || !entry.EffectiveFileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase)
                 || entry.SuggestedStem is not null && !IsSafeComponent(entry.SuggestedStem)
-                || entry.PendingMove is { } move && (!IsSafeComponent(move.Week) || !IsSafeComponent(move.Stem) || !IsSafeComponent(move.SuggestedStem))
-                || entry.Preserved?.Any(p => p is null || !IsSafeComponent(p.Week) || !IsSafeComponent(p.Stem)) == true
-                || (entry.Retired ?? []).Concat(entry.Edited ?? []).Any(t => t is null || !IsSafeComponent(t.Week) ||
+                || entry.PendingMove is { } move && (!IsSafeBucket(move.Week) || !IsSafeComponent(move.Stem) || !IsSafeComponent(move.SuggestedStem))
+                || entry.Preserved?.Any(p => p is null || !IsSafeBucket(p.Week) || !IsSafeComponent(p.Stem)) == true
+                || (entry.Retired ?? []).Concat(entry.Edited ?? []).Any(t => t is null || !IsSafeBucket(t.Week) ||
                     !IsSafeComponent(t.Stem) || !IsSafeComponent(t.FileName) || !t.FileName.EndsWith(".md", StringComparison.OrdinalIgnoreCase))))
                 throw new IOException("转写导出索引内容无效。");
             foreach (var entry in entries.Where(e => !e.Legacy && e.PendingMove is not null).ToArray())
@@ -264,6 +265,8 @@ internal sealed partial class TranscriptExportArchive(string dataRoot)
         if (!Paths.Equals(Path.GetFullPath(path), PathPolicy.Normalize(path)))
             throw new IOException("归档路径包含链接，文件已保留。");
     }
+
+    private static bool IsSafeBucket(string? value) => IsSafeComponent(value) || UnifiedArchiveLayout.IsDayBucket(value);
 
     private static bool IsSafeComponent(string? value) => !string.IsNullOrWhiteSpace(value) && value is not ("." or "..")
         && value == value.Trim().Trim(' ', '.') && !value.Any(character => char.IsControl(character) || InvalidCharacters.Contains(character));

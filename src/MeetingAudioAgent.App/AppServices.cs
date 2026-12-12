@@ -89,7 +89,8 @@ public sealed class AppServices : IAsyncDisposable
                     {
                         DingTalkSpeakerSamples = recording.DingTalkSpeakerSamples
                     }, ct)) == RecordingVisibility.Library; },
-                Path.Combine(paths.DataRoot, "capture"), allowLegacyCaptureMigration);
+                Path.Combine(paths.DataRoot, "capture"), allowLegacyCaptureMigration)
+                { ArchiveLocation = () => Settings.OutputDirectory };
         }
     }
     private void ApplySpeakerOptions(RecordingCaptureOptions options)

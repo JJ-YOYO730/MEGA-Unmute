@@ -516,7 +516,7 @@ public sealed partial class MeetingMinutesCoordinator : IAsyncDisposable
                 if (minutesArchive.Retire(meeting.Id, rememberEdits: true) is { } kept)
                     warning = $"已保留手工修改的纪要，可能含已排除的发言。请核对 {kept}";
             }
-            else if (!version.IsPartial)
+            else if (!version.IsPartial && !engine.IsCombinedPart(meeting.Id))
             {
                 var presented = PresentVersion(meeting, version).Version;
                 var title = ArchiveTitle(meeting, key.Title);

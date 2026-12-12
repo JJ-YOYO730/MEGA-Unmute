@@ -465,7 +465,7 @@ public sealed class AgentRecoveryTests
         Assert.True(recording.Capture.Interrupted);
         Assert.Equal(5600, recording.DurationMs);
         Assert.Equal(new long?[] { 100, 4_700 }, (await h.Engine.GetTranscriptAsync(combined.Id)).Utterances.Select(line => line.StartMs));
-        Assert.Single(Directory.GetFiles(recording.Capture.ResultsDirectory, "*_转写稿.md", SearchOption.AllDirectories));
+        Assert.Single(Directory.GetFiles(recording.Capture.ResultsDirectory, "原始转写稿.md", SearchOption.AllDirectories));
         Assert.False(Directory.Exists(h.Settings.OutputDirectory));
         Assert.Equal(0, h.Asr.Count);
 
@@ -559,9 +559,9 @@ public sealed class AgentRecoveryTests
 
         var output = h.Settings.OutputDirectory;
         await Until(() => Task.FromResult(Directory.Exists(output) &&
-            Directory.EnumerateFiles(output, "*_转写稿.md", SearchOption.AllDirectories).Any()));
+            Directory.EnumerateFiles(output, "原始转写稿.md", SearchOption.AllDirectories).Any()));
         var textFile = Assert.Single(Directory.GetFiles(output, "*", SearchOption.AllDirectories));
-        Assert.EndsWith("_转写稿.md", textFile);
+        Assert.EndsWith("原始转写稿.md", textFile);
 
         var utterance = Assert.Single((await h.Engine.GetTranscriptAsync(recording.Id)).Utterances);
         await h.Engine.UpdateTextAsync(utterance.Id, "updated locally");
@@ -774,7 +774,7 @@ public sealed class AgentRecoveryTests
         Assert.Equal(line, Assert.Single(host.Store.GetUtterances(recording.Id)));
         Assert.Equal(RecordingState.Completed, host.Store.GetRecording(recording.Id).State);
         Assert.Equal(RecordingState.Completed, Assert.Single(await host.Engine.GetMeetingSourceSnapshotsAsync()).Recording.Recording.State);
-        Assert.Contains(Directory.EnumerateFiles(host.Settings.OutputDirectory, "*_转写稿.md", SearchOption.AllDirectories),
+        Assert.Contains(Directory.EnumerateFiles(host.Settings.OutputDirectory, "原始转写稿.md", SearchOption.AllDirectories),
             file => File.ReadAllText(file).Contains("saved edit"));
     }
 
@@ -836,7 +836,7 @@ public sealed class AgentRecoveryTests
             ParserVersion: AsrResponseParser.Version));
         await host.Engine.InitializeAsync(startScanner: false);
         Assert.Equal(RecordingState.Completed, host.Store.GetRecording(recording.Id).State);
-        Assert.Contains(Directory.EnumerateFiles(host.Settings.OutputDirectory, "*_转写稿.md", SearchOption.AllDirectories),
+        Assert.Contains(Directory.EnumerateFiles(host.Settings.OutputDirectory, "原始转写稿.md", SearchOption.AllDirectories),
             file => File.ReadAllText(file).Contains("previous speech"));
         Assert.Equal(0, host.Asr.Count);
     }

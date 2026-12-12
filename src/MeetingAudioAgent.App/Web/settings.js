@@ -28,7 +28,9 @@
   const groups = [
     ['recording', '录音', card('录音与导出位置',
       inputFolders +
-      tools(text('OutputDirectory', '默认导出文件夹', 'spellcheck="false" title="完整纪要按周和会议分目录保存。默认位置下，内置录音随录音归档。"'), 'output-folder', '选择…', button('open-archive', '打开归档'))) +
+      tools(text('OutputDirectory', '会议归档文件夹', 'spellcheck="false" title="新录音、原始转写稿和 HTML 纪要按周、日期、会议归档。"'), 'output-folder', '选择…', button('open-archive', '打开归档')) +
+      '<p class="muted">按周 → 日期 → 会议保存录音、转写稿和 HTML 纪要。更改位置后，已有的内置录音保留在原位置。</p>' +
+      toggle('ArchiveImportedAudio', '保留导入录音的归档副本', false, '归档转写稿时复制一份原音，外部源文件保留在原处。关闭后不再新增副本。')) +
       '<section class="capture-settings"><h2 title="更改立即生效并保存。">录音设备</h2>' +
       toggle('autoRecordMeetings', '自动录制会议', true) +
       '<label class="settings-field">麦克风<select data-capture="microphoneDeviceId" aria-label="录音麦克风"></select></label>' +
@@ -39,8 +41,7 @@
       toggle('writeMeetingPageVoices', '允许写入人物档案和声纹库', true, '核对模拟结果后再开启。仅对之后的学习生效，首次只建候选，另一场验证通过后启用。') +
       '<p class="muted" role="status" id="learningMode"></p>' +
       toggle('muted', '关闭当前录音的麦克风', true) +
-      '<h3>归档文件夹</h3><p id="captureArchive" class="selectable"></p>' +
-      '<div class="settings-buttons"><button class="btn plain" data-capture-action="archive">选择文件夹…</button><button class="btn text" data-capture-action="open-archive">打开归档</button><button class="btn text" data-capture-action="status">录音状态与恢复…</button></div><p id="captureUnavailable" hidden>当前录音不可用</p></section>' +
+      '<div class="settings-buttons"><button class="btn text" data-capture-action="status">录音状态与恢复…</button></div><p id="captureUnavailable" hidden>当前录音不可用</p></section>' +
       card('录音过滤', pair(text('RecordingMinimumSeconds', '最短录音（秒）', 'inputmode="decimal" title="填写 0 可关闭录音时长过滤。"'),
         text('RecordingSpeechMinimumSeconds', '最短有效人声（秒）', 'inputmode="decimal" title="填写 0 可关闭人声时长过滤。"'))) +
       advanced(toggle('Recursive', '扫描子目录', false, '「文档」、用户主文件夹和磁盘根目录默认只扫描当前层。可在导入时选择扫描子目录。') +
@@ -359,9 +360,8 @@
     $('#learningMode').textContent = !learning ? '开启自动标注和声纹学习后，可以先模拟判断。'
       : write.checked ? '正在本机学习。首次仅建候选，另一场验证后启用。'
       : '仅模拟，不写入声纹库。请在「人物 → 声纹学习记录」核对本次启动后的结果。';
-    $('#captureArchive').textContent = state.options?.archiveRoot ?? '';
     $('#captureUnavailable').hidden = state.available;
-    $$('[data-capture-action]').forEach(b => b.disabled = captureBusy || !state.available || state.saving || (b.dataset.captureAction === 'archive' && state.recording));
+    $$('[data-capture-action]').forEach(b => b.disabled = captureBusy || !state.available || state.saving);
   });
   async function captureCall(method, args) {
     if (captureBusy) return;

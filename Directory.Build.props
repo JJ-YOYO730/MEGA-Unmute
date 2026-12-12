@@ -4,7 +4,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
-    <Version>0.31.21.2</Version>
+    <Version>0.31.21.3</Version>
     <Deterministic>true</Deterministic>
   </PropertyGroup>
 </Project>

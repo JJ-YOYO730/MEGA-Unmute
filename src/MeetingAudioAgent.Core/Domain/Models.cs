@@ -6,6 +6,8 @@ public sealed record SourceVersion(Guid Id, string Path, long Length, DateTimeOf
     public bool ImportedContentAlias { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public bool CapturedByUnmute { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ArchivedCopy { get; init; }
 }
 public sealed record ProcessingConfig(string ApiBaseUrl, string Workspace, string Model, string PreprocessingVersion, int ChunkSeconds = 240)
 {

@@ -96,7 +96,18 @@ public sealed class RecordingCaptureController : IAsyncDisposable
     }
 
     public CaptureStatus Current => Volatile.Read(ref _status);
-    public RecordingCaptureOptions Options => Volatile.Read(ref _options);
+    // Consult the saved settings when starting a new session. A recording in progress
+    // keeps its journal path even if the user changes the archive location.
+    internal Func<string>? ArchiveLocation { get; init; }
+    public RecordingCaptureOptions Options
+    {
+        get
+        {
+            var options = Volatile.Read(ref _options);
+            return ArchiveLocation?.Invoke() is { Length: > 0 } root && root != options.ArchiveRoot
+                ? options with { ArchiveRoot = root } : options;
+        }
+    }
     public IReadOnlyList<CaptureMicrophone> Microphones => Volatile.Read(ref _microphones);
     public event EventHandler? Changed;
 
@@ -199,7 +210,7 @@ public sealed class RecordingCaptureController : IAsyncDisposable
         try
         {
             if (!_initialized || _closing) return;
-            await ApplyOptionsLockedAsync(change(_options).Normalize(), persist: true).ConfigureAwait(false);
+            await ApplyOptionsLockedAsync(change(Options).Normalize(), persist: true).ConfigureAwait(false);
         }
         finally { _operations.Release(); }
     }
@@ -433,7 +444,7 @@ public sealed class RecordingCaptureController : IAsyncDisposable
                 ? automatic ? meeting?.ProcessName + " 会议" : "手动录音"
                 : meeting.WindowTitle;
             Publish(Current with { IsStarting = true, IsSaving = true, CanStart = false, Message = "正在启动录音。", Issue = null, IsRecoveryIssue = false });
-            var entry = prepared = await Task.Run(() => _archive.Prepare(_options.ArchiveRoot, title!, meeting?.ProcessName, startedAt, automatic)).ConfigureAwait(false);
+            var entry = prepared = await Task.Run(() => _archive.Prepare(Options.ArchiveRoot, title!, meeting?.ProcessName, startedAt, automatic)).ConfigureAwait(false);
             var worker = new WasapiCaptureRecording(entry, _options, meeting?.OutputDeviceId, _platform.Endpoints, clock, start);
             var active = _active = new(entry, worker, reservation, meeting, start);
             reservation = null;

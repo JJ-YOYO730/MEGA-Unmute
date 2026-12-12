@@ -27,8 +27,8 @@ public sealed partial class MeetingMinutesCoordinatorTests
 
         await h.Engine.RefreshExportsAsync(id);
 
-        var folder = Path.Combine(h.Settings.OutputDirectory, "2026-11-23至2026-11-29", "2026-11-23 00-03 架构接口评审");
-        Assert.Equal(Path.Combine(folder, "2026-11-23_架构接口评审_转写稿.md"), TranscriptFile(h));
+        var folder = Path.Combine(h.Settings.OutputDirectory, "2026-11-23至2026-11-29", "2026-11-23 星期一", "00-03 架构接口评审");
+        Assert.Equal(Path.Combine(folder, "原始转写稿.md"), TranscriptFile(h));
         Assert.Equal(".md", Path.GetExtension(Assert.Single(Directory.GetFiles(folder))));
         Assert.Single(Directory.GetDirectories(h.Settings.OutputDirectory));
     }
@@ -40,8 +40,8 @@ public sealed partial class MeetingMinutesCoordinatorTests
         var first = h.Seed(RecordingState.Completed, name: "20261117_103400_Meeting_腾讯会议.mp3");
         var second = h.Seed(RecordingState.Completed, name: "20261117_103425_Meeting_腾讯会议.mp3");
         var time = new DateTimeOffset(2026, 11, 17, 10, 34, 0, TimeSpan.FromHours(8));
-        var week = Path.Combine(h.Settings.OutputDirectory, "2026-11-16至2026-11-22");
-        var unrelated = Path.Combine(week, "2026-11-17 10-34 接口评审");
+        var week = Path.Combine(h.Settings.OutputDirectory, "2026-11-16至2026-11-22", "2026-11-17 星期二");
+        var unrelated = Path.Combine(week, "10-34 接口评审");
         // The metadata changes schedule an export, so the unrelated folder must already own this name.
         Directory.CreateDirectory(unrelated);
         var note = Path.Combine(unrelated, "手工文件.txt");
@@ -52,15 +52,15 @@ public sealed partial class MeetingMinutesCoordinatorTests
         await h.Minutes.SetMeetingMetadataAsync(second, "接口评审", time.AddSeconds(25), null);
         await h.Engine.RefreshExportsAsync(first);
         await h.Engine.RefreshExportsAsync(second);
-        var originalPaths = Directory.GetFiles(week, "*_转写稿.md", SearchOption.AllDirectories).Order(StringComparer.Ordinal).ToArray();
+        var originalPaths = Directory.GetFiles(week, "原始转写稿.md", SearchOption.AllDirectories).Order(StringComparer.Ordinal).ToArray();
         Assert.Equal(2, originalPaths.Length);
         await h.Minutes.SetMeetingMetadataAsync(first, "改过会议标题", time, null);
         await h.Engine.RefreshExportsAsync(first);
 
-        var updated = Directory.GetFiles(week, "*_转写稿.md", SearchOption.AllDirectories);
+        var updated = Directory.GetFiles(week, "原始转写稿.md", SearchOption.AllDirectories);
         Assert.Equal(2, updated.Length);
         Assert.Single(originalPaths.Intersect(updated));
-        Assert.Contains(Path.Combine(week, "2026-11-17 10-34 改过会议标题", "2026-11-17_改过会议标题_转写稿.md"), updated);
+        Assert.Contains(Path.Combine(week, "10-34 改过会议标题", "原始转写稿.md"), updated);
         Assert.Equal(new[] { note }, Directory.GetFiles(unrelated));
         Assert.Equal("保留", await File.ReadAllTextAsync(note));
         Assert.Equal(3, Directory.GetDirectories(week).Length);
@@ -85,7 +85,7 @@ public sealed partial class MeetingMinutesCoordinatorTests
         Assert.Equal(id, document.RootElement.GetProperty("Recording").GetProperty("Id").GetGuid());
         Assert.False(File.Exists(Path.Combine(folder, "转写稿.txt")));
         var current = TranscriptFile(h);
-        Assert.EndsWith("2026-11-17_腾讯会议_转写稿.md", current);
+        Assert.EndsWith("原始转写稿.md", current);
         Assert.NotEqual(folder, Path.GetDirectoryName(current));
         var index = JsonNode.Parse(File.ReadAllText(Path.Combine(h.Paths.DataRoot, "transcript-export-index.json")))!.AsArray();
         Assert.Equal(id, index.Single()!["RecordingId"]!.GetValue<Guid>());
@@ -110,8 +110,8 @@ public sealed partial class MeetingMinutesCoordinatorTests
 
         await h.Engine.RefreshExportsAsync(id);
 
-        var expected = Path.Combine(capture.ResultsDirectory, "2026-11-16至2026-11-22", "2026-11-17 10-34 飞书会议", "2026-11-17_飞书会议_转写稿.md");
-        Assert.Equal(expected, Assert.Single(Directory.GetFiles(capture.ResultsDirectory, "*_转写稿.md", SearchOption.AllDirectories)));
+        var expected = Path.Combine(capture.ResultsDirectory, "2026-11-16至2026-11-22", "2026-11-17 星期二", "10-34 飞书会议", "原始转写稿.md");
+        Assert.Equal(expected, Assert.Single(Directory.GetFiles(capture.ResultsDirectory, "原始转写稿.md", SearchOption.AllDirectories)));
         Assert.False(Directory.Exists(defaultRoot) && Directory.EnumerateFiles(defaultRoot, "*.md", SearchOption.AllDirectories).Any());
     }
 
@@ -299,7 +299,7 @@ public sealed partial class MeetingMinutesCoordinatorTests
         var version = await StoreLegacyMinutes(h, id, savedTitle, "接口配置评审");
         await h.Engine.RefreshExportsAsync(id);
         var exportRoot = h.Store.GetRecording(id).Capture!.ResultsDirectory;
-        var originalExport = Assert.Single(Directory.GetFiles(exportRoot, "*_转写稿.md", SearchOption.AllDirectories));
+        var originalExport = Assert.Single(Directory.GetFiles(exportRoot, "原始转写稿.md", SearchOption.AllDirectories));
         await h.Restart();
 
         var detail = await h.Minutes.GetMeetingAsync(id);
@@ -308,8 +308,8 @@ public sealed partial class MeetingMinutesCoordinatorTests
         Assert.Equal(version.Id, detail.CurrentVersion!.Id);
         Assert.False(detail.Meeting.HasExplicitTitle);
         Assert.Null(MeetingTitles.GenericLabel("企业微信-接口配置评审"));
-        var newFolder = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(originalExport)!)!, "2026-11-20 14-01 接口配置评审");
-        await Until(() => Task.FromResult(File.Exists(Path.Combine(newFolder, "2026-11-20_接口配置评审_转写稿.md")) && !File.Exists(originalExport)));
+        var newFolder = Path.Combine(Path.GetDirectoryName(Path.GetDirectoryName(originalExport)!)!, "14-01 接口配置评审");
+        await Until(() => Task.FromResult(File.Exists(Path.Combine(newFolder, "原始转写稿.md")) && !File.Exists(originalExport)));
 
         await h.Minutes.UndoTitleBackfillAsync(id);
         var restored = (await h.Minutes.GetMeetingAsync(id)).Meeting;
@@ -516,7 +516,7 @@ public sealed partial class MeetingMinutesCoordinatorTests
         await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveTargetPath is not null);
         var detail = await h.Minutes.GetMeetingAsync(id);
         var html = detail.Meeting.ArchiveTargetPath!;
-        Assert.EndsWith("_会议纪要.html", html);
+        Assert.EndsWith("会议纪要.html", html);
         var preview = await h.Minutes.WriteBrowserPreviewAsync(detail.CurrentVersion!);
         var unrelated = Path.Combine(Path.GetDirectoryName(preview)!, Guid.NewGuid().ToString("N") + ".html");
         File.WriteAllText(unrelated, "保留其他会议");
@@ -1149,24 +1149,24 @@ public sealed partial class MeetingMinutesCoordinatorTests
         await h.Minutes.QueueMeetingAsync(id);
         await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveDirectory is not null);
 
-        var root = h.Settings.OutputDirectory;
-        var original = Path.Combine(root, "2026-11-23至2026-11-29", "2026-11-23 00-15 座舱方案评审", "2026-11-23_座舱方案评审_会议纪要.html");
+        var root = capture.ResultsDirectory;
+        var original = Path.Combine(root, "2026-11-23至2026-11-29", "2026-11-23 星期一", "00-15 座舱方案评审", "会议纪要.html");
         var detail = await h.Minutes.GetMeetingAsync(id);
         Assert.Equal(root, detail.Meeting.ArchiveDirectory);
         Assert.True(File.Exists(original));
-        Assert.Equal(Path.GetFileNameWithoutExtension(original), h.Minutes.GetMinutesExportFileStem(detail, detail.CurrentVersion!));
-        Assert.False(Directory.Exists(capture.ResultsDirectory) &&
-            Directory.EnumerateFiles(capture.ResultsDirectory, "*.html", SearchOption.AllDirectories).Any());
+        Assert.Equal("2026-11-23_座舱方案评审_会议纪要", h.Minutes.GetMinutesExportFileStem(detail, detail.CurrentVersion!));
+        Assert.False(Directory.Exists(h.Settings.OutputDirectory) &&
+            Directory.EnumerateFiles(h.Settings.OutputDirectory, "*.html", SearchOption.AllDirectories).Any());
 
         await h.Minutes.DisposeAsync();
         await h.Start(archiveMinutes: true);
         var movedStart = start.AddDays(-7).AddHours(1);
         await h.Minutes.SetMeetingMetadataAsync(id, "座舱接口评审", movedStart, movedStart.AddMinutes(60));
 
-        var moved = Path.Combine(root, "2026-11-16至2026-11-22", "2026-11-16 01-15 座舱接口评审", "2026-11-16_座舱接口评审_会议纪要.html");
+        var moved = Path.Combine(root, "2026-11-16至2026-11-22", "2026-11-16 星期一", "01-15 座舱接口评审", "会议纪要.html");
         Assert.False(File.Exists(original));
         Assert.True(File.Exists(moved));
-        Assert.Single(Directory.GetFiles(root, "*_会议纪要.html", SearchOption.AllDirectories));
+        Assert.Single(Directory.GetFiles(root, "会议纪要.html", SearchOption.AllDirectories));
         Assert.Equal(1, h.Generator.MeetingRequests);
     }
 
@@ -1187,9 +1187,11 @@ public sealed partial class MeetingMinutesCoordinatorTests
         var detail = await h.Minutes.GetMeetingAsync(id);
 
         var stem = (stamp == "日期未知" ? "" : "2026-11-26_") + "接口评审_会议纪要";
-        var folder = Path.Combine(h.Settings.OutputDirectory, week, stamp + " 接口评审");
+        var folder = stamp == "日期未知" ? Path.Combine(h.Settings.OutputDirectory, week, "日期未知 接口评审")
+            : Path.Combine(h.Settings.OutputDirectory, week, "2026-11-26 星期四",
+                (stamp.Length == 10 ? "时间未知" : "00-00") + " 接口评审");
         Assert.Equal(stem, h.Minutes.GetMinutesExportFileStem(detail, detail.CurrentVersion!));
-        Assert.Equal(Path.Combine(folder, stem + ".html"), detail.Meeting.ArchiveTargetPath);
+        Assert.Equal(Path.Combine(folder, "会议纪要.html"), detail.Meeting.ArchiveTargetPath);
         await h.Engine.RefreshExportsAsync(id);
         Assert.Equal(folder, Path.GetDirectoryName(TranscriptFile(h)));
     }
@@ -1206,7 +1208,7 @@ public sealed partial class MeetingMinutesCoordinatorTests
         await h.Minutes.QueueMeetingAsync(id);
         await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveTargetPath is not null);
         var before = (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveTargetPath!;
-        Assert.Equal("2026-11-26_接口评审_会议纪要.html", Path.GetFileName(before));
+        Assert.Equal("会议纪要.html", Path.GetFileName(before));
 
         await h.Minutes.SetMeetingMetadataAsync(id, "接口评审", start, start.AddMinutes(26).AddSeconds(44));
         var detail = await h.Minutes.GetMeetingAsync(id);
@@ -1220,7 +1222,7 @@ public sealed partial class MeetingMinutesCoordinatorTests
         // Duration becomes visible on the source scan before the archive finishes reconciliation.
         await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Meeting is { DurationMs: 45_000, ArchiveTargetPath: not null });
         Assert.Equal(before, (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveTargetPath);
-        Assert.Single(Directory.GetFiles(h.Settings.OutputDirectory, "*_会议纪要.html", SearchOption.AllDirectories));
+        Assert.Single(Directory.GetFiles(h.Settings.OutputDirectory, "会议纪要.html", SearchOption.AllDirectories));
         Assert.Equal(1, h.Generator.MeetingRequests);
     }
 
@@ -1254,7 +1256,7 @@ public sealed partial class MeetingMinutesCoordinatorTests
         await h.Start(archiveMinutes: true);
         await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveTargetPath is not null);
         var migrated = await h.Minutes.GetMeetingAsync(id);
-        var newHtml = Path.Combine(h.Settings.OutputDirectory, week, "2026-11-26 11-21 芯片选型", "2026-11-26_芯片选型_会议纪要.html");
+        var newHtml = Path.Combine(h.Settings.OutputDirectory, week, "2026-11-26 星期四", "11-21 芯片选型", "会议纪要.html");
         Assert.Equal(newHtml, migrated.Meeting.ArchiveTargetPath);
         Assert.Equal(version.Id, migrated.CurrentVersion!.Id);
         Assert.Equal(htmlBytes, await File.ReadAllBytesAsync(newHtml));
@@ -1397,7 +1399,7 @@ public sealed partial class MeetingMinutesCoordinatorTests
         {
             try
             {
-                foreach (var file in Directory.EnumerateFiles(h.Settings.OutputDirectory, "*_会议纪要.html", SearchOption.AllDirectories))
+                foreach (var file in Directory.EnumerateFiles(h.Settings.OutputDirectory, "会议纪要.html", SearchOption.AllDirectories))
                 {
                     using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
                     using var reader = new StreamReader(stream);

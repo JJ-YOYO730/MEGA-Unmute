@@ -160,7 +160,7 @@ internal sealed partial class MinutesArchive(string dataRoot)
             if (File.Exists(oldPath)) edited.Add(old.Location);
             DeleteEmpty(Path.GetDirectoryName(oldPath)!);
             if (!FileNames.Equals(old.Location.Week, location.Week))
-                DeleteEmpty(Path.Combine(root, old.Location.Week));
+                UnifiedArchiveLayout.DeleteEmptyBucket(root, old.Location.Week);
         }
         WriteEntry(entries, pending, pending with { Current = target with { Before = default }, Retired = [], Edited = edited.Distinct().ToArray() });
         return root;
@@ -212,8 +212,10 @@ internal sealed partial class MinutesArchive(string dataRoot)
             return Path.ChangeExtension(html, ".txt");
         var folder = Path.GetDirectoryName(html);
         if (folder is not null && Directory.Exists(folder) && IsPlainPath(folder)) return folder;
-        if (folder is not null && Path.GetDirectoryName(folder) is { } bucket && Directory.Exists(bucket) &&
-            IsPlainPath(bucket) && PathPolicy.IsWithin(bucket, directory)) return bucket;
+        for (var bucket = folder is null ? null : Path.GetDirectoryName(folder);
+             bucket is not null && !FileNames.Equals(bucket, directory) && PathPolicy.IsWithin(bucket, directory);
+             bucket = Path.GetDirectoryName(bucket))
+            if (Directory.Exists(bucket) && IsPlainPath(bucket)) return bucket;
         return directory;
     }
 
@@ -256,7 +258,7 @@ internal sealed partial class MinutesArchive(string dataRoot)
                         edited.Add(target.Location);
                     }
                     DeleteEmpty(Path.GetDirectoryName(htmlPath)!);
-                    DeleteEmpty(Path.Combine(entry.Root, target.Location.Week));
+                    UnifiedArchiveLayout.DeleteEmptyBucket(entry.Root, target.Location.Week);
                 }
                 if (!rememberEdits) continue;
                 if (edited.Count > 0)
@@ -304,15 +306,15 @@ internal sealed partial class MinutesArchive(string dataRoot)
         $"{UnifiedArchiveLayout.FilePrefix(meetingDay, title)}_会议纪要";
 
     private static ArchiveLocation RequestedLocation(DateOnly? meetingDay, TimeOnly? startTime, string title) =>
-        new(UnifiedArchiveLayout.WeekBucket(meetingDay),
+        new(UnifiedArchiveLayout.DayBucket(meetingDay),
             UnifiedArchiveLayout.FolderStem(meetingDay, startTime, title),
-            UnifiedArchiveLayout.MinutesFileName(meetingDay, title));
+            UnifiedArchiveLayout.MinutesName);
 
     private ArchiveLocation SelectLocation(List<ArchiveEntry> entries, string root, ArchiveLocation requested,
         ArchiveDigests content, ArchiveEntry? previous, Guid meetingId, IEnumerable<string>? ownedRaw)
     {
         var weekDir = Path.Combine(root, requested.Week);
-        if (!IsPlainPath(weekDir) || File.Exists(weekDir))
+        if (!IsPlainPath(weekDir) || File.Exists(weekDir) || File.Exists(Path.GetDirectoryName(weekDir)))
             throw new IOException("会议纪要归档目录已被文件或链接占用。");
         var folders = new MeetingArchiveFolders(dataRoot, root, meetingId, ownedRaw);
         foreach (var stem in folders.Candidates(requested.Week, requested.Stem))
@@ -390,7 +392,7 @@ internal sealed partial class MinutesArchive(string dataRoot)
     }
 
     private static bool IsSafeLocation(ArchiveLocation? location) => location is not null
-        && IsSafeComponent(location.Week) && IsSafeComponent(location.Stem)
+        && (IsSafeComponent(location.Week) || UnifiedArchiveLayout.IsDayBucket(location.Week)) && IsSafeComponent(location.Stem)
         && (location.FileName is null || IsSafeComponent(location.FileName) && location.FileName.EndsWith(".html", StringComparison.OrdinalIgnoreCase));
 
     private static bool IsSafeComponent(string? segment) => !string.IsNullOrWhiteSpace(segment) && segment is not ("." or "..")

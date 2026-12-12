@@ -182,7 +182,7 @@ public sealed class AudioSpeechProcessingTests : IDisposable
         Assert.Equal(MicrophoneReviewState.Hidden, document.MicrophoneReview[microphoneEcho.Id]);
         Assert.Equal(selfVerified ? 1 : 2, document.MicrophoneReview.Values.Count(state => state == MicrophoneReviewState.Unconfirmed));
         await engine.RefreshExportsAsync(recording.Id);
-        var markdown = Assert.Single(Directory.GetFiles(settings.OutputDirectory, "*_转写稿.md", SearchOption.AllDirectories));
+        var markdown = Assert.Single(Directory.GetFiles(settings.OutputDirectory, "原始转写稿.md", SearchOption.AllDirectories));
         Assert.All(document.Utterances, line => Assert.Contains(line.DisplayText, File.ReadAllText(markdown)));
         var manual = Path.Combine(root, "share.json");
         await engine.ExportAsync(recording.Id, ExportFormat.Json, manual);
@@ -329,7 +329,7 @@ public sealed class AudioSpeechProcessingTests : IDisposable
         Assert.True(finished.MicrophoneFilterApplied);
         Assert.Contains(finished.Utterances, line => line.OriginalSentenceText?.Contains("PRIVATE_NEARBY_WORDS", StringComparison.Ordinal) == true);
         var files = Directory.GetFiles(capture.ResultsDirectory, "*", SearchOption.AllDirectories);
-        Assert.EndsWith("_转写稿.md", Assert.Single(files));
+        Assert.EndsWith("原始转写稿.md", Assert.Single(files));
         var exported = new List<string>(files);
         foreach (var format in new[] { ExportFormat.Json, ExportFormat.Txt, ExportFormat.Srt })
         {

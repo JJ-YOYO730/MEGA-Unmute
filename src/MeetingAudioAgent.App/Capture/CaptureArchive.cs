@@ -24,10 +24,11 @@ internal sealed record CaptureJournalEntry(
         {
             if (!string.IsNullOrWhiteSpace(TargetPath)) return TargetPath;
             var local = StartedAt.ToLocalTime();
-            var week = UnifiedArchiveLayout.WeekBucket(local);
-            var folder = UnifiedArchiveLayout.FolderStem(local, Title);
-            var fileName = UnifiedArchiveLayout.RawAudioFileName(local, Title, ".mp3");
-            return Path.Combine(ArchiveRoot, week, folder, fileName);
+            // Journals without an explicit TargetPath predate the day folders.
+            var day = DateOnly.FromDateTime(local.DateTime);
+            var folder = FormattableString.Invariant($"{local:yyyy-MM-dd HH-mm} {UnifiedArchiveLayout.CleanTitle(Title)}");
+            return Path.Combine(ArchiveRoot, UnifiedArchiveLayout.WeekBucket(day), folder,
+                UnifiedArchiveLayout.FilePrefix(day, Title) + "_原始录音.mp3");
         }
     }
     internal string PartialPath => FinalPath + ".partial";
@@ -49,12 +50,12 @@ internal sealed class CaptureArchive(string stateDirectory)
         if (!Path.IsPathFullyQualified(root)) throw new IOException("请选择一个有效的录音归档文件夹。");
         var fullRoot = PathPolicy.Normalize(root);
         var local = startedAt.ToLocalTime();
-        var week = UnifiedArchiveLayout.WeekBucket(local);
+        var week = UnifiedArchiveLayout.DayBucket(local);
         var baseFolder = UnifiedArchiveLayout.FolderStem(local, title);
         var fileName = UnifiedArchiveLayout.RawAudioFileName(local, title, ".mp3");
         var bucket = Path.Combine(fullRoot, week);
-        if (!StringComparer.OrdinalIgnoreCase.Equals(PathPolicy.Normalize(bucket), bucket) || File.Exists(bucket))
-            throw new IOException("录音周目录不可用，请检查归档目录。");
+        if (!StringComparer.OrdinalIgnoreCase.Equals(PathPolicy.Normalize(bucket), bucket) || File.Exists(bucket) || File.Exists(Path.GetDirectoryName(bucket)))
+            throw new IOException("录音日期目录不可用，请检查归档目录。");
         var id = Guid.NewGuid();
         lock (MeetingArchiveFolders.Gate)
         {
@@ -93,7 +94,20 @@ internal sealed class CaptureArchive(string stateDirectory)
     {
         if (File.Exists(entry.PartialPath) || File.Exists(entry.FinalPath) || File.Exists(entry.RepairedPath))
             return false;
-        try { File.Delete(JournalPath(entry.Id)); return true; }
+        try
+        {
+            File.Delete(JournalPath(entry.Id));
+            if (Path.GetDirectoryName(entry.FinalPath) is { } folder && Path.GetDirectoryName(folder) is { } parent)
+            {
+                var bucket = Path.GetRelativePath(entry.ArchiveRoot, parent);
+                if (UnifiedArchiveLayout.IsDayBucket(bucket))
+                {
+                    UnifiedArchiveLayout.DeleteIfEmpty(folder);
+                    UnifiedArchiveLayout.DeleteEmptyBucket(entry.ArchiveRoot, bucket);
+                }
+            }
+            return true;
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
     }
 

@@ -51,6 +51,7 @@ public sealed partial class AgentEngine
                         throw new IOException("找不到校验一致的原始录音。");
                     store.UpdateSourcePath(move.Owner, source, move.Destination);
                     File.Delete(path);
+                    PruneMeetingFolder(source.Path, move.Root);
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SqliteException or JsonException or ArgumentException)
                 { Changed(null, "原始录音归档待核对，已保留恢复记录。" + ex.Message); }
@@ -74,13 +75,8 @@ public sealed partial class AgentEngine
         }
     }
 
-    // Preserve an explicitly separate minutes output root. With the default destination all three
-    // artifacts of a captured meeting can stay together. Preview instances stay isolated.
-    internal string MinutesOutputRoot(CaptureMetadata? capture) =>
-        useCaptureExportRoot && !string.IsNullOrWhiteSpace(capture?.ResultsDirectory) &&
-        (string.IsNullOrWhiteSpace(settings.OutputDirectory) ||
-         StringComparer.OrdinalIgnoreCase.Equals(Path.TrimEndingDirectorySeparator(settings.OutputDirectory),
-             UnifiedArchiveLayout.DefaultRootPath)) ? capture.ResultsDirectory : settings.OutputDirectory;
+    // A recording keeps its original root. New recordings use the same setting as imports.
+    internal string MinutesOutputRoot(CaptureMetadata? capture) => TranscriptOutputRoot(capture);
 
     internal IEnumerable<string> ManagedArchivePaths(Guid id, string outputRoot)
     {
@@ -92,17 +88,32 @@ public sealed partial class AgentEngine
     private void RelocateOwnedRawAudio(Recording recording, string outputRoot, string targetFolder,
         DateTimeOffset? localStart, string title, CancellationToken ct)
     {
-        if (recording.Capture is null && recording.SegmentRecordingIds is null or { Count: 0 }) return;
+        if (recording.AudioRetiredAtUtc.HasValue || recording.CombinedRecordingId.HasValue) return;
         ReconcileAudioMoves(ct);
         var root = PathPolicy.Normalize(outputRoot);
-        var owned = ManagedAudioSources(recording, root).ToArray();
-        for (var i = 0; i < owned.Length; i++)
+        var owned = ManagedAudioSources(recording, root).ToLookup(item => item.Owner, item => item.Source);
+        var parts = recording.SegmentRecordingIds is { Count: > 0 } segments ? segments : new[] { recording.Id };
+        for (var i = 0; i < parts.Count; i++)
         {
-            var (owner, source) = owned[i];
-            var name = UnifiedArchiveLayout.RawAudioFileName(localStart, title, Path.GetExtension(source.Path),
-                owned.Length > 1 ? i + 1 : null);
+            var owner = parts[i];
+            var part = owner == recording.Id ? recording : store.GetRecording(owner);
+            if (part.AudioRetiredAtUtc.HasValue) continue;
+            int? number = parts.Count > 1 ? i + 1 : null;
+            var source = owned[owner].FirstOrDefault();
+            if (source is null)
+            {
+                if (settings.ArchiveImportedAudio && part.Capture is null && part.ContentHash is not null)
+                    CopyImportedAudio(part, root, targetFolder, number, ct);
+                continue;
+            }
+            var name = UnifiedArchiveLayout.RawAudioFileName(localStart, title, Path.GetExtension(source.Path), number);
             var destination = Path.Combine(targetFolder, name);
-            if (StringComparer.OrdinalIgnoreCase.Equals(source.Path, destination)) continue;
+            if (StringComparer.OrdinalIgnoreCase.Equals(source.Path, destination))
+            {
+                if (!File.Exists(destination))
+                    throw new IOException("原始录音文件缺失，请核对保存位置。");
+                continue;
+            }
             if (!SafeAudioPath(destination, root) || File.Exists(destination) || Directory.Exists(destination))
                 throw new IOException("目标已有同名文件或超出归档目录，原始录音已保留原位。");
             var journal = Path.Combine(MoveDirectory, source.Id.ToString("N") + ".json");
@@ -117,6 +128,61 @@ public sealed partial class AgentEngine
             }
             store.UpdateSourcePath(owner, source, destination);
             File.Delete(journal);
+            PruneMeetingFolder(source.Path, root);
         }
+    }
+
+    // Register exactly one verified managed copy per original recording in this root.
+    // A matching name, title or even matching bytes never make an existing file ours.
+    private void CopyImportedAudio(Recording recording, string root, string folder, int? number, CancellationToken ct)
+    {
+        var originals = store.GetSources(recording.Id).Where(s => !s.ArchivedCopy && !s.CapturedByUnmute &&
+            s.Sha256 == recording.ContentHash && File.Exists(s.Path)).ToArray();
+        if (originals.Length == 0)
+            throw new IOException("未找到可复制的原始音频，请核对导入位置。");
+        var source = originals.FirstOrDefault(SourceSnapshot.Verify)
+            ?? throw new IOException("导入的原音有变动，未另存副本。");
+        var name = UnifiedArchiveLayout.RawAudioFileName((DateOnly?)null, null, Path.GetExtension(source.Path), number);
+        var destination = Path.Combine(folder, name);
+        if (!SafeAudioPath(destination, root) || File.Exists(destination) || Directory.Exists(destination))
+            throw new IOException("归档中有同名文件，未覆盖原音。");
+        var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            using (var input = File.OpenRead(source.Path))
+            using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                var buffer = new byte[128 * 1024];
+                int read;
+                while ((read = input.Read(buffer)) != 0)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    output.Write(buffer, 0, read);
+                }
+                output.Flush(true);
+            }
+            var copy = SourceSnapshot.CaptureVersion(temporary, includeHash: true, ct) with { ArchivedCopy = true };
+            if (copy.Sha256 != recording.ContentHash || !SafeAudioPath(destination, root))
+                throw new IOException("原音副本校验失败。");
+            File.Move(temporary, destination);
+            var saved = copy with { Path = destination };
+            try { store.RegisterArchiveCopy(recording.Id, source, saved); }
+            catch
+            {
+                if (SafeAudioPath(destination, root) && SourceSnapshot.Verify(saved)) File.Delete(destination);
+                throw;
+            }
+        }
+        finally { if (File.Exists(temporary) && SafeAudioPath(temporary, root)) File.Delete(temporary); }
+    }
+
+    private static void PruneMeetingFolder(string file, string root)
+    {
+        if (Path.GetDirectoryName(file) is not { } folder || Path.GetDirectoryName(folder) is not { } parent) return;
+        var bucket = Path.GetRelativePath(root, parent);
+        if (!UnifiedArchiveLayout.IsDayBucket(bucket) && bucket != UnifiedArchiveLayout.UnknownDate &&
+            !(bucket.Length == 21 && bucket[10] == '至' && !bucket.Contains(Path.DirectorySeparatorChar))) return;
+        UnifiedArchiveLayout.DeleteIfEmpty(folder);
+        UnifiedArchiveLayout.DeleteEmptyBucket(root, bucket);
     }
 }

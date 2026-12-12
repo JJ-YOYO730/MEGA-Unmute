@@ -91,7 +91,7 @@ internal static class CaptureUiActionsCheck
             var web = window.SettingsSurface!;
             await web.EvalAsync("document.querySelector('[data-group=recording]').click()");
             await WaitWeb("!document.querySelector('[data-capture=microphoneDeviceId]').disabled");
-            checks["archive-locked-during-recording"] = await web.EvalAsync("document.querySelector('[data-capture-action=archive]').disabled") == "true";
+            checks["single-archive-setting"] = await web.EvalAsync("!!document.querySelector('#OutputDirectory') && !document.querySelector('[data-capture-action=archive]')") == "true";
             await Edit("muted", true);
             checks["mute-reaches-controller"] = capture.Current.ManualMicrophoneMute;
             if (menu is not null)

@@ -17,6 +17,7 @@ public sealed class AppSettings
 
     public List<string> InputDirectories { get; set; } = [];
     public string OutputDirectory { get; set; } = Export.UnifiedArchiveLayout.DefaultRootPath;
+    public bool ArchiveImportedAudio { get; set; }
     public bool Recursive { get; set; } = true;
     public Dictionary<string, bool> InputDirectoryRecursion { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 

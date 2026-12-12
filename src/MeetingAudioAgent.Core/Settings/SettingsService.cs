@@ -11,7 +11,7 @@ public sealed class SettingsService(AppPaths paths)
     public AppSettings Load()
     {
         if (!File.Exists(Paths.SettingsPath))
-            return new AppSettings { AutoProcessNewRecordings = true, AutoGenerateMinutes = true };
+            return new AppSettings { AutoProcessNewRecordings = true, AutoGenerateMinutes = true, ArchiveImportedAudio = true };
 
         var settings = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(Paths.SettingsPath)) ?? new();
         if (settings.TextRequestTimeoutSeconds == 180) settings.TextRequestTimeoutSeconds = 600;

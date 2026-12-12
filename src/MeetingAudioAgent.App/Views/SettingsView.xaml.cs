@@ -97,6 +97,7 @@ public partial class SettingsView : System.Windows.Controls.UserControl
         ResetModelList(speech: false);
         var s = _vm.Settings;
         InputDirectories.Text = string.Join(Environment.NewLine, s.InputDirectories); OutputDirectory.Text = s.OutputDirectory;
+        ArchiveImportedAudio.IsChecked = s.ArchiveImportedAudio;
         Recursive.IsChecked = s.Recursive; Extensions.Text = string.Join(", ", s.AudioExtensions); CompletionPolicy.SelectedIndex = s.CompletionPolicy == MeetingAudioAgent.Core.Domain.CompletionPolicy.Stable ? 0 : 1;
         StableSeconds.Text = s.StableSeconds.ToString(); MarkerSuffix.Text = s.CompletionMarkerSuffix; AutoProcess.IsChecked = s.AutoProcessNewRecordings;
         RecordingMinimumSeconds.Text = s.RecordingMinimumSeconds.ToString(CultureInfo.InvariantCulture);
@@ -171,8 +172,10 @@ public partial class SettingsView : System.Windows.Controls.UserControl
         ClearValidation();
         var input = FieldValue(InputDirectories, () => InputDirectories.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToList());
         if (input.Any(x => !Directory.Exists(x))) throw new FieldValidationException(InputDirectories, "部分录音文件夹不存在，请重新选择或移除无效路径。");
-        if (string.IsNullOrWhiteSpace(OutputDirectory.Text)) throw new FieldValidationException(OutputDirectory, "请选择默认导出文件夹。");
+        if (string.IsNullOrWhiteSpace(OutputDirectory.Text)) throw new FieldValidationException(OutputDirectory, "请选择会议归档文件夹。");
         var output = FieldValue(OutputDirectory, () => Path.GetFullPath(OutputDirectory.Text.Trim()));
+        if (MeetingAudioAgent.Core.Intake.PathPolicy.IsWithin(output, _vm.Paths.DataRoot))
+            throw new FieldValidationException(OutputDirectory, "请选择软件数据目录以外的会议归档文件夹。");
         var extensions = Extensions.Text.Split([',', '，', ';', '；', ' '], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(x => x.StartsWith('.') ? x.ToLowerInvariant() : "." + x.ToLowerInvariant()).Distinct().ToArray();
         if (extensions.Length == 0 || extensions.Any(x => x.Length < 2 || x.IndexOfAny(['/', '\\', '*', '?', ':']) >= 0)) throw new FieldValidationException(Extensions, "请填写有效音频后缀，例如 .mp3, .wav。");
         var api = ApiBaseUrl.Text.Trim();
@@ -218,6 +221,7 @@ public partial class SettingsView : System.Windows.Controls.UserControl
             .ToDictionary(choice => choice.Key, choice => choice.Value, StringComparer.OrdinalIgnoreCase);
         void ApplyForm(AppSettings s)
         {
+            s.ArchiveImportedAudio = ArchiveImportedAudio.IsChecked == true;
             s.InputDirectories = input; s.OutputDirectory = output; s.Recursive = Recursive.IsChecked == true; s.AudioExtensions = extensions;
             s.InputDirectoryRecursion = recursion;
             s.CompletionPolicy = CompletionPolicy.SelectedIndex == 0 ? MeetingAudioAgent.Core.Domain.CompletionPolicy.Stable : MeetingAudioAgent.Core.Domain.CompletionPolicy.Strict;
@@ -303,7 +307,7 @@ public partial class SettingsView : System.Windows.Controls.UserControl
         TextSettings.Margin = compact ? new Thickness(0, 24, 0, 0) : new Thickness(0);
     }
     private void InputBrowse_Click(object sender, RoutedEventArgs e) { var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "选择录音目录", Multiselect = true }; if (dialog.ShowDialog() != true) return; InputDirectories.Text = string.Join(Environment.NewLine, InputDirectories.Text.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).Concat(dialog.FolderNames).Distinct(StringComparer.OrdinalIgnoreCase)); }
-    private void OutputBrowse_Click(object sender, RoutedEventArgs e) { var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "选择转写稿输出目录" }; if (dialog.ShowDialog() == true) OutputDirectory.Text = dialog.FolderName; }
+    private void OutputBrowse_Click(object sender, RoutedEventArgs e) { var dialog = new Microsoft.Win32.OpenFolderDialog { Title = "选择会议归档文件夹" }; if (dialog.ShowDialog() == true) OutputDirectory.Text = dialog.FolderName; }
     private void FfmpegBrowse_Click(object sender, RoutedEventArgs e) { var dialog = new Microsoft.Win32.OpenFileDialog { Title = "导入已有 FFmpeg 音频组件", Filter = "FFmpeg 程序 (ffmpeg*.exe)|ffmpeg*.exe|程序 (*.exe)|*.exe" }; if (dialog.ShowDialog() == true) FfmpegPath.Text = dialog.FileName; }
     private void ModelBrowse_Click(object sender, RoutedEventArgs e) { var dialog = new Microsoft.Win32.OpenFileDialog { Title = "导入固定版本 CAM++ 人物模型", Filter = "ONNX 人物模型 (*.onnx)|*.onnx" }; if (dialog.ShowDialog() == true) ModelPath.Text = dialog.FileName; }
     private async void DeleteKey_Click(object sender, RoutedEventArgs e) => await _run(DeleteKeyAsync);
@@ -359,8 +363,7 @@ public partial class SettingsView : System.Windows.Controls.UserControl
             UiFeedback.Show(Notice, "导出文件夹不存在，请先选择或保存导出文件夹。", StatusTone.Warning);
             return;
         }
-        var archive = Path.Combine(root, "会议纪要");
-        OpenSettingsLink(Directory.Exists(archive) ? archive : root);
+        OpenSettingsLink(root);
     }
 
     private static void OpenSettingsLink(string address) => Process.Start(new ProcessStartInfo(address) { UseShellExecute = true });

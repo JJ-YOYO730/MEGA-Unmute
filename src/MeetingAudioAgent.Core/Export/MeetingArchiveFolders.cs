@@ -51,7 +51,11 @@ internal sealed class MeetingArchiveFolders
                 || Path.GetDirectoryName(file) is not { } folder || Path.GetDirectoryName(folder) is not { } bucket
                 || Path.GetDirectoryName(bucket) is not { } root) continue;
             var stem = Path.GetFileName(folder);
-            yield return new(id, root, Path.GetFileName(bucket), stem, stem, false);
+            var dayPath = Path.Combine(Path.GetFileName(root), Path.GetFileName(bucket));
+            if (UnifiedArchiveLayout.IsDayBucket(dayPath) && Path.GetDirectoryName(root) is { } archive)
+                yield return new(id, archive, dayPath, stem, stem, false);
+            else
+                yield return new(id, root, Path.GetFileName(bucket), stem, stem, false);
         }
     }
 

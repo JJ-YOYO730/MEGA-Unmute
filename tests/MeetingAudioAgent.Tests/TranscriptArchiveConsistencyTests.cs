@@ -3,6 +3,7 @@ using System.Text.Json.Nodes;
 using MeetingAudioAgent.Core;
 using MeetingAudioAgent.Core.Domain;
 using MeetingAudioAgent.Core.Export;
+using MeetingAudioAgent.Core.Intake;
 using System.Security.Cryptography;
 
 namespace MeetingAudioAgent.Tests;
@@ -20,13 +21,13 @@ public sealed partial class MeetingMinutesCoordinatorTests
         Assert.EndsWith("未命名会议", original);
         var start = new DateTimeOffset(2026, 11, 25, 10, 45, 0, TimeSpan.FromHours(8));
         var bucket = Path.Combine(h.Settings.OutputDirectory, "2026-11-23至2026-11-29");
-        var collision = Path.Combine(bucket, "2026-11-25 10-45 发布评审");
+        var collision = Path.Combine(bucket, "2026-11-25 星期三", "10-45 发布评审");
         Directory.CreateDirectory(collision);
         var note = Path.Combine(collision, "转写稿.txt");
         File.WriteAllText(note, "手工文件");
 
         await h.Minutes.SetMeetingMetadataAsync(id, "发布评审", start, null);
-        await Until(() => Task.FromResult(File.Exists(Path.Combine(collision + "-02", "2026-11-25_发布评审_转写稿.md"))
+        await Until(() => Task.FromResult(File.Exists(Path.Combine(collision + "-02", "原始转写稿.md"))
             && !Directory.Exists(Path.GetDirectoryName(original))));
         Assert.Equal("手工文件", File.ReadAllText(note));
         using var index = new FileStream(Path.Combine(h.Paths.DataRoot, "transcript-export-index.json"), FileMode.Open,
@@ -195,7 +196,7 @@ public sealed partial class MeetingMinutesCoordinatorTests
         var folder = Path.Combine(h.Settings.OutputDirectory, entry["Week"]!.ToString(), entry["Stem"]!.ToString());
         Assert.NotEqual(Path.GetDirectoryName(oldJson), folder);
         var current = Assert.Single(Directory.GetFiles(folder));
-        Assert.EndsWith("_转写稿.md", current);
+        Assert.EndsWith("原始转写稿.md", current);
         Assert.Contains("first edit after upgrade", File.ReadAllText(current));
         Assert.Equal(4, Directory.GetFiles(legacy).Length);
         Assert.DoesNotContain("first edit after upgrade", File.ReadAllText(oldJson));
@@ -344,8 +345,69 @@ public sealed partial class MeetingMinutesCoordinatorTests
         Assert.False(Directory.Exists(external));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Imported_audio_is_copied_only_when_selected_and_tracks_renames_without_moving_the_source(bool enabled)
+    {
+        await using var h = new Host();
+        h.Settings.ArchiveImportedAudio = enabled;
+        var id = h.Seed(RecordingState.Completed, name: "20261210_103000_例会.wav");
+        var external = Path.Combine(h.Paths.DataRoot, "source.wav");
+        File.WriteAllText(external, "unmodified audio");
+        var source = SourceSnapshot.CaptureVersion(external, true);
+        h.Store.SaveRecording(h.Store.GetRecording(id) with { ContentHash = source.Sha256 }, source);
+        await h.Start(archiveMinutes: true, backfillTitles: false);
+        var start = new DateTimeOffset(2026, 12, 10, 10, 30, 0, TimeSpan.FromHours(8));
+        await h.Minutes.SetMeetingMetadataAsync(id, "项目例会", start, null);
+        await h.Engine.RefreshExportsAsync(id);
+        var folder = Path.Combine(h.Settings.OutputDirectory, "2026-12-07至2026-12-13", "2026-12-10 星期四", "10-30 项目例会");
+        Assert.Equal(Path.Combine(folder, "原始转写稿.md"), TranscriptFile(h));
+        var copy = Path.Combine(folder, "原始录音.wav");
+        Assert.Equal(enabled, File.Exists(copy));
+        await h.Minutes.QueueMeetingAsync(id);
+        await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveTargetPath is not null);
+        await h.Minutes.SetMeetingMetadataAsync(id, "复盘", start.AddDays(5), null);
+        await h.Engine.RefreshExportsAsync(id);
+        var files = await h.Minutes.RefreshArchiveFilesAsync(id);
+        Assert.Null(files.Warning);
+        Assert.Equal(Path.Combine(h.Settings.OutputDirectory, "2026-12-14至2026-12-20", "2026-12-15 星期二", "10-30 复盘"), files.Folder);
+        Assert.Equal(files.Folder, Path.GetDirectoryName(files.TranscriptFile));
+        Assert.Equal(files.Folder, Path.GetDirectoryName(files.MinutesFile));
+        Assert.False(Directory.Exists(Path.Combine(h.Settings.OutputDirectory, "2026-12-07至2026-12-13")));
+        Assert.Equal(enabled ? 3 : 2, Directory.GetFiles(files.Folder!).Length);
+        Assert.True(SourceSnapshot.Verify(source));
+        Assert.Equal(enabled ? 2 : 1, h.Store.GetSources(id).Count);
+        if (enabled)
+        {
+            var registered = Assert.Single(h.Store.GetSources(id), s => s.ArchivedCopy);
+            Assert.Equal(Path.Combine(files.Folder!, "原始录音.wav"), registered.Path);
+            Assert.True(SourceSnapshot.Verify(registered));
+            Assert.Equal(source.Sha256, registered.Sha256);
+        }
+    }
+
+    [Fact]
+    public async Task Changed_external_audio_cannot_silently_replace_the_original_or_become_a_managed_file()
+    {
+        await using var h = new Host();
+        h.Settings.ArchiveImportedAudio = true;
+        var id = h.Seed(RecordingState.Completed);
+        var path = Path.Combine(h.Paths.DataRoot, "external.mp3");
+        File.WriteAllText(path, "original");
+        var source = SourceSnapshot.CaptureVersion(path, true);
+        h.Store.SaveRecording(h.Store.GetRecording(id) with { ContentHash = source.Sha256 }, source);
+        File.WriteAllText(path, "changed outside the app");
+        await h.Start(backfillTitles: false);
+        Assert.Contains("原音有变动", await h.Engine.RefreshTranscriptArchiveAsync(id, default));
+        Assert.True(File.Exists(TranscriptFile(h)));
+        Assert.Empty(Directory.EnumerateFiles(h.Settings.OutputDirectory, "*.mp3", SearchOption.AllDirectories));
+        Assert.Equal(source, Assert.Single(h.Store.GetSources(id)));
+        Assert.Equal("changed outside the app", File.ReadAllText(path));
+    }
+
     private static string TranscriptFile(Host h) =>
-        Assert.Single(Directory.GetFiles(h.Settings.OutputDirectory, "*_转写稿.md", SearchOption.AllDirectories));
+        Assert.Single(Directory.GetFiles(h.Settings.OutputDirectory, "原始转写稿.md", SearchOption.AllDirectories));
 
     private static async Task<string> CreateLegacyTranscript(Host h, Guid id, bool withDigests, bool append = false)
     {

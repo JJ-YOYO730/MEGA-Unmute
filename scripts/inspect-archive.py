@@ -63,6 +63,7 @@ def inspect(data: Path, include_paths: bool, hash_audio: bool) -> dict:
         excluded = {r[0].lower() for r in conn.execute("SELECT recording_id FROM recording_exclusions")}
         sources = conn.execute("""
             SELECT r.id, s.path, json_extract(s.payload,'$.Sha256'),
+                coalesce(json_extract(s.payload,'$.ArchivedCopy'),0),
                 NOT coalesce(json_extract(s.payload,'$.ImportedContentAlias'),0) AND
                 (coalesce(json_extract(s.payload,'$.CapturedByUnmute'),0) OR
                  (s.id=r.id AND json_type(r.payload,'$.Capture')='object'))
@@ -87,8 +88,9 @@ def inspect(data: Path, include_paths: bool, hash_audio: bool) -> dict:
                 folders[file.parent].add(key)
             current[key][kind].append((file.parent, base))
 
-    for owner, name, digest, managed in sources:
-        add(owner, "captured" if managed else "import", Path(name), digest, check=hash_audio)
+    for owner, name, digest, copied, managed in sources:
+        kind = "archive-copy" if copied else "captured" if managed else "import"
+        add(owner, kind, Path(name), digest, check=hash_audio)
     for entry in read_entries(data / "transcript-export-index.json"):
         root = Path(entry["Root"])
         folder = root if entry.get("FileName") else root / "原始转写"
