@@ -5,9 +5,33 @@ public sealed class SessionEndingTests
 {
     [Fact] public void PreparesAndWaitsForSave()
     {
+        // Drive the save explicitly. A delayed continuation on the test worker pool can be
+        // starved by other tests while the synchronous shutdown callback is waiting for it.
+        using var saving = new ManualResetEventSlim();
+        var saved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = new List<string>();
-        MeetingAudioAgent.App.App.PrepareSessionExit(() => calls.Add("prepare"), async () => { await Task.Delay(10); calls.Add("saved"); }, TimeSpan.FromSeconds(1));
-        Assert.Equal(new[] { "prepare", "saved" }, calls);
+        var shutdown = new Thread(() =>
+        {
+            MeetingAudioAgent.App.App.PrepareSessionExit(() => calls.Add("prepare"), () =>
+            {
+                calls.Add("saving");
+                saving.Set();
+                return saved.Task;
+            }, TimeSpan.FromSeconds(10));
+            calls.Add(saved.Task.IsCompletedSuccessfully ? "saved" : "returned early");
+        }) { IsBackground = true };
+        shutdown.Start();
+        try
+        {
+            Assert.True(saving.Wait(TimeSpan.FromSeconds(5)));
+            Assert.False(shutdown.Join(TimeSpan.FromMilliseconds(50)));
+        }
+        finally
+        {
+            saved.TrySetResult();
+        }
+        Assert.True(shutdown.Join(TimeSpan.FromSeconds(5)));
+        Assert.Equal(new[] { "prepare", "saving", "saved" }, calls);
     }
     [Fact] public void PrepareFailureStillAttemptsSave()
     {

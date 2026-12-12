@@ -1391,9 +1391,27 @@ public sealed partial class MeetingMinutesCoordinatorTests
 
         var after = await h.Minutes.GetMeetingAsync(meetingId);
         var displayed = after.CurrentVersion!;
-        await Until(() => Task.FromResult(Directory.Exists(h.Settings.OutputDirectory)
-            && Directory.EnumerateFiles(h.Settings.OutputDirectory, "*_会议纪要.html", SearchOption.AllDirectories)
-                .Any(file => File.ReadAllText(file) == displayed.Artifact.Html)));
+        // Observe the automatic export as a reader. Allow the coordinator's atomic rename
+        // and retry transient Windows sharing/lock violations within the existing deadline.
+        bool ArchiveMatchesDisplay()
+        {
+            try
+            {
+                foreach (var file in Directory.EnumerateFiles(h.Settings.OutputDirectory, "*_会议纪要.html", SearchOption.AllDirectories))
+                {
+                    using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+                    using var reader = new StreamReader(stream);
+                    if (reader.ReadToEnd() == displayed.Artifact.Html) return true;
+                }
+                return false;
+            }
+            catch (IOException error) when (error is FileNotFoundException or DirectoryNotFoundException ||
+                                            (error.HResult & 0xffff) is 32 or 33)
+            {
+                return false;
+            }
+        }
+        await Until(() => Task.FromResult(ArchiveMatchesDisplay()));
         Assert.Contains("林工确认交付", ApprovedMinutesTemplate.CurrentPlainText(displayed.Artifact));
         Assert.DoesNotContain("S01确认交付", ApprovedMinutesTemplate.CurrentPlainText(displayed.Artifact));
         Assert.Equal(savedVersion, displayed.Id);
