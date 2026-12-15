@@ -6,6 +6,7 @@ public static class UnifiedArchiveLayout
 {
     public const string DefaultRootName = "Unmute";
     public const string LegacyCleanupDirectoryName = "_旧归档待清理";
+    public const string FilteredDirectoryName = "已过滤";
     public const string UnknownDate = "日期未知";
     private const string InvalidCharacters = "\\/:*?\"<>|";
     private const string FullWidthCharacters = "＼／：＊？＂＜＞｜";

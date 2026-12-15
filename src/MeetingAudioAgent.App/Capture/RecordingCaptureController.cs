@@ -99,6 +99,7 @@ public sealed class RecordingCaptureController : IAsyncDisposable
     // Consult the saved settings when starting a new session. A recording in progress
     // keeps its journal path even if the user changes the archive location.
     internal Func<string>? ArchiveLocation { get; init; }
+    internal Func<string, TimeSpan, CancellationToken, Task<(string? Reason, string? Error)>>? ScreenCapture { get; init; }
     public RecordingCaptureOptions Options
     {
         get
@@ -600,7 +601,7 @@ public sealed class RecordingCaptureController : IAsyncDisposable
         var inLibrary = false;
         try
         {
-            var recording = await _archive.PublishAsync(entry, ct).ConfigureAwait(false);
+            var recording = await _archive.PublishAsync(entry, ct, ScreenCapture).ConfigureAwait(false);
             inLibrary = await _registerAsync(recording, ct).ConfigureAwait(false);
             registered = recording;
         }
@@ -608,6 +609,10 @@ public sealed class RecordingCaptureController : IAsyncDisposable
         catch (Exception ex)
         {
             issue = "录音等待加入列表：" + ex.Message;
+            // The journal may already contain a newly selected destination. A second IO
+            // failure while reading it must not stop the registration worker.
+            try { entry = _archive.Load().FirstOrDefault(item => item.Id == entry.Id) ?? entry; }
+            catch (Exception readError) when (readError is IOException or UnauthorizedAccessException) { }
             pending = CaptureArchive.Pending(entry);
         }
 

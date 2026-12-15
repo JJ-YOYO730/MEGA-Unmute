@@ -5,7 +5,11 @@ public sealed record CapturedAudio(Guid Id, string FilePath, string ArchiveRoot,
     DateTimeOffset StartedAt, DateTimeOffset EndedAt, TimeSpan Duration, bool Interrupted = false)
 {
     public IReadOnlyList<DingTalkSpeakerSample>? DingTalkSpeakerSamples { get; init; }
+    internal CaptureScreening? Screening { get; init; }
 }
+
+// Only the built-in recorder can pass along a local check, bound to the sealed audio.
+internal sealed record CaptureScreening(string Sha256, string? Reason, string? Error);
 
 public enum MeetingPageProvider { DingTalk, WeCom, Feishu }
 public enum MeetingNameConfidence { Low, Medium, High }

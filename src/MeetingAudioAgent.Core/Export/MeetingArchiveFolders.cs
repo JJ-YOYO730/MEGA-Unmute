@@ -28,7 +28,7 @@ internal sealed class MeetingArchiveFolders
             .Where(slot => Paths.Equals(root, slot.Root)).ToArray();
     }
 
-    private sealed record PendingCapture(Guid Id, string? TargetPath);
+    private sealed record PendingCapture(Guid Id, string? TargetPath, string? DestinationPath);
     private static readonly JsonSerializerOptions CaptureJson = new(JsonSerializerDefaults.Web);
 
     // Between preparing a capture and opening its encoder the directory may still be empty.
@@ -47,7 +47,8 @@ internal sealed class MeetingArchiveFolders
             }
             catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException or JsonException)
             { continue; }
-            if (capture is not { TargetPath: { Length: > 0 } file } || capture.Id != id || !Path.IsPathFullyQualified(file)
+            if (capture is null || (capture.DestinationPath ?? capture.TargetPath) is not { Length: > 0 } file
+                || capture.Id != id || !Path.IsPathFullyQualified(file)
                 || Path.GetDirectoryName(file) is not { } folder || Path.GetDirectoryName(folder) is not { } bucket
                 || Path.GetDirectoryName(bucket) is not { } root) continue;
             var stem = Path.GetFileName(folder);

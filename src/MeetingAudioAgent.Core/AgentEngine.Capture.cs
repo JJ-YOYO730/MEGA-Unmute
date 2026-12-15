@@ -56,7 +56,11 @@ public sealed partial class AgentEngine
                 CreatedAt = libraryClock.GetUtcNow(),
                 ChannelLayout = CaptureChannelLayout.LeftMicrophoneRightComputer
             };
-            var (screened, reason) = await ScreenRecordingAsync(recording, ct).ConfigureAwait(false);
+            if (capture.Screening is { } check && !StringComparer.OrdinalIgnoreCase.Equals(check.Sha256, snapshot.Sha256))
+                throw new InvalidDataException("录音在过滤检查后发生变化，已停止入库。");
+            var (screened, reason) = capture.Screening is { } result
+                ? ApplyRecordingFilter(recording, result.Reason, result.Error)
+                : await ScreenRecordingAsync(recording, ct).ConfigureAwait(false);
             var exclusion = reason is null ? null : RecordingExclusion.Filtered(recording.Id, libraryClock.GetUtcNow(), reason);
             registered = store.SaveRecording(screened.State == RecordingState.Queued ? SnapshotAsrVocabulary(screened) : screened,
                 snapshot.Version, null, exclusion);

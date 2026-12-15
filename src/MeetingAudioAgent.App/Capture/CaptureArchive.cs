@@ -18,10 +18,18 @@ internal sealed record CaptureJournalEntry(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<DingTalkSpeakerSample>? DingTalkSpeakerSamples { get; init; }
 
+    // TargetPath remains the writer's base path for live observers and pre-upgrade journals.
+    // DestinationPath reserves a meeting name, but no meeting directory exists until the check passes.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DestinationPath { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CaptureScreening? Screening { get; init; }
+
     internal string FinalPath
     {
         get
         {
+            if (!string.IsNullOrWhiteSpace(DestinationPath)) return DestinationPath;
             if (!string.IsNullOrWhiteSpace(TargetPath)) return TargetPath;
             var local = StartedAt.ToLocalTime();
             // Journals without an explicit TargetPath predate the day folders.
@@ -31,8 +39,10 @@ internal sealed record CaptureJournalEntry(
                 UnifiedArchiveLayout.FilePrefix(day, Title) + "_原始录音.mp3");
         }
     }
-    internal string PartialPath => FinalPath + ".partial";
-    internal string RepairedPath => FinalPath + ".repaired";
+    internal static string StagingPath(string root, Guid id) => Path.Combine(root, $"~_capture_{id:N}.mp3");
+    private string StagingBase => DestinationPath is null ? FinalPath : StagingPath(ArchiveRoot, Id);
+    internal string PartialPath => StagingBase + ".partial";
+    internal string RepairedPath => StagingBase + ".repaired";
 }
 
 internal sealed class CaptureArchive(string stateDirectory)
@@ -75,8 +85,11 @@ internal sealed class CaptureArchive(string stateDirectory)
                 !StringComparer.OrdinalIgnoreCase.Equals(PathPolicy.Normalize(folder), folder))
                 throw new IOException("录音归档位置已改变，请检查保存目录。");
             var entry = new CaptureJournalEntry(id, fullRoot, title, meetingProcess, startedAt, automatic,
-                TargetPath: Path.Combine(folder, fileName));
-            Directory.CreateDirectory(folder);
+                TargetPath: CaptureJournalEntry.StagingPath(fullRoot, id))
+            {
+                DestinationPath = Path.Combine(folder, fileName)
+            };
+            Directory.CreateDirectory(fullRoot);
             Directory.CreateDirectory(_metadataDirectory);
             Save(entry);
             return entry;
@@ -97,7 +110,8 @@ internal sealed class CaptureArchive(string stateDirectory)
         try
         {
             File.Delete(JournalPath(entry.Id));
-            if (Path.GetDirectoryName(entry.FinalPath) is { } folder && Path.GetDirectoryName(folder) is { } parent)
+            if (entry.DestinationPath is null && Path.GetDirectoryName(entry.FinalPath) is { } folder &&
+                Path.GetDirectoryName(folder) is { } parent)
             {
                 var bucket = Path.GetRelativePath(entry.ArchiveRoot, parent);
                 if (UnifiedArchiveLayout.IsDayBucket(bucket))
@@ -118,13 +132,15 @@ internal sealed class CaptureArchive(string stateDirectory)
         return entry;
     }
 
-    internal async Task<CapturedRecording> PublishAsync(CaptureJournalEntry entry, CancellationToken ct = default)
+    internal async Task<CapturedRecording> PublishAsync(CaptureJournalEntry entry, CancellationToken ct = default,
+        Func<string, TimeSpan, CancellationToken, Task<(string? Reason, string? Error)>>? screen = null)
     {
         if (entry.State != CaptureFileState.ReadyToRegister || entry.Report?.EndedAt is not { } endedAt)
             throw new InvalidOperationException("录音尚未完成封存。");
 
         var stagedFile = entry.Interrupted ? entry.RepairedPath : entry.PartialPath;
-        var published = File.Exists(entry.FinalPath);
+        var chooseDestination = entry.DestinationPath is not null && entry.Screening is null && screen is not null;
+        var published = !chooseDestination && File.Exists(entry.FinalPath);
         var availablePath = published ? entry.FinalPath : stagedFile;
         var receiptPath = ReceiptPath(entry);
         // A previously published file can only be resumed after our atomic move. Do not
@@ -144,9 +160,33 @@ internal sealed class CaptureArchive(string stateDirectory)
             fileLength = source.Length;
             if (fileLength <= 0) throw new InvalidDataException("本地录音文件没有音频数据。");
             sha256 = Convert.ToHexStringLower(await SHA256.HashDataAsync(source, ct).ConfigureAwait(false));
+            if (chooseDestination)
+            {
+                // Check exactly the bytes that will be registered. Never run VAD twice or change
+                // the filtering decision when a failed registration is resumed after a restart.
+                var (reason, error) = await screen!(availablePath, entry.Report.Duration, ct).ConfigureAwait(false);
+                entry = entry with
+                {
+                    Screening = new(sha256, reason, error),
+                    DestinationPath = reason is null ? entry.DestinationPath : FilteredPath(entry)
+                };
+            }
+            if (entry.Screening is { } check && !StringComparer.OrdinalIgnoreCase.Equals(check.Sha256, sha256))
+                throw new InvalidDataException("录音在过滤检查后发生变化，已保留录音供核对。");
         }
 
         ct.ThrowIfCancellationRequested();
+        if (entry.DestinationPath is not null)
+        {
+            var target = entry.FinalPath;
+            if (!Path.IsPathFullyQualified(target) || !StringComparer.OrdinalIgnoreCase.Equals(PathPolicy.Normalize(target), target)
+                || !PathPolicy.IsWithinNormalized(target, entry.ArchiveRoot))
+                throw new IOException("录音保存路径发生变化，请核对归档目录。");
+            if (chooseDestination) Save(entry);
+            if (!published && (File.Exists(target) || Directory.Exists(target)))
+                throw new IOException("录音目标已被其他文件占用，已保留暂存录音。请移走同名文件后重试。");
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        }
         // Store the receipt in internal metadata directory so user folders stay clean.
         Directory.CreateDirectory(_metadataDirectory);
         if (File.Exists(receiptPath))
@@ -164,8 +204,17 @@ internal sealed class CaptureArchive(string stateDirectory)
         return new(entry.Id, entry.FinalPath, entry.ArchiveRoot, entry.Title, entry.MeetingProcess,
             entry.StartedAt, endedAt, entry.Report.Duration, entry.Interrupted)
         {
-            DingTalkSpeakerSamples = entry.DingTalkSpeakerSamples
+            DingTalkSpeakerSamples = entry.DingTalkSpeakerSamples,
+            Screening = entry.Screening
         };
+    }
+
+    private static string FilteredPath(CaptureJournalEntry entry)
+    {
+        var local = entry.StartedAt.ToLocalTime();
+        var title = UnifiedArchiveLayout.CleanTitle(entry.Title);
+        var name = FormattableString.Invariant($"{local:yyyy-MM-dd_HH-mm-ss}_{title}_{entry.Id.ToString("N")[..10]}.mp3");
+        return Path.Combine(entry.ArchiveRoot, UnifiedArchiveLayout.FilteredDirectoryName, name);
     }
 
     internal void Acknowledge(CaptureJournalEntry entry)
@@ -219,7 +268,9 @@ internal sealed class CaptureArchive(string stateDirectory)
                 using var stream = File.OpenRead(path);
                 var entry = JsonSerializer.Deserialize<CaptureJournalEntry>(stream, JsonOptions);
                 if (entry is not null && entry.Id != Guid.Empty && Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id) &&
-                    entry.Id == id && !string.IsNullOrWhiteSpace(entry.ArchiveRoot) && Path.IsPathFullyQualified(entry.ArchiveRoot)) entries.Add(entry);
+                    entry.Id == id && !string.IsNullOrWhiteSpace(entry.ArchiveRoot) && Path.IsPathFullyQualified(entry.ArchiveRoot)
+                    && (entry.DestinationPath is null || StringComparer.OrdinalIgnoreCase.Equals(entry.TargetPath,
+                        CaptureJournalEntry.StagingPath(entry.ArchiveRoot, id)))) entries.Add(entry);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
             {

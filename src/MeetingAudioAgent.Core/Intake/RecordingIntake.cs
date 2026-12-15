@@ -72,6 +72,10 @@ public sealed class RecordingIntake(AppPaths paths, AppSettings settings, TimePr
                             }
                             if (!permittedExtensions.Contains(Path.GetExtension(path)) || Path.GetFileName(path).StartsWith('~')
                                 || IsManagedStagingFile(path)) continue;
+                            // A previous archive may now be inside a watched folder. Leave unrelated
+                            // user files in equally named directories available for normal import.
+                            if (Path.GetFileName(directory) == Export.UnifiedArchiveLayout.FilteredDirectoryName
+                                && PortableCaptureTag.HasMarker(path)) continue;
                             // Captures with a receipt are registered directly. Explicit import can restore moved archives.
                             if (!explicitImport && pendingManagedPaths?.Contains(path) != true && File.Exists(path + ".capture.json"))
                                 continue;

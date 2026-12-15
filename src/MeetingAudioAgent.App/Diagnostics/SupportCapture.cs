@@ -169,7 +169,7 @@ internal static class SupportCapture
             },
             reasonCode = Classify(String(root, "reason")),
             media = ReadMedia(report),
-            filesAtExport = ReadArtifacts(String(root, "targetPath"), String(root, "archiveRoot"), configuredArchiveRoot)
+            filesAtExport = ReadArtifacts(String(root, "targetPath"), String(root, "destinationPath"), String(root, "archiveRoot"), configuredArchiveRoot)
         };
     }
 
@@ -199,7 +199,7 @@ internal static class SupportCapture
         };
     }
 
-    private static object ReadArtifacts(string? target, string? savedArchiveRoot, string? configuredArchiveRoot)
+    private static object ReadArtifacts(string? target, string? destination, string? savedArchiveRoot, string? configuredArchiveRoot)
     {
         if (string.IsNullOrWhiteSpace(target)) return new { availability = "TargetNotRecorded" };
         if (string.IsNullOrWhiteSpace(savedArchiveRoot) || string.IsNullOrWhiteSpace(configuredArchiveRoot))
@@ -216,7 +216,7 @@ internal static class SupportCapture
             return new
             {
                 availability = "Requested",
-                final = SupportFileProbe.Read(target, configuredArchiveRoot),
+                final = SupportFileProbe.Read(destination ?? target, configuredArchiveRoot),
                 partial = SupportFileProbe.Read(target + ".partial", configuredArchiveRoot),
                 repaired = SupportFileProbe.Read(target + ".repaired", configuredArchiveRoot)
             };

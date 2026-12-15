@@ -11,35 +11,50 @@ public sealed partial class AgentEngine
     private async Task<(Recording Recording, string? Reason)> ScreenRecordingAsync(Recording recording, CancellationToken ct)
     {
         if (recording.RecordingFilterChecked) return (recording, null);
+        var duration = recording.DurationMs;
+        var result = await CheckRecordingAsync(duration, async () => duration = await SnapshotDurationAsync(recording, ct).ConfigureAwait(false),
+            minimum => SpeechDurationAsync(recording, minimum, ct)).ConfigureAwait(false);
+        return ApplyRecordingFilter(recording with { DurationMs = duration }, result.Reason, result.Error);
+    }
+
+    private static (Recording Recording, string? Reason) ApplyRecordingFilter(Recording recording, string? reason, string? error) =>
+        reason is null && error is null
+            ? (recording with { RecordingFilterChecked = true }, null)
+            : (recording with { State = RecordingState.Ready, Error = error }, reason);
+
+    // The recorder knows the duration. Check its closed file before choosing a calendar folder.
+    internal Task<(string? Reason, string? Error)> ScreenCaptureAsync(string path, TimeSpan duration, CancellationToken ct) =>
+        CheckRecordingAsync((long)duration.TotalMilliseconds, null,
+            minimum => recordingSpeechDetector!.CountSpeechAsync(path, minimum, ct));
+
+    private async Task<(string? Reason, string? Error)> CheckRecordingAsync(long? duration,
+        Func<Task<long?>>? readDuration, Func<long, Task<long>> countSpeech)
+    {
         var minDuration = settings.RecordingMinimumSeconds;
         var minSpeech = settings.RecordingSpeechMinimumSeconds;
-        var duration = recording.DurationMs;
         try
         {
             if (minDuration > 0 && duration is null)
-                duration = await SnapshotDurationAsync(recording, ct).ConfigureAwait(false)
+                duration = await readDuration!().ConfigureAwait(false)
                     ?? throw new InvalidDataException("无法读取音频时长");
             if (minDuration > 0 && duration < minDuration * 1000L)
-                return (recording with { State = RecordingState.Ready, DurationMs = duration, Error = null },
-                    $"录音少于 {minDuration} 秒");
+                return ($"录音少于 {minDuration} 秒", null);
 
             if (minSpeech > 0)
             {
                 if (recordingSpeechDetector is null)
                     throw new InvalidOperationException("本地人声检测组件暂不可用");
-                var speech = await SpeechDurationAsync(recording, minSpeech * 1000L, ct).ConfigureAwait(false);
+                var speech = await countSpeech(minSpeech * 1000L).ConfigureAwait(false);
                 if (speech < minSpeech * 1000L)
-                    return (recording with { State = RecordingState.Ready, DurationMs = duration, Error = null },
-                        $"有效人声少于 {minSpeech} 秒");
+                    return ($"有效人声少于 {minSpeech} 秒", null);
             }
-            return (recording with { DurationMs = duration, RecordingFilterChecked = true }, null);
+            return (null, null);
         }
         catch (Exception error) when (error is IOException or InvalidDataException or ArgumentException
             or InvalidOperationException or UnauthorizedAccessException or System.ComponentModel.Win32Exception
             or DllNotFoundException or EntryPointNotFoundException)
         {
-            return (recording with { State = RecordingState.Ready, DurationMs = duration,
-                Error = "本地误录检查未完成，转写尚未提交。" + error.Message }, null);
+            return (null, "本地误录检查未完成，转写尚未提交。" + error.Message);
         }
     }
 

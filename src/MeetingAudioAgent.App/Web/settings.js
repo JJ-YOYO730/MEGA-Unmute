@@ -43,7 +43,8 @@
       toggle('muted', '关闭当前录音的麦克风', true) +
       '<div class="settings-buttons"><button class="btn text" data-capture-action="status">录音状态与恢复…</button></div><p id="captureUnavailable" hidden>当前录音不可用</p></section>' +
       card('录音过滤', pair(text('RecordingMinimumSeconds', '最短录音（秒）', 'inputmode="decimal" title="填写 0 可关闭录音时长过滤。"'),
-        text('RecordingSpeechMinimumSeconds', '最短有效人声（秒）', 'inputmode="decimal" title="填写 0 可关闭人声时长过滤。"'))) +
+        text('RecordingSpeechMinimumSeconds', '最短有效人声（秒）', 'inputmode="decimal" title="填写 0 可关闭人声时长过滤。"')) +
+        '<p class="muted">未达到任一门槛的新录音会集中存入归档根目录下的「已过滤」文件夹。可在录音列表中恢复。过滤满 7 天后，原音会移到回收站。</p>') +
       advanced(toggle('Recursive', '扫描子目录', false, '「文档」、用户主文件夹和磁盘根目录默认只扫描当前层。可在导入时选择扫描子目录。') +
         text('Extensions', '音频后缀（逗号分隔）') +
         '<div class="settings-field"><label for="CompletionPolicy">录音完成策略</label><select id="CompletionPolicy"><option value="0">文件稳定</option><option value="1">完成标记</option></select></div>' +

@@ -2,7 +2,10 @@ using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text.Json;
+using MeetingAudioAgent.App;
 using MeetingAudioAgent.App.Capture;
+using MeetingAudioAgent.Core.Settings;
+using MeetingAudioAgent.Core.Storage;
 using MeetingAudioAgent.Core.Domain;
 using MeetingAudioAgent.Core.Intake;
 using NAudio.Wave;
@@ -857,6 +860,116 @@ public sealed class CaptureTests : IDisposable
         public void Dispose() => Stop();
     }
 
+    private CaptureJournalEntry Stage(CaptureArchive archive, DateTimeOffset start, TimeSpan duration)
+    {
+        var entry = archive.Prepare(ArchiveRoot, "合成/会议", null, start, automatic: true);
+        WriteSynthesizedMp3(entry.PartialPath);
+        return archive.Seal(entry, new CaptureReport(entry.Id, entry.Title, start, start + duration,
+            duration, true, null, null, null, "", 0, 0, 0, 0, 0, []), false);
+    }
+
+    [Theory]
+    [InlineData(13455, 60, true)]
+    [InlineData(59999, 60, true)]
+    [InlineData(60000, 60, false)]
+    [InlineData(13000, 0, false)]
+    public async Task Built_in_capture_chooses_one_folder_before_publishing_and_registers_that_source(
+        int durationMs, int minimumSeconds, bool filtered)
+    {
+        var settings = new AppSettings { OutputDirectory = ArchiveRoot, RecordingMinimumSeconds = minimumSeconds,
+            RecordingSpeechMinimumSeconds = 0 };
+        var paths = new AppPaths(Path.Combine(_root, "library"));
+        var store = new SqliteRepository(paths);
+        store.Initialize();
+        await using var app = new AppServices(paths, settings, enableCapture: true, calendarOffline: true);
+        var archive = new CaptureArchive(StateRoot);
+        var entry = Stage(archive, DateTimeOffset.Now, TimeSpan.FromMilliseconds(durationMs));
+        Assert.Empty(Directory.EnumerateDirectories(ArchiveRoot));
+        var published = await archive.PublishAsync(entry, screen: app.Capture!.ScreenCapture);
+        Assert.False(File.Exists(entry.PartialPath));
+        Assert.Equal(published.FilePath, Assert.Single(Directory.GetFiles(ArchiveRoot, "*", SearchOption.AllDirectories)));
+        if (filtered)
+        {
+            Assert.Equal(Path.Combine(ArchiveRoot, "已过滤"), Path.GetDirectoryName(published.FilePath));
+            Assert.Equal("已过滤", Path.GetFileName(Assert.Single(Directory.GetDirectories(ArchiveRoot))));
+        }
+        else
+        {
+            Assert.Equal(entry.FinalPath, published.FilePath);
+            Assert.Equal(4, Path.GetRelativePath(ArchiveRoot, published.FilePath).Split(Path.DirectorySeparatorChar).Length);
+            Assert.False(Directory.Exists(Path.Combine(ArchiveRoot, "已过滤")));
+        }
+
+        settings.RecordingMinimumSeconds = filtered ? 0 : 3600;
+        var retry = await archive.PublishAsync(Assert.Single(archive.Load()), screen: (_, _, _) =>
+            throw new InvalidOperationException("must reuse the saved decision"));
+        Assert.Equal(published, retry);
+        var id = await app.Engine.RegisterCapturedRecordingAsync(retry.ToCapturedAudio());
+        Assert.Equal(id, await app.Engine.RegisterCapturedRecordingAsync(published.ToCapturedAudio()));
+        archive.Acknowledge(entry);
+        Assert.Equal(filtered ? RecordingVisibility.Filtered : RecordingVisibility.Library, app.Engine.GetRecordingVisibility(id));
+        Assert.Equal(ArchiveRoot, store.GetRecording(id).Capture!.ArchiveRoot);
+        var source = Assert.Single(store.GetSources(id));
+        Assert.Equal(published.FilePath, source.Path);
+        Assert.True(SourceSnapshot.Verify(source));
+        if (filtered)
+        {
+            await app.Engine.RestoreRecordingAsync(id);
+            Assert.Equal(RecordingVisibility.Library, app.Engine.GetRecordingVisibility(id));
+            Assert.Equal(RecordingState.Ready, store.GetRecording(id).State);
+            Assert.True(File.Exists(source.Path));
+            Assert.Empty(store.GetAttempts());
+        }
+    }
+
+    [Fact]
+    public async Task Low_speech_and_interrupted_captures_share_one_folder_without_overwriting_or_rescanning()
+    {
+        var archive = new CaptureArchive(StateRoot);
+        var at = DateTimeOffset.Now;
+        var first = Stage(archive, at, TimeSpan.FromMinutes(2));
+        var second = archive.Prepare(ArchiveRoot, first.Title, null, at, false);
+        WriteSynthesizedMp3(second.PartialPath);
+        var repaired = archive.Recover(second);
+        static Task<(string? Reason, string? Error)> Filter(string path, TimeSpan duration, CancellationToken token) =>
+            Task.FromResult<(string?, string?)>(("有效人声少于 10 秒", null));
+        var a = await archive.PublishAsync(first, screen: Filter);
+        var b = await archive.PublishAsync(repaired, screen: Filter);
+        Assert.True(b.Interrupted);
+        Assert.NotEqual(a.FilePath, b.FilePath);
+        archive.Acknowledge(first);
+        archive.Acknowledge(repaired);
+        Assert.Empty(archive.Load());
+        var folder = Assert.Single(Directory.EnumerateDirectories(ArchiveRoot));
+        Assert.Equal("已过滤", Path.GetFileName(folder));
+        Assert.Equal(2, Directory.GetFiles(folder, "*.mp3").Length);
+        Assert.False(File.Exists(second.PartialPath));
+        var intake = new RecordingIntake(new AppPaths(StateRoot), new AppSettings
+            { InputDirectories = [ArchiveRoot], OutputDirectory = Path.Combine(_root, "new-output") });
+        var unrelated = Path.Combine(folder, "external.wav");
+        File.WriteAllText(unrelated, "user-owned");
+        Assert.Equal(unrelated, Assert.Single(intake.Discover()));
+    }
+
+    [Fact]
+    public async Task Unavailable_filter_folder_preserves_the_stage_and_decision_for_retry()
+    {
+        var archive = new CaptureArchive(StateRoot);
+        var entry = Stage(archive, DateTimeOffset.Now, TimeSpan.FromSeconds(9));
+        var blocked = Path.Combine(ArchiveRoot, "已过滤");
+        File.WriteAllText(blocked, "foreign");
+        await Assert.ThrowsAsync<IOException>(() => archive.PublishAsync(entry,
+            screen: (_, _, _) => Task.FromResult<(string?, string?)>(("录音少于 60 秒", null))));
+        Assert.True(File.Exists(entry.PartialPath));
+        Assert.False(File.Exists(entry.FinalPath));
+        Assert.Equal("foreign", File.ReadAllText(blocked));
+        File.Move(blocked, blocked + ".old");
+        var retry = Assert.Single(archive.Load());
+        var published = await archive.PublishAsync(retry);
+        Assert.Equal(blocked, Path.GetDirectoryName(published.FilePath));
+        Assert.True(File.Exists(published.FilePath));
+    }
+
     [Fact]
     public async Task Capture_publish_refuses_a_foreign_destination_and_resumes_after_the_user_moves_it()
     {
@@ -867,6 +980,7 @@ public sealed class CaptureTests : IDisposable
         var report = new CaptureReport(entry.Id, entry.Title, entry.StartedAt, end, end - entry.StartedAt,
             false, null, null, null, "", 0, 0, 0, 0, 0, []);
         var pending = archive.Seal(entry, report, false);
+        Directory.CreateDirectory(Path.GetDirectoryName(entry.FinalPath)!);
         File.WriteAllText(entry.FinalPath, "user-owned");
         await Assert.ThrowsAsync<IOException>(() => archive.PublishAsync(pending));
         Assert.Equal("user-owned", File.ReadAllText(entry.FinalPath));

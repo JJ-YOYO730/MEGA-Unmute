@@ -37,6 +37,14 @@ public sealed record CapturedRecording(
     DateTimeOffset StartedAt, DateTimeOffset EndedAt, TimeSpan Duration, bool Interrupted)
 {
     public IReadOnlyList<DingTalkSpeakerSample>? DingTalkSpeakerSamples { get; init; }
+    internal CaptureScreening? Screening { get; init; }
+
+    internal CapturedAudio ToCapturedAudio() =>
+        new(Id, FilePath, ArchiveRoot, Title, StartedAt, EndedAt, Duration, Interrupted)
+        {
+            DingTalkSpeakerSamples = DingTalkSpeakerSamples,
+            Screening = Screening
+        };
 }
 
 public sealed record CaptureMicrophone(string Id, string Name);

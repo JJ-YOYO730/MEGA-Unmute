@@ -38,6 +38,7 @@
               <TextBox x:Name="RecordingSpeechMinimumSeconds" AutomationProperties.Name="最短有效人声秒数" ToolTip="填写 0 可关闭人声时长过滤。"/>
             </StackPanel>
           </Grid>
+          <TextBlock Text="未达到任一门槛的新录音会集中存入归档根目录下的「已过滤」文件夹。可在录音列表中恢复。过滤满 7 天后，原音会移到回收站。" TextWrapping="Wrap" Margin="0,0,0,12"/>
           <TextBlock Text="会议归档文件夹" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
           <Grid>
             <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>

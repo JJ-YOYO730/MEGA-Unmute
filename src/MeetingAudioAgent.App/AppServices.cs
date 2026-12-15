@@ -83,14 +83,10 @@ public sealed class AppServices : IAsyncDisposable
                     preferences.Save(options);
                     ApplySpeakerOptions(options);
                 },
-                async (recording, ct) => { return Engine.GetRecordingVisibility(await Engine.RegisterCapturedRecordingAsync(
-                    new CapturedAudio(recording.Id, recording.FilePath, recording.ArchiveRoot, recording.Title,
-                        recording.StartedAt, recording.EndedAt, recording.Duration, recording.Interrupted)
-                    {
-                        DingTalkSpeakerSamples = recording.DingTalkSpeakerSamples
-                    }, ct)) == RecordingVisibility.Library; },
+                async (recording, ct) => Engine.GetRecordingVisibility(
+                    await Engine.RegisterCapturedRecordingAsync(recording.ToCapturedAudio(), ct)) == RecordingVisibility.Library,
                 Path.Combine(paths.DataRoot, "capture"), allowLegacyCaptureMigration)
-                { ArchiveLocation = () => Settings.OutputDirectory };
+                { ArchiveLocation = () => Settings.OutputDirectory, ScreenCapture = Engine.ScreenCaptureAsync };
         }
     }
     private void ApplySpeakerOptions(RecordingCaptureOptions options)
