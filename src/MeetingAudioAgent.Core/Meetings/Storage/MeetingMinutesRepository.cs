@@ -469,8 +469,11 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
         {
             using var c = Open(); using var tx = c.BeginTransaction(deferred: false);
             var previous = Read<GenerationStep>(c, tx, "SELECT payload FROM steps WHERE job_id=$id AND step_key=$key", ("$id", jobId.ToString()), ("$key", key)).SingleOrDefault();
+            // A crash between rejecting the sole automatic retry and marking the job
+            // failed must not grant another attempt. Explicit Requeue clears the error.
             if (previous is not null && (previous.State is CheckpointState.Requesting or CheckpointState.Uncertain
-                || previous.Fingerprint == fingerprint && previous.State != CheckpointState.Invalid))
+                || previous.Fingerprint == fingerprint && (previous.State != CheckpointState.Invalid
+                    || key == MinutesGenerator.TaskRetryStep && previous.Error is not null)))
             { started = false; tx.Commit(); return previous; }
             var step = new GenerationStep(jobId, key, fingerprint, CheckpointState.Requesting);
             SaveStep(c, tx, step); started = true; tx.Commit(); return step;

@@ -4,6 +4,9 @@ using System.Text.RegularExpressions;
 
 namespace MeetingAudioAgent.Core.Meetings;
 
+internal sealed class TaskClassificationException(string taskId, string reason)
+    : FormatException($"任务 {taskId} 的{reason}");
+
 internal sealed partial class MinutesFactEvidence(MeetingTranscript source, MeetingPersonNames? names = null)
 {
     private readonly Dictionary<string, MeetingLine> originals = source.Lines.ToDictionary(line => line.Id, StringComparer.Ordinal);
@@ -15,6 +18,7 @@ internal sealed partial class MinutesFactEvidence(MeetingTranscript source, Meet
         foreach (var role in new[] { "owner", "requested_from", "recipient", "condition" })
             task[role] = Optional(task, role)?.Trim() is { Length: > 0 } value ? value : null;
 
+        var repairedDirection = NormalizeClassification(task, proofs);
         if (Optional(task, "assignment") == "assigned")
         {
             var owner = Optional(task, "owner");
@@ -25,6 +29,17 @@ internal sealed partial class MinutesFactEvidence(MeetingTranscript source, Meet
             var namedOwner = owner is null ? null : ResolveActorName(owner);
             var witnessedName = namedOwner is not null && (proofs.Any(proof => SupportsOwner(proof.Line.Text, namedOwner))
                 || names?.ResolveRole(namedOwner, proofs.Select(proof => proof.Line.Text), NameRole.Owner) is not null);
+            // A sentence can contain both "I'll do X" and "Zhou owns Y". Never override
+            // a separately evidenced assignment with the only first-person speaker.
+            if (witnessedName && matched.Length == 0) speaker = null;
+            if (!witnessedName && matched.Length == 0 && speaker is not null
+                && proofs.Any(proof => SeparateAssignment().IsMatch(proof.Line.Text)))
+                throw new TaskClassificationException(ApprovedMinutesTemplate.S(task, "id"),
+                    "执行人（owner）不明确，原话中同时有个人承诺和其他分工。");
+            if (repairedDirection && !witnessedName && (speaker is null
+                || owner is not null && !MinutesIdentityText.IsUnknownRole(owner) && matched.Length == 0))
+                throw new TaskClassificationException(ApprovedMinutesTemplate.S(task, "id"),
+                    "归属（direction）与执行人（owner）缺少一致的承接证据。");
             task["owner"] = (speaker is null ? null : Attribution(speaker)) ?? (witnessedName ? namedOwner : null);
             if (task["owner"] is null && commitments.Length == 0)
             {
@@ -43,6 +58,50 @@ internal sealed partial class MinutesFactEvidence(MeetingTranscript source, Meet
         }
         NormalizeDue(ApprovedMinutesTemplate.O(task, "due"), proofs);
     }
+
+    private static bool NormalizeClassification(JsonObject task, (MeetingLine Line, string Quote)[] proofs)
+    {
+        static string? Code(JsonNode? value) => value is JsonValue node && node.TryGetValue<string>(out var text)
+            ? text.Trim().ToLowerInvariant() : null;
+        var id = ApprovedMinutesTemplate.S(task, "id");
+        var assignment = Code(task["assignment"]);
+        var direction = Code(task["direction"]);
+        var owner = Optional(task, "owner");
+        var hasOwner = owner is not null && !MinutesIdentityText.IsUnknownRole(owner);
+        // Some responses put the direction in both fields. Never erase an owner or
+        // a spoken commitment to make an unassigned request fit the schema.
+        bool PlainRequest() => proofs is [var proof] && !IsDirectCommitment(proof)
+            && RequestOnly().IsMatch(proof.Line.Text.Trim());
+        if (assignment == "unassigned" && direction == "unassigned" && !hasOwner && PlainRequest())
+            assignment = "requested";
+        if (assignment is not ("assigned" or "requested"))
+            throw new TaskClassificationException(id, "承接状态（assignment）无效，应为 assigned 或 requested。");
+
+        // Strip personal routing, not the promise. Owner attribution still requires source evidence.
+        var repairedDirection = assignment == "assigned" && direction is "mine" or "waiting" or "unassigned";
+        if (task["direction"] is null || repairedDirection ||
+            assignment == "requested" && direction == "waiting" && !hasOwner && PlainRequest())
+            direction = assignment == "requested" ? "unassigned" : "team";
+        if (direction is not ("team" or "unassigned"))
+            throw new TaskClassificationException(id, "归属（direction）无效，应为 team 或 unassigned。");
+        if (assignment == "requested")
+        {
+            if (hasOwner)
+                throw new TaskClassificationException(id, "承接状态（assignment）为无人承接，却填写了执行人（owner）。");
+            if (direction != "unassigned")
+                throw new TaskClassificationException(id, "归属（direction）与无人承接的请求冲突，应为 unassigned。");
+            task["owner"] = null;
+        }
+        task["assignment"] = assignment;
+        task["direction"] = direction;
+        return repairedDirection;
+    }
+
+    [GeneratedRegex(@"^(?:请(?!问|求)|麻烦|劳烦)(?!.*(?:负责|安排|承诺|答应|同意|确定|承接|决定|分工|交给|改由|承担))[^，,。！？!?；;\r\n]+[。！？!?]?$", RegexOptions.CultureInvariant)]
+    private static partial Regex RequestOnly();
+
+    [GeneratedRegex(@"(?:^|[，,。！？!?；;\r\n])\s*(?:由|安排|指定|委托)?[^我，,。！？!?；;\r\n]{1,16}(?:负责(?!人)|承担|牵头|承接|主办)", RegexOptions.CultureInvariant)]
+    private static partial Regex SeparateAssignment();
 
     internal MeetingActionEvidence BuildTask(JsonObject task)
     {

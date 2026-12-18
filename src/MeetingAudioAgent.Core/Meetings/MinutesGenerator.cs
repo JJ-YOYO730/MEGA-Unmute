@@ -7,7 +7,7 @@ using MeetingAudioAgent.Core.TextProcessing;
 
 namespace MeetingAudioAgent.Core.Meetings;
 
-/// <summary>One whole-meeting request, verified evidence, then local rendering.</summary>
+/// <summary>Whole-meeting extraction with one bounded classification retry, verified evidence and local rendering.</summary>
 public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGenerator
 {
     internal bool UsesSavedTextService => client is TextCompletionClient;
@@ -20,18 +20,21 @@ public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGen
     internal const string PreviousSpeakerCodeTemplateVersion = ApprovedMinutesTemplate.Version + "/whole-meeting-evidence-v8";
     internal const string PriorEvidenceTemplateVersion = ApprovedMinutesTemplate.Version + "/whole-meeting-evidence-v9";
     internal const string PriorRosterTemplateVersion = ApprovedMinutesTemplate.Version + "/whole-meeting-evidence-v10";
-    internal const string SpeakerCodeTemplateVersion = ApprovedMinutesTemplate.Version + "/whole-meeting-evidence-v11";
+    internal const string PriorTaskTemplateVersion = ApprovedMinutesTemplate.Version + "/whole-meeting-evidence-v11";
+    internal const string SpeakerCodeTemplateVersion = ApprovedMinutesTemplate.Version + "/whole-meeting-evidence-v12";
     internal const string WholeMeetingStage = "整场整理";
+    internal const string TaskRetryStage = "任务分类不明确，正在自动重试（1/1）";
+    internal const string TaskRetryStep = "extract-0001-task-retry";
     internal static bool HasSpeakerCodes(string template) =>
-        template is SpeakerCodeTemplateVersion or PriorRosterTemplateVersion or PriorEvidenceTemplateVersion or PreviousSpeakerCodeTemplateVersion or PriorWholeMeetingTemplateVersion
+        RequiresConfirmedSpeakerNames(template) || template is PriorWholeMeetingTemplateVersion
             or ReconciledEvidenceTemplateVersion or SegmentedFactsTemplateVersion or PriorSpeakerCodeTemplateVersion;
     internal static bool RequiresConfirmedSpeakerNames(string template) =>
-        template is SpeakerCodeTemplateVersion or PriorRosterTemplateVersion or PriorEvidenceTemplateVersion or PreviousSpeakerCodeTemplateVersion;
+        template is SpeakerCodeTemplateVersion or PriorTaskTemplateVersion or PriorRosterTemplateVersion or PriorEvidenceTemplateVersion or PreviousSpeakerCodeTemplateVersion;
     public string TemplateVersion => SpeakerCodeTemplateVersion;
-    private static readonly string FactSystem = MinutesResources.Read("meeting.system.txt", "cf69aa17ce969dffcab5e98edfbe413fb2eded113f432e7f02a55d18926c712a")
+    private static readonly string FactSystem = MeetingPromptWithoutSelf()
         + """
 
-        【整场证据传输适配 whole-meeting-evidence-v11】
+        【整场证据传输适配 whole-meeting-evidence-v12】
         本次输入为一场按录音顺序排列的会议。lines 每行是按 line_fields 给出的数组。start_ms、end_ms 为录音位置。speaker_identity 是本次会议内稳定的发言人编号。speakers 只给已人工确认的姓名，其余为 null。同名不同编号保持独立。编号和身份字段只用于区分原话归属。coverage 按输入给定。应用用返回的同一个 JSON 对象排版，逐项核对全场，保留后段对早期意见、任务及时间的修订。
         事项和任务的 evidence 只返回从当前输入逐字复制的行号字符串数组，例如 ["L002","L017"]。topics 的 refs 同样只返回行号。此规则覆盖母版中的 quote 示例。省略 quote，应用会用准确行号填入系统保存的原句。同一事实需要多句支持时逐条给出行号。没有原句依据的事项直接省略。行号只用于证据字段。
         owner 只填人名明确的责任人，可用已人工确认的发言人编号或原话明确指派的姓名。有人明确承接但姓名不明时，保留任务、assignment=assigned 和承诺的原句，owner 留空。保留不同交付、承接、被请求方、接收人、条件及期限。把讨论范围、开关、场景和前提写具体。正式决定需要有拍板或达成一致的原句。保留改口、撤回、完成和条件变化的原句。未决信息写在其相关议题的 open 项，取消独立待确认事项字段。
@@ -42,6 +45,21 @@ public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGen
         """;
     private static readonly string TodaySystem = BuildTodaySystem();
     private const int MaxMergeLayers = 5;
+
+    // The standalone template also supports personal reminders. This client has no self field.
+    private static string MeetingPromptWithoutSelf()
+    {
+        var template = MinutesResources.Read("meeting.system.txt", "cf69aa17ce969dffcab5e98edfbe413fb2eded113f432e7f02a55d18926c712a");
+        var start = template.IndexOf("• 对每条会后行动", StringComparison.Ordinal);
+        var end = template.IndexOf("• 请求无人接单", StringComparison.Ordinal);
+        return (template[..start] +
+            "• 每条任务只按会上是否有人承接来分类。明确承诺或正式分工用 assignment=assigned、direction=team，姓名不明时保留承诺证据，owner=null。只有请求、无人承接时用 assignment=requested、direction=unassigned、owner=null。不要根据“我”、名单或收件人推断使用者身份。\n" +
+            template[end..])
+            .Replace("我在等谁", "谁在等交付", StringComparison.Ordinal)
+            .Replace("、self、", "、", StringComparison.Ordinal)
+            .Replace("self 是使用者已确认的身份，可为 null。", "", StringComparison.Ordinal)
+            .Replace("<mine | waiting | team | unassigned>", "<team | unassigned>", StringComparison.Ordinal);
+    }
 
     public async Task<MinutesArtifact> GenerateAsync(MeetingTranscript source, TextApiConfiguration configuration,
         IGenerationCheckpoint checkpoint, IProgress<string>? progress = null, CancellationToken ct = default)
@@ -70,19 +88,8 @@ public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGen
         var lines = numberedLines.Where(line => line.RecognitionWarning is null && MinutesProofQuote.HasWords(line.Text))
             .ToDictionary(line => line.Id, line => line.Text, StringComparer.Ordinal);
         var names = source.PersonRoster is { Count: > 0 } roster ? new MeetingPersonNames(roster) : null;
-        const string step = "extract-0001";
-        progress?.Report(WholeMeetingStage);
-        JsonObject facts;
-        try
-        {
-            facts = await RequestAsync(step, TextUsagePurpose.MeetingWhole, FactSystem, input, configuration, checkpoint,
-                raw => ParseFacts(raw, numbered, lines, names), ct);
-        }
-        catch (GenerationFailureException ex) when (ex.InvalidResponse && !ex.Uncertain)
-        {
-            await checkpoint.InvalidateAsync(step, CancellationToken.None);
-            throw;
-        }
+        var facts = await ExtractFactsAsync(input, configuration, checkpoint, progress,
+            raw => ParseFacts(raw, numbered, lines, names), ct);
 
         ct.ThrowIfCancellationRequested();
         var originalIds = numberedLines.Select((line, index) => (line.Id, OriginalId: source.Lines[index].Id))
@@ -93,6 +100,39 @@ public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGen
         var data = MinutesPresentation.BuildLocal(source, speakers, facts);
         var artifact = ApprovedMinutesTemplate.Rebuild(data.ToJsonString(Options), source, BuildAuxiliary(facts, source, speakers, names));
         return new MinutesSpeakerNames(source, confirmedOnly: true).Apply(artifact);
+    }
+
+    private async Task<JsonObject> ExtractFactsAsync(string input, TextApiConfiguration configuration,
+        IGenerationCheckpoint checkpoint, IProgress<string>? progress, Func<string, JsonObject> parse, CancellationToken ct)
+    {
+        // Keep the first receipt. Reopening after a crash replays it and follows the same
+        // retry key, so a saved retry is reused and an uncertain one is never sent again.
+        var step = "extract-0001";
+        var system = FactSystem;
+        progress?.Report(WholeMeetingStage);
+        while (true)
+        {
+            try
+            {
+                return await RequestAsync(step, TextUsagePurpose.MeetingWhole, system, input, configuration, checkpoint, parse, ct);
+            }
+            catch (GenerationFailureException ex) when (ex.InvalidResponse && !ex.Uncertain
+                && ex.InnerException is TaskClassificationException && step != TaskRetryStep)
+            {
+                ct.ThrowIfCancellationRequested();
+                step = TaskRetryStep;
+                const string reminder = "\n上次任务分类有误。请按原话重新核对全部任务。只用 assigned/team 或 requested/unassigned，后者执行人必须为空。保留每一项交付及其证据。";
+                if (FitsRequest(FactSystem + reminder, input, configuration)) system += reminder;
+                progress?.Report(TaskRetryStage);
+            }
+            catch (GenerationFailureException ex) when (ex.InvalidResponse && !ex.Uncertain)
+            {
+                await checkpoint.InvalidateAsync(step, CancellationToken.None);
+                if (step == TaskRetryStep)
+                    throw new GenerationFailureException($"已自动重试一次，仍未通过校验。{ex.Message}", stepKey: step, invalidResponse: true, inner: ex);
+                throw;
+            }
+        }
     }
 
     private static JsonObject WholeMeetingInput(MeetingTranscript source, MinutesSpeakerLabels speakers)
@@ -306,14 +346,8 @@ public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGen
                 else
                 {
                     KeepFields(item, "id", "topic_id", "action", "assignment", "direction", "owner", "requested_from", "recipient", "condition", "due", "evidence");
-                    ApprovedMinutesTemplate.S(item, "action"); var assignment = ApprovedMinutesTemplate.S(item, "assignment");
-                    if (item["direction"] is null) item["direction"] = assignment == "requested" ? "unassigned" : "team";
-                    var direction = ApprovedMinutesTemplate.S(item, "direction");
-                    if (assignment is not ("assigned" or "requested") || direction is not ("team" or "unassigned")) throw new FormatException("没有确认本人身份时不能生成本人或等待任务。");
+                    ApprovedMinutesTemplate.S(item, "action");
                     foreach (var key in new[] { "owner", "requested_from", "recipient", "condition" }) { item.TryAdd(key, null); NullableString(item, key); }
-                    if (assignment == "requested" && item["owner"] is not null && MinutesIdentityText.IsUnknownRole(Text(item, "owner")))
-                        item["owner"] = null;
-                    if (assignment == "requested" && (item["owner"] is not null || direction != "unassigned")) throw new FormatException("无人承接请求不能填写执行人。");
                     if (item["due"] is null) item["due"] = new JsonObject();
                     var due = ApprovedMinutesTemplate.O(item, "due");
                     KeepFields(due, "raw", "value", "strength");

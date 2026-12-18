@@ -63,7 +63,7 @@
       model('TextApiModel', '模型名称', 'list-text-models') +
       text('TextApiKey', 'API 密钥', 'type="password"') +
       buttons(button('clear-text-key', '清除纪要密钥', 'text')) +
-      toggle('AutoGenerateMinutes', '自动为新录音整理和归档纪要', false, '只处理新完成的转写。额度用尽后可在全部录音中选择重试失败纪要。')) +
+      toggle('AutoGenerateMinutes', '自动为新录音整理和归档纪要', false, '只处理新完成的转写。任务分类无法在本地修正时，自动重试一次，可能额外计费。额度用尽后可在全部录音中选择重试失败纪要。')) +
       card('用量明细', buttons(button('text-usage', '每次文字请求的 Token 用量…'))) +
       advanced(pair(text('TextConcurrency', '文字整理初始并发（1–16）', 'title="初始并发默认 8 路。设置 8 路或以上时，程序按耗时和限流情况调整。"'), text('MeetingsTimeZone', '会议时区')) +
         pair(text('TextTimeout', '请求超时（秒）'), text('TextRetries', '限流重试（0–5）')) +

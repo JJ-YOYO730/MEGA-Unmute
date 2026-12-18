@@ -16,7 +16,8 @@ internal sealed class DurableGenerationCheckpoint(MeetingMinutesRepository repos
         var step = repository.BeginStep(jobId, stepKey, requestFingerprint, out var started);
         if (!started)
         {
-            if (step.State == CheckpointState.ResponseSaved && step.Response is { } cached) return cached;
+            // An invalid, exhausted retry is parsed again to show its exact field error.
+            if (step.State is CheckpointState.ResponseSaved or CheckpointState.Invalid && step.Response is { } cached) return cached;
             if (step.State is CheckpointState.Requesting or CheckpointState.Uncertain)
                 throw new GenerationFailureException("该步骤结果不确定，请确认后手动重试", true, stepKey);
             throw new GenerationFailureException(step.Error ?? "该步骤失败，请手动重试", stepKey: stepKey);
@@ -53,7 +54,7 @@ internal sealed class DurableGenerationCheckpoint(MeetingMinutesRepository repos
         ct.ThrowIfCancellationRequested();
         if (repository.GetStep(jobId, stepKey) is { State: CheckpointState.ResponseSaved or CheckpointState.Failed } step)
             repository.SaveStep(step with { State = CheckpointState.Invalid,
-                Error = "完整响应未通过校验；仅此步骤需重新请求" });
+                Error = step.Error ?? "完整响应未通过校验；仅此步骤需重新请求" });
         return Task.CompletedTask;
     }
 }

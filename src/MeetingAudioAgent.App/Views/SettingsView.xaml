@@ -100,6 +100,7 @@
                                  ToolTip="发送固定短文本测试服务，可能产生服务费用。"/><Button Content="清除纪要密钥" Click="DeleteTextKey_Click" Style="{DynamicResource Quiet}" Margin="0,0,0,8"/></WrapPanel>
               <TextBlock x:Name="TextTestStatus" Style="{DynamicResource Hint}" AutomationProperties.LiveSetting="Polite"/>
               <CheckBox x:Name="AutoGenerateMinutes" AutomationProperties.Name="自动为新录音整理纪要" Margin="0,0,0,6"><TextBlock Text="自动为新录音整理和归档纪要" TextWrapping="Wrap"/></CheckBox>
+              <TextBlock Text="任务分类无法在本地修正时，自动重试一次，可能额外计费。" Style="{DynamicResource Hint}" TextWrapping="Wrap"/>
               <TextBlock Text="文字整理初始并发（1–16）" Style="{DynamicResource FieldLabel}" Margin="0,16,0,6"/>
               <TextBox x:Name="TextConcurrency" Width="110" HorizontalAlignment="Left" AutomationProperties.Name="文字整理初始并发，1 至 16"
                        ToolTip="默认 8 路。设为 8 路或以上时，程序按耗时和限流情况调整。"/>

@@ -24,6 +24,7 @@ internal static partial class MinutesProgress
         }
 
         if (stage == MinutesGenerator.WholeMeetingStage) return Estimate(4, 95, 175);
+        if (stage == MinutesGenerator.TaskRetryStage) return Estimate(85, 95, 175);
         var wave = ExtractionWave().Match(stage);
         if (wave.Success && int.TryParse(wave.Groups[1].Value, CultureInfo.InvariantCulture, out var first)
             && int.TryParse(wave.Groups[3].Value, CultureInfo.InvariantCulture, out var total) && total > 0)

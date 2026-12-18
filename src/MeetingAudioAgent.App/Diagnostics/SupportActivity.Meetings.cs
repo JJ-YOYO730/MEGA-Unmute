@@ -286,6 +286,7 @@ internal static partial class SupportActivity
     {
         not string { Length: > 0 } => null,
         "extract-0001" => "MeetingExtract",
+        MinutesGenerator.TaskRetryStep => "MeetingTaskRetry",
         string key when key.StartsWith("day-extract-", StringComparison.Ordinal) => "DayExtract",
         string key when key.StartsWith("day-merge-", StringComparison.Ordinal) => "DayMerge",
         _ => "Other"
@@ -295,6 +296,7 @@ internal static partial class SupportActivity
     {
         not string { Length: > 0 } => null,
         "整场整理" => "MeetingExtract",
+        MinutesGenerator.TaskRetryStage => "MeetingTaskRetry",
         "本地排版" => "LocalLayout",
         "整理今天的重点" => "DayExtract",
         string stage when stage.StartsWith("合并今日重点第 ", StringComparison.Ordinal) => "DayMerge",
@@ -316,6 +318,7 @@ internal static partial class SupportActivity
         _ when error.StartsWith("文字服务发生重定向", StringComparison.Ordinal)
             || error.StartsWith("文字服务返回重定向", StringComparison.Ordinal) => "RedirectRejected",
         _ when error.StartsWith("文字服务响应未完整接收", StringComparison.Ordinal) => "IncompleteResponse",
+        _ when error.StartsWith("已自动重试一次，仍未通过校验", StringComparison.Ordinal) => "RetryValidationFailed",
         _ when error.StartsWith("模型结果未通过结构或证据校验", StringComparison.Ordinal) => "InvalidStructureOrEvidence",
         _ when error.StartsWith("文字服务返回无效结果：输出达到长度上限", StringComparison.Ordinal) => "OutputLimitExceeded",
         _ when error.StartsWith("文字服务返回无效结果", StringComparison.Ordinal) => "InvalidResponse",

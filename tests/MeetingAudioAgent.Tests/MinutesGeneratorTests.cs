@@ -246,7 +246,7 @@ public sealed class MinutesGeneratorTests
     }
 
     [Fact]
-    public async Task Fact_transport_keeps_the_approved_prompt_as_prefix_and_has_a_new_cache_version()
+    public async Task Fact_transport_limits_task_categories_without_changing_the_standalone_template()
     {
         var assembly = typeof(MinutesGenerator).Assembly;
         using var stream = assembly.GetManifestResourceStream(assembly.GetManifestResourceNames().Single(name => name.EndsWith("meeting.system.txt", StringComparison.Ordinal)))!;
@@ -256,17 +256,260 @@ public sealed class MinutesGeneratorTests
         var client = new FixtureClient { EmptyExtractQuotes = true };
         var generator = new MinutesGenerator(client);
         await generator.GenerateAsync(MinutesTemplateTests.Source([MinutesTemplateTests.Line("L001", "只是待评估。")]), Config(), new Checkpoint());
-        Assert.StartsWith(Encoding.UTF8.GetString(bytes), client.Calls[0].System);
-        Assert.Contains("整场证据传输适配 whole-meeting-evidence-v11", client.Calls[0].System);
-        Assert.Contains("evidence 只返回从当前输入逐字复制的行号字符串数组", client.Calls[0].System);
-        Assert.Contains("取消独立待确认事项字段", client.Calls[0].System);
-        Assert.EndsWith("/whole-meeting-evidence-v11", generator.TemplateVersion);
+        Assert.Contains("<mine | waiting | team | unassigned>", Encoding.UTF8.GetString(bytes));
+        var prompt = Assert.Single(client.Calls).System;
+        Assert.Contains("<assigned | requested>", prompt);
+        Assert.Contains("<team | unassigned>", prompt);
+        Assert.DoesNotContain("mine", prompt, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("waiting", prompt, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("self", prompt, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("整场证据传输适配 whole-meeting-evidence-v12", prompt);
+        Assert.Contains("evidence 只返回从当前输入逐字复制的行号字符串数组", prompt);
+        Assert.Contains("取消独立待确认事项字段", prompt);
+        Assert.EndsWith("/whole-meeting-evidence-v12", generator.TemplateVersion);
+        const string previous = ApprovedMinutesTemplate.Version + "/whole-meeting-evidence-v11";
+        Assert.True(MinutesGenerator.HasSpeakerCodes(previous));
+        Assert.True(MinutesGenerator.RequiresConfirmedSpeakerNames(previous));
         Assert.NotEqual(ApprovedMinutesTemplate.Version, generator.TemplateVersion);
         Assert.True(MinutesGenerator.HasSpeakerCodes(MinutesGenerator.PreviousSpeakerCodeTemplateVersion));
         Assert.True(MinutesGenerator.RequiresConfirmedSpeakerNames(MinutesGenerator.PreviousSpeakerCodeTemplateVersion));
         Assert.True(MinutesGenerator.HasSpeakerCodes(MinutesGenerator.PriorEvidenceTemplateVersion));
         Assert.True(MinutesGenerator.RequiresConfirmedSpeakerNames(MinutesGenerator.PriorEvidenceTemplateVersion));
         Assert.True(MinutesGenerator.RequiresConfirmedSpeakerNames(generator.TemplateVersion));
+    }
+
+    [Theory]
+    [InlineData("mine")]
+    [InlineData(" Waiting ")]
+    public async Task Personal_directions_keep_confirmed_and_anonymous_commitments_with_original_evidence(string direction)
+    {
+        const string person = "person:12345678111122223333444444444444";
+        var source = MinutesTemplateTests.Source([
+            MinutesTemplateTests.Line("L001", "如果资料齐全，我负责周五提交清单。", speaker: "李工")
+                with { Id = "original-1", Identity = "Manual", SpeakerIdentity = person },
+            MinutesTemplateTests.Line("L002", "我负责复核清单。")
+                with { Id = "original-2", Identity = "Unknown", SpeakerIdentity = "chunk:2" }
+        ]);
+        var client = new FixtureClient
+        {
+            ConfigureFacts = (_, facts) =>
+            {
+                var submit = TaskFact("T1", "提交清单", " Assigned ", "L001", "S01");
+                submit["direction"] = direction;
+                submit["condition"] = "资料齐全";
+                submit["due"] = new JsonObject { ["raw"] = "周五", ["strength"] = "firm" };
+                var review = TaskFact("T2", "复核清单", "assigned", "L002");
+                review["direction"] = direction;
+                facts["tasks"] = new JsonArray(submit, review);
+            }
+        };
+
+        var result = await new MinutesGenerator(client).GenerateAsync(source, Config(), new Checkpoint());
+
+        Assert.Single(client.Calls);
+        var actions = result.Auxiliary.ActionEvidence!;
+        Assert.Equal(2, actions.Count);
+        Assert.All(actions, action => Assert.Equal("assigned", action.Assignment));
+        var submit = Assert.Single(actions, action => action.Action == "提交清单");
+        Assert.Equal("李工", submit.Owner);
+        Assert.Equal(person, submit.OwnerIdentity);
+        Assert.Equal("资料齐全", submit.Condition);
+        Assert.Equal("周五", submit.DueRaw);
+        Assert.Equal("firm", submit.DueStrength);
+        Assert.Equal(["original-1"], submit.LineIds);
+        var review = Assert.Single(actions, action => action.Action == "复核清单");
+        Assert.Null(review.Owner);
+        Assert.Null(review.OwnerIdentity);
+        Assert.Equal(["original-2"], review.LineIds);
+    }
+
+    [Theory]
+    [InlineData("requested", "waiting")]
+    [InlineData("unassigned", "unassigned")]
+    [InlineData(" REQUESTED ", " UnAssigned ")]
+    public async Task Unaccepted_request_keeps_the_addressee_without_inventing_an_owner(string assignment, string direction)
+    {
+        var source = MinutesTemplateTests.Source([MinutesTemplateTests.Line("L001", "请周工把截图发到群里。")]);
+        var client = new FixtureClient
+        {
+            ConfigureFacts = (_, facts) =>
+            {
+                var task = TaskFact("T1", "把截图发到群里", assignment, "L001");
+                task["direction"] = direction;
+                task["requested_from"] = "周工";
+                task["recipient"] = "群里";
+                facts["tasks"] = new JsonArray(task);
+            }
+        };
+        var result = await new MinutesGenerator(client).GenerateAsync(source, Config(), new Checkpoint());
+
+        Assert.Single(client.Calls);
+        var request = Assert.Single(result.Auxiliary.ActionEvidence!);
+        Assert.Equal("requested", request.Assignment);
+        Assert.Equal("周工", request.RequestedFrom);
+        Assert.Equal("群里", request.Recipient);
+        Assert.Null(request.Owner);
+        Assert.Equal(["L001"], request.LineIds);
+        Assert.Contains("待落实 · 把截图发到群里", result.PlainText);
+    }
+
+    [Theory]
+    [InlineData("waiting")]
+    [InlineData("unassigned")]
+    public async Task Routing_repair_does_not_move_an_explicit_assignment_to_a_different_speaker(string direction)
+    {
+        var source = MinutesTemplateTests.Source([
+            MinutesTemplateTests.Line("L001", "我负责接口，周工负责复核清单。", speaker: "李工")
+                with { Identity = "Manual", SpeakerIdentity = "person:12345678111122223333444444444444" }
+        ]);
+        var client = new FixtureClient
+        {
+            ConfigureFacts = (_, facts) =>
+            {
+                var task = TaskFact("T1", "复核清单", "assigned", "L001", "周工");
+                task["direction"] = direction;
+                facts["tasks"] = new JsonArray(task);
+            }
+        };
+        var result = await new MinutesGenerator(client).GenerateAsync(source, Config(), new Checkpoint());
+        Assert.Single(client.Calls);
+        var action = Assert.Single(result.Auxiliary.ActionEvidence!);
+        Assert.Equal("周工", action.Owner);
+        Assert.Null(action.OwnerIdentity);
+        Assert.Equal("assigned", action.Assignment);
+    }
+
+    [Theory]
+    [InlineData("会议决定由周工负责提交清单。", "unassigned", "unassigned")]
+    [InlineData("我负责提交清单。", "unassigned", "unassigned")]
+    [InlineData("请周工提交清单。", "requested", "mine")]
+    [InlineData("请周工提交清单。", "assigned", "unassigned")]
+    [InlineData("我负责提交清单。", "requested", "waiting")]
+    [InlineData("我负责接口，周工负责复核清单。", "assigned", "waiting")]
+    [InlineData("我负责接口，周工负责复核清单。", "assigned", "team")]
+    public async Task Conflicting_evidence_is_not_silently_reclassified(string text, string assignment, string direction)
+    {
+        var client = new FixtureClient
+        {
+            ConfigureFacts = (_, facts) =>
+            {
+                var task = TaskFact("T2", text.Contains("复核") ? "复核清单" : "提交清单", assignment, "L001");
+                task["direction"] = direction;
+                facts["tasks"] = new JsonArray(task);
+            }
+        };
+        var error = await Assert.ThrowsAsync<GenerationFailureException>(() => new MinutesGenerator(client).GenerateAsync(
+            MinutesTemplateTests.Source([MinutesTemplateTests.Line("L001", text)]), Config(), new Checkpoint()));
+        Assert.Contains("T2", error.Message);
+        Assert.Equal(2, client.Calls.Count);
+    }
+
+    [Theory]
+    [InlineData("assignment")]
+    [InlineData("direction")]
+    [InlineData("owner")]
+    public async Task Unresolved_task_conflict_retries_once_and_reports_only_task_and_field(string field)
+    {
+        const string privateValue = "私有模型返回内容";
+        var source = MinutesTemplateTests.Source([MinutesTemplateTests.Line("L001", "请会后提交清单。")]);
+        var client = new FixtureClient
+        {
+            ConfigureFacts = (_, facts) =>
+            {
+                var task = TaskFact("T7", "提交清单", "requested", "L001");
+                task["direction"] = "unassigned";
+                task[field] = privateValue;
+                facts["tasks"] = new JsonArray(task);
+            }
+        };
+        var error = await Assert.ThrowsAsync<GenerationFailureException>(() =>
+            new MinutesGenerator(client).GenerateAsync(source, Config(), new Checkpoint()));
+
+        Assert.Equal(2, client.Calls.Count);
+        Assert.True(error.InvalidResponse);
+        Assert.False(error.Uncertain);
+        Assert.Contains("T7", error.Message);
+        Assert.Contains(field, error.Message);
+        Assert.Contains("重试", error.Message);
+        Assert.DoesNotContain(privateValue, error.Message);
+        Assert.DoesNotContain(privateValue, client.Calls[1].System);
+        Assert.Equal(client.Calls[0].UserText, client.Calls[1].UserText);
+    }
+
+    [Fact]
+    public async Task Cancellation_after_classification_error_prevents_another_request()
+    {
+        using var cancel = new CancellationTokenSource();
+        var source = MinutesTemplateTests.Source([MinutesTemplateTests.Line("L001", "请会后提交清单。")]);
+        var client = new FixtureClient
+        {
+            ConfigureFacts = (_, facts) =>
+            {
+                facts["tasks"] = new JsonArray(TaskFact("T1", "提交清单", "invalid", "L001"));
+                cancel.Cancel();
+            }
+        };
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            new MinutesGenerator(client).GenerateAsync(source, Config(), new Checkpoint(), ct: cancel.Token));
+        Assert.Single(client.Calls);
+    }
+
+    [Theory]
+    [InlineData("success")]
+    [InlineData("uncertain")]
+    [InlineData("invalid")]
+    public async Task Classification_retry_is_never_resent_on_durable_reopen(string outcome)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "minutes-task-retry-" + Guid.NewGuid());
+        try
+        {
+            var source = MinutesTemplateTests.Source([MinutesTemplateTests.Line("L001", "请会后提交清单。")]);
+            var attempt = 0;
+            var client = new FixtureClient
+            {
+                ConfigureFacts = (_, facts) =>
+                {
+                    if (++attempt == 2 && outcome == "uncertain") throw new GenerationFailureException("请求超时", uncertain: true);
+                    facts["tasks"] = new JsonArray(TaskFact("T1", "提交清单",
+                        attempt == 1 || outcome == "invalid" ? "invalid" : "requested", "L001"));
+                }
+            };
+            var generator = new MinutesGenerator(client);
+            var repository = new MeetingMinutesRepository(new AppPaths(root));
+            repository.Initialize();
+            var job = repository.EnsureJob(new(Guid.NewGuid(), MinutesJobKind.Meeting, source.MeetingId.ToString(), "task-retry",
+                MinutesJobState.Queued, source.InputVersion, "config", generator.TemplateVersion, "{}", "{}", DateTimeOffset.UtcNow));
+            async Task<string?> Run(MinutesGenerator current, MeetingMinutesRepository store)
+            {
+                var generation = current.GenerateAsync(source, Config(), new DurableGenerationCheckpoint(store, job.Id));
+                if (outcome != "success")
+                {
+                    var failure = await Assert.ThrowsAsync<GenerationFailureException>(() => generation);
+                    Assert.Equal(outcome == "uncertain", failure.Uncertain);
+                    if (outcome == "invalid") Assert.Contains("T1", failure.Message);
+                    return null;
+                }
+                var result = await generation;
+                Assert.Equal("requested", Assert.Single(result.Auxiliary.ActionEvidence!).Assignment);
+                return result.DataJson;
+            }
+
+            var original = await Run(generator, repository);
+            Assert.Equal(2, client.Calls.Count);
+            var reopened = new MeetingMinutesRepository(new AppPaths(root));
+            reopened.Initialize();
+            var resumed = new FixtureClient();
+            Assert.Equal(original, await Run(new MinutesGenerator(resumed), reopened));
+            Assert.Empty(resumed.Calls);
+            if (outcome == "invalid")
+            {
+                reopened.SetJobState(job.Id, MinutesJobState.Failed, "invalid");
+                reopened.RetryJob(job.Id);
+                await new MinutesGenerator(resumed).GenerateAsync(source, Config(), new DurableGenerationCheckpoint(reopened, job.Id));
+                Assert.Single(resumed.Calls);
+            }
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
 
     [Theory]
