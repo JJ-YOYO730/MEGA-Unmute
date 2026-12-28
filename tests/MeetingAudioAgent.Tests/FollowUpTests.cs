@@ -490,6 +490,160 @@ public sealed class FollowUpTests
 
     private static DateTimeOffset At(int day, int hour, int minute = 0) => new(2026, 11, day, hour, minute, 0, TimeSpan.FromHours(8));
 
+    [Fact]
+    public async Task Local_lookup_finds_edits_but_quotes_the_original_including_unicode()
+    {
+        using var fixture = new Fixture();
+        const string original = "旧文本为八二九五。";
+        var edited = fixture.Line("新版明确为８２９５和𠀱。", fixture.Other, original: original);
+        var id = fixture.Meeting(At(18, 9), [edited], [], hasMinutes: false);
+        var service = fixture.NewService();
+        var hit = Assert.Single((await service.AskAsync("8295", id)).Findings);
+        Assert.Contains("修订稿命中", hit.Text);
+        Assert.Equal(original, Assert.Single(hit.Evidence).OriginalText);
+        Assert.Equal(original, Assert.Single((await service.AskAsync("八二九五")).Findings).Text);
+        Assert.Single((await service.AskAsync("和𠀱")).Findings);
+        Assert.Empty((await service.AskAsync("！")).Findings);
+    }
+
+    [Fact]
+    public async Task Quotes_are_ranked_by_exactness_then_recency_and_stop_at_six()
+    {
+        using var fixture = new Fixture();
+        var ids = Enumerable.Range(1, 8).Select(day => fixture.Meeting(At(day, 10),
+            [fixture.Line("热管理策略的讨论", fixture.Self)], [])).ToArray();
+        fixture.Meeting(At(10, 10), [fixture.Line("热管理调整与旧有策略", fixture.Other)], []);
+        var result = await fixture.NewService().AskAsync("热管理策略");
+        Assert.Equal(ids.Reverse().Take(6), result.Findings.Select(item => Assert.Single(item.Evidence).MeetingId));
+    }
+
+    [Fact]
+    public async Task Timeline_keeps_project_boundaries_chronology_and_questions_distinct_from_withdrawals()
+    {
+        using var fixture = new Fixture();
+        var obsolete = fixture.Line("PAB 决定采用独立电源。", fixture.Other);
+        var changed = fixture.Line("PAB 原方案改为共享电源。", fixture.Self);
+        var proposal = fixture.Line("PAB 是否撤回之前的方案？", fixture.Other, start: 4200);
+        var final = fixture.Line("PAB 撤回上次的共享电源方案。", fixture.Self);
+        var latest = fixture.Meeting(At(17, 10), [final], []);
+        var first = fixture.Meeting(At(10, 10), [obsolete], []);
+        var middle = fixture.Meeting(At(15, 10), [changed, proposal], []);
+        var unrelated = fixture.Meeting(At(17, 11), [fixture.Line("PAB 决定采用完全不同的方案。", fixture.Self)], []);
+        var service = fixture.NewService();
+        foreach (var id in new[] { first, middle, latest }) await service.LinkMeetingAsync(id, "6102");
+        await service.LinkMeetingAsync(unrelated, "别的项目");
+        var result = await service.AskAsync("6102 PAB 结论变化");
+        Assert.Equal(new[] { obsolete, changed, proposal, final }.Select(line => line.UtteranceId),
+            result.Findings.Select(item => Assert.Single(item.Evidence).UtteranceId));
+        Assert.Contains("调整", result.Findings[1].Text);
+        Assert.Contains("待确认", result.Findings[2].Text);
+        Assert.Contains("撤回", result.Findings[3].Text);
+        Assert.Equal(4, (await service.AskAsync("PAB 后来有没有修改？", project: "6102")).Findings.Count);
+        Assert.Single((await service.AskAsync("PAB 结论变化", first)).Findings);
+        Assert.Empty((await service.AskAsync("结论变化")).Findings);
+        Assert.Empty((await service.AskAsync("无关议题结论变化", project: "6102")).Findings);
+    }
+
+    [Fact]
+    public async Task Timeline_never_relies_on_stale_or_invisible_references()
+    {
+        using var fixture = new Fixture();
+        var line = fixture.Line("取决于周四的验证。", fixture.Self);
+        var project = fixture.Meeting(At(9, 9), [line], [], decisions: [new("one", "PAB 方式继续执行。", ["missing"])]);
+        var stale = fixture.Meeting(At(10, 9), [line], [], decisions: [new("two", "PAB 方式继续执行。", [line.Id])], provisional: true);
+        var service = fixture.NewService();
+        Assert.Empty((await service.AskAsync("PAB结论变化", project)).Findings);
+        Assert.Empty((await service.AskAsync("PAB结论变化", stale)).Findings);
+    }
+
+    [Fact]
+    public async Task Promises_only_include_accepted_open_local_tasks_with_an_available_source()
+    {
+        using var fixture = new Fixture();
+        var line = fixture.Line("我负责明天提交接口变更清单。", fixture.Self);
+        var id = fixture.Meeting(At(17, 10), [line], [fixture.Action(line, "提交接口变更清单", "明天")]);
+        var service = fixture.NewService();
+        const string query = "最近一个月我有哪些答应别人但还没完成的事情？";
+        Assert.Contains("指定自己", (await service.AskAsync(query)).Answer);
+        await fixture.Enable(service);
+        var task = Assert.Single((await service.GetCenterAsync()).Tasks);
+        Assert.Empty((await service.AskAsync(query)).Findings);
+        await service.AcceptTaskAsync(task.Id, FollowUpDirection.Promised, task.ProposedDeadline!.DueUtc);
+        Assert.Equal(id, Assert.Single(Assert.Single((await service.AskAsync(query)).Findings).Evidence).MeetingId);
+        foreach (var phrase in new[] { "最近一个月有哪些答应别人但还没完成的事情？", "近30天我还没完成的承诺", "近30天我答应别人还没完成的事" })
+        {
+            Assert.True(FollowUpService.IsLocalMeetingQuery(phrase));
+            Assert.Equal(id, Assert.Single(Assert.Single((await service.AskAsync(phrase)).Findings).Evidence).MeetingId);
+        }
+        Assert.False(FollowUpService.IsLocalMeetingQuery("最近一个月李工有哪些答应别人但还没完成的事情？"));
+        fixture.Clock.Now = fixture.Clock.Now.AddDays(31);
+        Assert.Empty((await service.AskAsync("近30天我的未完成待办")).Findings);
+        fixture.Clock.Now = fixture.Clock.Now.AddDays(-31);
+        await service.SetTaskStateAsync(task.Id, FollowUpTaskState.Completed);
+        Assert.Empty((await service.AskAsync(query)).Findings);
+    }
+
+    [Theory]
+    [InlineData("温度变化", "温度变化超过五度需要复测。")]
+    [InlineData("取消键", "先点取消键退出。")]
+    [InlineData("上次为什么取消PAB", "因为资源不足，取消PAB。")]
+    public async Task Ordinary_phrases_and_reasons_are_not_misclassified_as_decision_history(string query, string text)
+    {
+        using var fixture = new Fixture();
+        var id = fixture.Meeting(At(16, 9), [fixture.Line(text, fixture.Other)], []);
+        Assert.Equal(text, Assert.Single((await fixture.NewService().AskAsync(query, id)).Findings).Evidence.Single().OriginalText);
+    }
+
+    [Fact]
+    public async Task Losing_visibility_during_a_slow_center_load_never_republishes_an_excluded_quote()
+    {
+        using var fixture = new Fixture();
+        var line = fixture.Line("我下周一提交合成清单。", fixture.Self);
+        var first = fixture.Meeting(At(18, 9), [line], [fixture.Action(line, "提交合成清单", "下周一")]);
+        var other = fixture.Meeting(At(18, 10), [fixture.Line("其他话题。", fixture.Other)], []);
+        var setup = fixture.NewService();
+        await fixture.Enable(setup);
+        var task = Assert.Single((await setup.GetCenterAsync()).Tasks);
+        await setup.AcceptTaskAsync(task.Id, FollowUpDirection.Promised, task.ProposedDeadline!.DueUtc);
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = fixture.NewService(onRead: async id =>
+        {
+            if (id != other) return;
+            entered.TrySetResult();
+            await release.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        });
+        var loading = service.GetCenterAsync();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        fixture.Meeting(At(18, 9), [], [], first);
+        service.ClearSourceCache();
+        release.SetResult();
+        foreach (var center in new[] { await loading, await service.ReadStoredCenterAsync() })
+        {
+            var kept = Assert.Single(center.Tasks);
+            Assert.Equal(task.Id, kept.Id);
+            Assert.Equal(FollowUpTaskState.Open, kept.State);
+            var hidden = Assert.Single(kept.Evidence);
+            Assert.False(hidden.SourceAvailable);
+            Assert.Empty(hidden.OriginalText);
+            Assert.Null(hidden.StartMs);
+        }
+    }
+
+    [Fact]
+    public async Task Cancelled_last_read_does_not_publish_a_refresh_snapshot()
+    {
+        using var fixture = new Fixture();
+        var line = fixture.Line("我下周一提交合成清单。", fixture.Self);
+        fixture.Meeting(At(18, 9), [line], [fixture.Action(line, "提交合成清单", "下周一")]);
+        using var cts = new CancellationTokenSource();
+        var service = fixture.NewService(onRead: _ => { cts.Cancel(); return Task.CompletedTask; });
+        await fixture.Enable(service);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => service.GetCenterAsync(cts.Token));
+        Assert.False(service.HasStoredCenterSnapshot);
+    }
+
     private sealed class Fixture : IDisposable
     {
         private readonly DirectoryInfo directory = Directory.CreateTempSubdirectory("MeetingAudioAgent-followup-tests-");
@@ -507,9 +661,14 @@ public sealed class FollowUpTests
             Voice = new([Self, Other]);
         }
 
-        internal FollowUpService NewService(bool reviewOnly = false) => new(Paths, Voice,
+        internal FollowUpService NewService(bool reviewOnly = false, Func<Guid, Task>? onRead = null) => new(Paths, Voice,
             _ => Task.FromResult<IReadOnlyList<MeetingSummary>>(meetings.Values.Select(detail => detail.Meeting).ToArray()),
-            (id, _) => Task.FromResult(meetings[id]), _ => originals, reviewOnly, Clock);
+            async (id, _) =>
+            {
+                var result = meetings[id];
+                if (onRead is not null) await onRead(id);
+                return result;
+            }, _ => originals, reviewOnly, Clock);
 
         internal Task Enable(FollowUpService service) => service.SaveSettingsAsync(new() { SelfPersonId = Self.Id, DesktopNotificationsEnabled = true });
 

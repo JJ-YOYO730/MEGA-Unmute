@@ -17,6 +17,11 @@
 .settings-panel .connection-status { margin: 4px 0 0; color: var(--ink-3); font-size: 13px; overflow-wrap: anywhere; }
 .connection-status[data-tone="ok"] { color: var(--success-ink); }
 .connection-status[data-tone="error"] { color: var(--error-ink); }
+#textPausePanel:not([hidden]) { display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+  background: var(--warning-background); border-radius: 10px; padding: 12px 14px; }
+#textPausePanel p { color: var(--warning-ink); font-size: 13px; line-height: 1.6; flex: 1 1 260px; margin: 0; }
+#textPausePanel button { background: var(--card); color: var(--ink); }
+#textPausePanel button:hover { background: var(--fill); }
 .settings-panel .btn.text { color: var(--link); }
 .settings-panel .btn.text:hover { background: var(--fill); }
 #folderList { list-style: none; }
@@ -24,11 +29,14 @@
 #folderList span { min-width: 0; overflow-wrap: anywhere; }
 #folderGroup[aria-invalid="true"] { outline: 1px solid var(--error-ink); }
 .settings-panel h2 { font-size: 17px; line-height: 24px; }
+#MinutesGlossary { box-sizing: border-box; width: 100%; min-height: 96px; max-height: 40vh; padding: 10px 12px; resize: vertical; font: inherit; line-height: 1.6; color: inherit; background: var(--fill); border: 1px solid var(--sep); border-radius: var(--r-ctl); }
+#MinutesGlossary[aria-invalid="true"] { border-color: var(--error-ink); }
+#glossaryHint { margin-top: 4px; }
 .settings-panel h3 { font-size: 14px; margin-bottom: 8px; }
 .settings-panel p { color: var(--ink-2); font-size: 13px; overflow-wrap: anywhere; }
 .settings-panel p:empty { display: none; }
 .settings-panel .model-status[data-tone="ok"] { color: var(--success-ink); }
-.settings-panel .model-status[data-tone="error"], #issueExportStatus[data-tone="error"] { color: var(--error-ink); }
+.settings-panel .model-status[data-tone="error"], #issueExportStatus[data-tone="error"], #databaseStatus[data-tone="error"] { color: var(--error-ink); }
 .settings-panel details summary { cursor: pointer; font-weight: 600; }
 .settings-panel details[open] summary { margin-bottom: 12px; }
 .settings-panel details .advanced { display: grid; gap: 12px; }

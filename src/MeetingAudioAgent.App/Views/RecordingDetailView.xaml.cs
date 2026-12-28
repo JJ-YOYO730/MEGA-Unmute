@@ -27,6 +27,7 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
     private bool _refreshPending;
     private long _editingRevision;
     private long _navigationRevision;
+    private long _snapshotRevision, _publishedSnapshot;
     private long _playbackRevision;
     private readonly Dictionary<Guid, TextDraft> _drafts = new();
     private readonly Dictionary<Guid, string> _savedTexts = new();
@@ -48,7 +49,7 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
     private const string MeetingNoiseHint = "标记后从本场转写、发言统计和纪要输入中排除，可在「移除与恢复发言」中恢复。";
     private sealed record TextDraft(string Text, Guid? PersonId, bool MeetingNoise, int Scope, bool Locked, bool Enroll,
         string ClipStart, string ClipEnd);
-    public bool HasUnsavedTextEdits => _drafts.Any(x => _savedTexts.TryGetValue(x.Key, out var saved) && x.Value.Text != saved);
+    public bool HasUnsavedTextEdits => _webDrafts.Count != 0 || _drafts.Any(x => _savedTexts.TryGetValue(x.Key, out var saved) && x.Value.Text != saved);
     public RecordingDetailView()
     {
         InitializeComponent();
@@ -70,8 +71,8 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         Unloaded += (_, _) => StopPlayback();
         IsVisibleChanged += async (_, _) =>
         {
-            if (!IsVisible) StopPlayback();
-            else if (_refreshPending) await RefreshVisibleSnapshotAsync();
+            if (!IsVisible) { StopPlayback(); InvalidateReview(); }
+            else { if (_refreshPending) await RefreshVisibleSnapshotAsync(); ShowReviewWhenReady(); }
         };
         ErrorRecovery.Expanded += (_, _) => UpdateLayoutMode();
         ErrorRecovery.Collapsed += (_, _) => UpdateLayoutMode();
@@ -92,10 +93,13 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
             person?.Id, person?.MeetingNoise == true, ScopeChoice.SelectedIndex, LockIdentity.IsChecked == true,
             EnrollVoice.IsChecked == true, ClipStart.Text, ClipEnd.Text);
     }
+    private UtteranceRow? EditingSelection => Sentences.SelectedItem is UtteranceRow row &&
+        row.Model.Id == _editingUtterance && row.Model.RecordingId == _document?.Recording.Id ? row : null;
+
     private void UpdateEditorStatus()
     {
         if (SaveTextButton is null) return;
-        var selected = Sentences.SelectedItem as UtteranceRow;
+        var selected = EditingSelection;
         RestoreMicrophoneButton.Visibility = _reviewingMicrophone && !_vm.IsReviewOnly
             && selected?.MicrophoneState == MicrophoneReviewState.Hidden ? Visibility.Visible : Visibility.Collapsed;
         var isSaving = selected is not null && _saving.Contains(selected.Model.Id);
@@ -200,6 +204,7 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
     public void Connect(MainViewModel vm, Func<Func<Task>, Task> run, Func<Guid?>? readSelfPersonId = null, string? preferenceRoot = null)
     {
         LoadStampPreference(preferenceRoot);
+        _reviewRoot = preferenceRoot;
         if (readSelfPersonId is not null) _readSelfPersonId = readSelfPersonId;
         _vm = vm; _run = run; UpdateRecoveryActions();
         vm.Refreshed += async (_, _) =>
@@ -215,17 +220,12 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         _refreshingSnapshot = true;
         try
         {
-            while (IsVisible && _refreshPending)
+            while (IsVisible && _refreshPending && !_loadingReview)
             {
                 _refreshPending = false;
                 if (_document is null) { RefreshNames(); continue; }
                 var id = _document.Recording.Id;
-                var navigation = _navigationRevision;
-                var snapshot = await _vm.Engine.GetTranscriptAsync(id);
-                if (!IsVisible) { _refreshPending = true; break; }
-                if (_document?.Recording.Id != id || navigation != _navigationRevision) continue;
-                RefreshSnapshot(snapshot);
-                ShowRecordingTitle(snapshot);
+                await ReadSnapshotAsync(id, background: true, () => _vm.Engine.GetReviewTranscriptAsync(id));
             }
         }
         catch (Exception ex)
@@ -246,13 +246,28 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
             _readingOffsets[_document.Recording.Id] = FindScroll(Sentences)?.VerticalOffset ?? 0;
         }
         StopPlayback();
-        var document = await _vm.Engine.GetTranscriptAsync(recordingId);
+        InvalidateReview();
+        _loadingReview = true;
+        TranscriptDocument document;
+        try { document = await _vm.Engine.GetReviewTranscriptAsync(recordingId); }
+        catch
+        {
+            if (navigation == _navigationRevision)
+            {
+                _loadingReview = false;
+                ShowReviewWhenReady();
+            }
+            throw;
+        }
         if (navigation != _navigationRevision) return false;
+        _loadingReview = false;
+        StopPlayback();
         if (_document?.Recording.Id != recordingId)
         {
             SpeakerExclusionsPane.IsExpanded = false;
             SpeakerExclusionChoice.SelectedItem = null;
         }
+        _publishedSnapshot = ++_snapshotRevision;
         _document = document;
         UpdateSpeechOptions(document);
         RememberSavedText(document);
@@ -262,17 +277,20 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         _populating = false;
         ShowRecordingTitle(document);
         RefreshNames(); Chunks.ItemsSource = _document.Chunks.Select(x => new ChunkRow(x));
-        if (_lastSelections.TryGetValue(recordingId, out var last) && document.Utterances.Any(x => x.Id == last)) SelectUtterance(last);
+        OpenReviewDocument();
+        if (_lastSelections.TryGetValue(recordingId, out var last) && document.Utterances.Any(x => x.Id == last)) Sentences.SelectedItem = Sentences.Items.Cast<UtteranceRow>().FirstOrDefault(r => r.Model.Id == last);
         if (_readingOffsets.TryGetValue(recordingId, out var offset)) RestoreScroll(recordingId, offset);
         UpdateEditorStatus();
         var error = document.Recording.Error;
         UiFeedback.Show(Notice, error ?? "", error is null ? StatusTone.Info : StatusTone.Error, announce: error is not null);
+        if (IsVisible && _refreshPending) _ = RefreshVisibleSnapshotAsync();
         return true;
     }
 
     internal void FocusProcessingIssue(Guid recordingId)
     {
         if (_document?.Recording.Id != recordingId) return;
+        ShowClassicReview();
         ErrorRecovery.IsExpanded = true;
         ErrorRecovery.BringIntoView();
         if (Chunks.Items.OfType<ChunkRow>().FirstOrDefault(row => row.Model.State is
@@ -310,24 +328,53 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
             return new UtteranceRow(line, name, label, candidate, document.MicrophoneReview.GetValueOrDefault(line.Id), foldedTargets.Contains(line.Id));
         }).ToList();
         rows = FilterParticipantRows(document, WithStamps(rows));
-        if (Sentences.Items.Cast<UtteranceRow>().SequenceEqual(rows)) { RefreshChoices(); UpdateEditorStatus(); return; }
-        var selected = Sentences.SelectedItems.Cast<UtteranceRow>().Select(x => x.Model.Id).ToHashSet();
-        var editor = Editor.Text;
-        var offset = FindScroll(Sentences)?.VerticalOffset ?? 0;
-        _populating = true;
-        Sentences.ItemsSource = rows;
-        UpdateNextDecision(rows);
-        DrawHeat();
-        foreach (var row in Sentences.Items.Cast<UtteranceRow>().Where(x => selected.Contains(x.Model.Id))) Sentences.SelectedItems.Add(row);
-        if (_editingUtterance is { } active && rows.All(row => row.Model.Id != active))
+        if (Sentences.Items.Cast<UtteranceRow>().SequenceEqual(rows) &&
+            (Sentences.SelectedItem as UtteranceRow)?.Model.Id == _editingUtterance)
         {
-            _editingUtterance = null;
-            _editingRevision++;
-            Editor.Clear();
+            RefreshChoices();
+            UpdateEditorStatus();
+            return;
         }
-        else Editor.Text = editor;
-        RefreshChoices(); _populating = false;
-        RestoreScroll(_document.Recording.Id, offset);
+        ReplaceSentenceRows(document.Recording.Id, rows);
+    }
+
+    private void ReplaceSentenceRows(Guid recordingId, List<UtteranceRow> rows)
+    {
+        var selected = SelectedLineIds();
+        var primary = _editingUtterance is { } id && selected.Remove(id)
+            ? rows.FirstOrDefault(row => row.Model.Id == id && row.Model.RecordingId == recordingId) : null;
+        var offset = FindScroll(Sentences)?.VerticalOffset ?? 0;
+        var populating = _populating;
+        _populating = true;
+        try
+        {
+            // Extended selection makes the first restored item the editor target.
+            // Keep it ahead of earlier Ctrl-selected rows without reloading its draft
+            // or stopping playback through the normal SelectionChanged handler.
+            Sentences.SelectedItems.Clear();
+            Sentences.ItemsSource = rows;
+            if (primary is not null)
+            {
+                Sentences.SelectedItem = primary;
+                if (selected.Count != 0)
+                    foreach (var row in rows)
+                        if (selected.Contains(row.Model.Id)) Sentences.SelectedItems.Add(row);
+            }
+            if (primary is null || EditingSelection is null)
+            {
+                // Never transfer a vanished row's editor to a surviving selection.
+                // The per-sentence draft remains available if the row comes back.
+                Sentences.SelectedItems.Clear();
+                if (_editingUtterance.HasValue) _editingRevision++;
+                _editingUtterance = null;
+                Editor.Clear();
+            }
+            UpdateNextDecision(rows);
+            DrawHeat();
+            RefreshChoices();
+        }
+        finally { _populating = populating; }
+        RestoreScroll(recordingId, offset);
         UpdateEditorStatus();
     }
 
@@ -371,6 +418,7 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
     private void Sentences_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_populating) return;
+        if (DetailScroll.IsVisible) StopPlayback();
         CaptureDraft();
         _editingRevision++;
         if (Sentences.SelectedItem is not UtteranceRow row) { _editingUtterance = null; UpdateEditorStatus(); return; }
@@ -396,7 +444,6 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         CaptureDraft();
         if (!_assigningPerson) ShowAssignmentHint();
         UpdateEditorStatus();
-        StopPlayback();
     }
     private async void Refresh_Click(object sender, RoutedEventArgs e) => await _run(async () => { if (_document is not null) await LoadAsync(_document.Recording.Id); });
     private async void SaveText_Click(object sender, RoutedEventArgs e) => await _run(SaveEditorAsync);
@@ -449,11 +496,20 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         UiFeedback.Show(Notice, "已复制当前句。", StatusTone.Success);
     }
     private sealed record EditorContext(Guid RecordingId, Guid UtteranceId, long NavigationRevision, long EditingRevision, long TextEditVersion);
-    private bool IsCurrent(EditorContext context) => _document?.Recording.Id == context.RecordingId && _navigationRevision == context.NavigationRevision && _editingRevision == context.EditingRevision && (Sentences.SelectedItem as UtteranceRow)?.Model.Id == context.UtteranceId;
+    private bool IsCurrent(EditorContext context) => _document?.Recording.Id == context.RecordingId &&
+        _navigationRevision == context.NavigationRevision && _editingRevision == context.EditingRevision &&
+        EditingSelection?.Model.Id == context.UtteranceId;
+
     private async Task WriteEditorAsync(string? text, bool restoreOriginal)
     {
-        var selected = Selected();
-        if (_savingAll) return;
+        if (_populating || _savingAll) return;
+        // Keyboard shortcuts and programmatic commands can bypass disabled buttons.
+        if (EditingSelection is not { Model: var selected })
+        {
+            UpdateEditorStatus();
+            UiFeedback.Show(Notice, "请重新选中要修订的句子。未更改转写。", StatusTone.Warning);
+            return;
+        }
         if (!_saving.Add(selected.Id)) return;
         CaptureDraft(); UpdateEditorStatus();
         var context = new EditorContext(selected.RecordingId, selected.Id, _navigationRevision, _editingRevision, _textEditVersions.GetValueOrDefault(selected.Id));
@@ -462,15 +518,20 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
             var previous = _savedTexts.GetValueOrDefault(context.UtteranceId);
             await _vm.Engine.UpdateTextAsync(context.UtteranceId, text);
             if (!restoreOriginal) LearnTerms([(previous, text)]);
-            var snapshot = await _vm.Engine.GetTranscriptAsync(context.RecordingId);
+            var revision = ++_snapshotRevision;
+            var snapshot = await _vm.Engine.GetReviewTranscriptAsync(context.RecordingId);
+            if (revision < _publishedSnapshot && _document?.Recording.Id == context.RecordingId)
+                snapshot = _document;
             RememberSavedText(snapshot);
             // Restore changes the durable text even if the user has navigated away. Synchronize
             // that sentence's session cache, but never replace text entered after the request.
-            if (restoreOriginal && _textEditVersions.GetValueOrDefault(context.UtteranceId) == context.TextEditVersion)
+            if (restoreOriginal && _textEditVersions.GetValueOrDefault(context.UtteranceId) == context.TextEditVersion &&
+                (snapshot.Utterances.FirstOrDefault(line => line.Id == context.UtteranceId) ??
+                 snapshot.AllUtterances.FirstOrDefault(line => line.Id == context.UtteranceId)) is { } restoredLine)
             {
-                var restored = snapshot.Utterances.First(x => x.Id == context.UtteranceId).DisplayText;
+                var restored = restoredLine.DisplayText;
                 if (_drafts.TryGetValue(context.UtteranceId, out var draft)) _drafts[context.UtteranceId] = draft with { Text = restored };
-                if (_document?.Recording.Id == context.RecordingId && _editingUtterance == context.UtteranceId)
+                if (_document?.Recording.Id == context.RecordingId && EditingSelection?.Model.Id == context.UtteranceId)
                 {
                     _populating = true; Editor.Text = restored; _populating = false;
                     CaptureDraft();
@@ -478,6 +539,7 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
             }
             // A completed save belongs to its original editor session, not whichever row is now open.
             if (!IsCurrent(context)) return;
+            _publishedSnapshot = Math.Max(_publishedSnapshot, revision);
             _document = snapshot; RefreshNames();
             CaptureDraft();
             UiFeedback.Show(Notice, restoreOriginal ? "已恢复原始文字。" : "正文修订已保存在本机。", StatusTone.Success);
@@ -559,13 +621,9 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
 
     private void RefreshStamps()
     {
-        if (Sentences.ItemsSource is not List<UtteranceRow> current) return;
-        var selected = Sentences.SelectedItem is UtteranceRow row ? row.Model.Id : (Guid?)null;
+        if (_document is not { } document || Sentences.ItemsSource is not List<UtteranceRow> current) return;
         var rows = current.Select(item => item with { ShownStamp = TranscriptStamps.Primary(item.Stamps, _stampKinds) }).ToList();
-        Sentences.ItemsSource = rows;
-        if (selected is { } id) Sentences.SelectedItem = rows.FirstOrDefault(item => item.Model.Id == id);
-        UpdateNextDecision(rows);
-        DrawHeat();
+        ReplaceSentenceRows(document.Recording.Id, rows);
     }
 
     private double[] _heat = [];
@@ -628,28 +686,66 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
         Sentences.Focus();
     }
 
-    public void SelectUtterance(Guid id) { Sentences.SelectedItem = Sentences.Items.Cast<UtteranceRow>().FirstOrDefault(x => x.Model.Id == id); if (Sentences.SelectedItem is not null) Sentences.ScrollIntoView(Sentences.SelectedItem); }
+    public void SelectUtterance(Guid id) { FocusWebLine(id); Sentences.SelectedItem = Sentences.Items.Cast<UtteranceRow>().FirstOrDefault(x => x.Model.Id == id); if (Sentences.SelectedItem is not null) Sentences.ScrollIntoView(Sentences.SelectedItem); }
     public string EditedText { get => Editor.Text; set => Editor.Text = value; }
     public Task RestoreOriginalAsync() => WriteEditorAsync(null, true);
     private async void RestoreText_Click(object sender, RoutedEventArgs e) => await _run(RestoreOriginalAsync);
-    private async Task RefreshTranscriptAsync(Guid recordingId)
+    private Task RefreshTranscriptAsync(Guid recordingId) =>
+        ReadSnapshotAsync(recordingId, background: false, () => _vm.Engine.GetReviewTranscriptAsync(recordingId));
+
+    // Explicit actions and background events can both finish after a newer read.
+    // Publish in revision order on the dispatcher, across both sources.
+    private async Task ReadSnapshotAsync(Guid recordingId, bool background, Func<Task<TranscriptDocument>> read)
     {
         var navigation = _navigationRevision;
         if (_document?.Recording.Id != recordingId) return;
-        _refreshPending = false;
-        var snapshot = await _vm.Engine.GetTranscriptAsync(recordingId);
-        if (_document?.Recording.Id != recordingId || navigation != _navigationRevision) return;
+        if (!background) _refreshPending = false;
+        var revision = ++_snapshotRevision;
+        var snapshot = await read();
+        if (_document?.Recording.Id != recordingId || navigation != _navigationRevision || revision < _publishedSnapshot) return;
+        if (background && !IsVisible) { _refreshPending = true; return; }
+        if (background && revision != _snapshotRevision) return;
+        _publishedSnapshot = revision;
         RefreshSnapshot(snapshot);
+        if (background) ShowRecordingTitle(snapshot);
     }
+
+#if UI_TESTS
+    internal void RefreshStampsForCheck() => RefreshStamps();
+
+    // Reproduce an out-of-sync grid independently of the normal restoration path
+    // to verify that keyboard/programmatic saves cannot write into another row.
+    internal void SelectWithoutEditorForCheck(Guid id)
+    {
+        _populating = true;
+        try
+        {
+            Sentences.SelectedItems.Clear();
+            Sentences.SelectedItem = Sentences.Items.Cast<UtteranceRow>().Single(row => row.Model.Id == id);
+        }
+        finally { _populating = false; }
+    }
+
+    internal async Task CheckReversedReadsAsync(TranscriptDocument old, TranscriptDocument current, bool oldIsBackground)
+    {
+        var delayed = new TaskCompletionSource<TranscriptDocument>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pending = ReadSnapshotAsync(old.Recording.Id, oldIsBackground, () => delayed.Task);
+        await ReadSnapshotAsync(current.Recording.Id, !oldIsBackground, () => Task.FromResult(current));
+        delayed.SetResult(old);
+        await pending;
+    }
+#endif
 
     private void RefreshSnapshot(TranscriptDocument snapshot)
     {
+        var previousSnapshot = _document;
         if (_document is not null && !_document.AudioSkips.SequenceEqual(snapshot.AudioSkips)) StopPlayback();
         _document = snapshot;
         UpdateSpeechOptions(snapshot);
         RememberSavedText(snapshot);
         RefreshNames();
         Chunks.ItemsSource = snapshot.Chunks.Select(chunk => new ChunkRow(chunk));
+        NotifyReviewChange(previousSnapshot, snapshot);
     }
 
     private sealed record SpeakerExclusionOption(TranscriptSpeaker Speaker)
@@ -860,6 +956,12 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
             throw new InvalidOperationException("这句缺少可靠的时间戳，可选择「试听整场」。");
         var document = _document!;
         StopPlayback();
+        if (!isolatedChannel && TranscriptWeb.IsVisible && _review is not null)
+        {
+            if (ReviewPresented) _review.Push("playLine", new { recordingId = document.Recording.Id, revision = _pageSerial, id = selected.Id });
+            else _playOnReady = selected.Id;
+            return;
+        }
         var playback = _playbackRevision;
         var tracks = await AudioPreviewPlayer.ExcerptTracksAsync(_vm.Engine, document, selected, isolatedChannel);
         if (CanPlay(document.Recording.Id, playback)) _preview.Play(tracks, _vm.Engine.DecodePlaybackFileAsync, _document!.AudioSkips, start, end);
@@ -892,8 +994,10 @@ public partial class RecordingDetailView : System.Windows.Controls.UserControl
 
     public void StopPlayback()
     {
+        _playOnReady = null;
         _playbackRevision++;
         _preview.Stop();
+        StopReviewAudio();
     }
     private void View_SizeChanged(object sender, SizeChangedEventArgs e) => UpdateLayoutMode();
     private void UpdateLayoutMode()

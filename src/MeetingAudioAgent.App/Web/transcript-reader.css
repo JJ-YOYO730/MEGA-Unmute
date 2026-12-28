@@ -1,0 +1,84 @@
+/* Keep the primary filters on one row even for a meeting with many speakers. */
+header:has(#speakerToggle[aria-expanded=true]){z-index:3}
+.heading{padding-top:16px;gap:12px}
+.heading h1{font-size:23px}
+.titles{gap:3px}
+.heading .brand svg{height:42px;width:42px}
+.toolbar,.withPanel .toolbar{flex-direction:row;justify-content:flex-start;align-items:center;gap:12px;padding:13px 0 12px}
+.toolbar .rightTools,.withPanel .toolbar .rightTools{flex:1;min-width:0;width:auto;gap:10px}
+.toolbar .searchbox{width:auto;flex:1;max-width:415px}
+.toolbar #stars{margin-left:auto}
+#speakerPicker{position:relative;min-width:0;width:min(220px,36%);flex:none}
+#speakerToggle{width:100%;gap:9px;height:36px;padding:0 12px;justify-content:flex-start;font-weight:550}
+#speakerToggle .ico:last-child{width:15px;margin-left:auto}
+#speakerToggle[aria-expanded=true] .ico:last-child{transform:rotate(180deg)}
+#speakerToggle.filtered,#speakerToggle[aria-expanded=true]{background:var(--wash);color:var(--blue);border-color:#9ec5fc}
+#speakerLabel,#speakerDropdown button span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#speakerDropdown{position:absolute;display:flex;flex-direction:column;top:calc(100% + 6px);left:0;
+ width:min(354px,calc(100vw - var(--gutter) * 2));border-radius:12px;border:1px solid var(--line);
+ padding:7px;background:var(--idCanvas,white);box-shadow:var(--shad);overflow:auto;overscroll-behavior:contain}
+.pickerTop,#speakerActions,.nameSearch{display:flex;align-items:center;gap:8px;flex:none}
+.pickerTop{padding:4px 5px 9px}
+.nameSearch{flex:1;min-width:0;height:34px;padding:0 9px;border:1px solid var(--line);border-radius:7px;color:var(--dim)}
+.nameSearch:focus-within{border-color:var(--blue)}
+#speakerQuery{background:none;min-width:0;width:100%;border:0;color:var(--ink);outline:0}
+#speakerMulti{padding:0 7px}
+#speakerAll,#people button{width:100%;padding:0 10px;height:37px;gap:10px;color:var(--text);text-align:left;justify-content:flex-start}
+#speakerAll{flex:none}
+#speakerDropdown button:focus-visible{outline-offset:-2px}
+#speakerDropdown button[aria-pressed=true]{background:var(--wash);color:var(--blue);font-weight:600}
+#speakerDropdown small{font-size:12px;color:var(--sub);font-weight:400;margin-left:auto}
+#speakerDropdown #people{flex:auto;min-height:42px;max-height:310px;overflow:auto;scrollbar-width:thin;overscroll-behavior:contain;border-top:1px solid var(--line);margin-top:5px;padding-top:4px}
+#people .dot{margin-inline:5px}
+.choiceMark{display:grid;place-items:center;width:16px;height:16px;flex:none}
+.choiceMark.many{border:1px solid var(--dim);border-radius:4px}
+[aria-pressed=true] .choiceMark.many{border-color:var(--blue);background:var(--blue);color:white}
+.choiceMark .ico{width:15px;height:15px}
+.noSpeaker{color:var(--dim);padding:14px;text-align:center}
+#speakerActions{border-top:1px solid var(--line);margin-top:5px;padding:9px 4px 3px}
+#speakerReset{margin-right:auto}
+#sub{padding-bottom:8px;gap:12px;flex-wrap:wrap}
+#pop{max-width:calc(100vw - 16px)}
+#pop button{overflow:hidden;text-overflow:ellipsis}
+#sampleN{margin-left:auto}
+.line{padding-block:11px;margin-bottom:2px}
+.avatar{top:12px}
+.rowhead,.withPanel .rowhead{flex-wrap:wrap;gap:5px 10px}
+.rowtools{gap:2px}
+.rowtools .markSpeaker{color:var(--blue)}
+.line:not(.current):not(:hover):not(:focus-within) .markSpeaker{color:var(--sub)}
+.line .bodytext{margin-top:3px;line-height:1.68}
+.withPanel .rowtools .edit span,.withPanel .markSpeaker .ico{display:none!important}
+@media(max-width:1050px){
+ .rowtools .context span,.line .rowtools .edit span{display:none!important}
+ .toolbar .searchbox{max-width:none}
+ .withPanel .rowtools .markSpeaker span{display:none}
+ .withPanel .rowtools .markSpeaker .ico{display:block!important}
+}
+@media(max-width:780px){
+ .heading{gap:8px;padding-top:10px}
+ .heading h1{font-size:20px}
+ .toolbar,.withPanel .toolbar{gap:8px;padding:9px 0}
+ .toolbar .rightTools,.withPanel .toolbar .rightTools{gap:6px}
+ .toolbar kbd,.markSpeaker .ico{display:none}
+ #speakerToggle{padding-inline:8px;gap:5px}
+ .rowhead{gap:4px 7px}
+ .idBadge{margin-left:0}
+ #sub{gap:6px 10px}
+}
+@media(max-width:590px){
+ #speakerPicker{width:41%}
+ #speakerToggle .ico:first-child,#stars span,#stars em{display:none}
+ .toolbar #stars{padding:0 6px}
+ .rowhead .rowtools{gap:0}
+ .rowtools button{padding-inline:4px}
+ .rowtools .markSpeaker span{font-size:0}
+ .rowtools .markSpeaker span:after{content:"标记";font-size:13px}
+}
+@media(prefers-color-scheme:dark){
+ #speakerDropdown{background:#151e2b}
+ #speakerToggle.filtered,#speakerToggle[aria-expanded=true]{border-color:#315989}
+}
+/* Only used outside the viewport. Real text below it still determines wrapping. */
+.linePreview{display:block;width:100%;padding:0;text-align:left;color:var(--sub);font-size:14px;
+ white-space:nowrap;text-overflow:ellipsis;overflow:hidden}

@@ -62,7 +62,14 @@ public sealed record MinutesArtifact(string DataJson, string Html, string PlainT
     public IReadOnlyDictionary<string, IReadOnlyList<PersonNameLink>>? NameLinks { get; init; }
 }
 public sealed record DayMeetingInput(Guid MeetingId, string Title, string Summary, MeetingAuxiliary Auxiliary,
-    bool IsManualEdit = false, string? CurrentBody = null);
+    bool IsManualEdit = false, string? CurrentBody = null)
+{
+    // Transient scheduling hint. Never send it to the model or include it in a request fingerprint.
+    [JsonIgnore]
+    internal bool RestoredLocally { get; init; }
+    [JsonIgnore]
+    internal Guid? RestoredDuringDayRequest { get; init; }
+}
 public sealed record DayPoint(string Id, string Text, IReadOnlyList<Guid> MeetingIds,
     IReadOnlyDictionary<Guid, string[]>? LineIds = null);
 public sealed record DayDigest(IReadOnlyList<DayPoint> Highlights);
@@ -92,4 +99,7 @@ public sealed class GenerationFailureException(string message, bool uncertain = 
     public bool Uncertain { get; } = uncertain;
     public string? StepKey { get; } = stepKey;
     public bool InvalidResponse { get; } = invalidResponse;
+    // Account or local policy prevented dispatch. A provider error or an uncertain
+    // response must never be presented as a purely local answer.
+    internal bool BlockedBeforeSend { get; init; }
 }

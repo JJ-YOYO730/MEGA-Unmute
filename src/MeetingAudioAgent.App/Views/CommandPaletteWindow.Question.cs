@@ -13,12 +13,13 @@ public partial class CommandPaletteWindow
     private readonly Func<string, CancellationToken, Task<FollowUpAnswer?>> _ask;
     private readonly Func<FollowUpEvidence, Task> _openQuestionEvidence;
     private readonly Action _openQuestionSettings;
+    private readonly Func<bool>? _offerTextSetup;
     private CancellationTokenSource? _questionWork;
 
     internal static bool IsMeetingQuestion(string text)
     {
         var query = text.Trim();
-        return query.Length > 1 && (query.EndsWith('?') || query.EndsWith('？')
+        return query.Length > 1 && (FollowUpService.IsLocalMeetingQuery(query) || query.EndsWith('?') || query.EndsWith('？')
             || new[] { "什么", "哪", "谁", "何时", "多少", "有没有", "是否" }
                 .Any(prefix => query.StartsWith(prefix, StringComparison.Ordinal)));
     }
@@ -43,6 +44,7 @@ public partial class CommandPaletteWindow
         QuestionContent.Children.Add(progress);
         try
         {
+            var offerSetup = !FollowUpService.IsLocalMeetingQuery(question) && _offerTextSetup?.Invoke() == true;
             var answer = await _ask(question, work.Token);
             if (_questionWork != work || work.IsCancellationRequested) return;
             QuestionContent.Children.Clear();
@@ -84,6 +86,13 @@ public partial class CommandPaletteWindow
                         content.Children.Add(AnswerText($"{source.Speaker}「{source.OriginalText}」"));
                 }
             }
+            if (offerSetup)
+            {
+                QuestionContent.Children.Add(AnswerText("以上为本机检索结果。可在设置中启用文字服务。"));
+                var setup = AnswerButton("去设置");
+                setup.Click += (_, _) => { Close(); _openQuestionSettings(); };
+                QuestionContent.Children.Add(setup);
+            }
             QuestionPanel.ScrollToTop();
         }
         catch (OperationCanceledException) when (work.IsCancellationRequested) { }
@@ -91,7 +100,15 @@ public partial class CommandPaletteWindow
         {
             if (_questionWork != work) return;
             QuestionContent.Children.Clear();
-            QuestionContent.Children.Add(AnswerText("未能完成提问。请检查文字服务设置后重试。"));
+            var notice = error switch
+            {
+                Core.Meetings.GenerationFailureException { Uncertain: true } =>
+                    "文字请求已发出，结果尚不确定。可能已经计费，请先核对用量。程序不会自动重发。",
+                Core.Meetings.GenerationFailureException { InvalidResponse: true } =>
+                    "文字服务已返回内容，但未通过检查。请先核对用量，重试可能再次计费。",
+                _ => "未能完成提问。请检查文字服务设置后重试。"
+            };
+            QuestionContent.Children.Add(AnswerText(notice));
             KeyboardHints.Text = "Esc 返回搜索";
         }
         finally { if (_questionWork == work) _questionWork = null; }

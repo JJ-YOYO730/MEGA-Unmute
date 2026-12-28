@@ -40,6 +40,7 @@ public sealed partial class AgentEngine : IAsyncDisposable
     {
         this.paths = paths; this.settings = settings; this.store = store; this.audio = audio; this.asr = asr; this.voice = voice;
         asrPacer = new(settings); intake = new(paths, settings, timeProvider);
+        intakeCache = new(paths.DatabasePath);
         this.enableHistoricalVoiceBackfill = enableHistoricalVoiceBackfill;
         this.isVoiceWorkIdle = isVoiceWorkIdle;
         this.useCaptureExportRoot = useCaptureExportRoot;
@@ -69,7 +70,8 @@ public sealed partial class AgentEngine : IAsyncDisposable
 
     internal IReadOnlyDictionary<Guid, MeetingPageSpeakerLabel> GetMeetingPageLabels(Recording recording,
         IReadOnlyList<Chunk> chunks, IReadOnlyList<Utterance> lines, IReadOnlyList<Utterance>? timingContext = null,
-        bool learning = false, bool includeSuggestions = false)
+        bool learning = false, bool includeSuggestions = false, IReadOnlyDictionary<Guid, string>? people = null,
+        ISet<Guid>? conflicts = null)
     {
         var dingTalk = DingTalkSpeakerLabelsEnabled;
         var otherProviders = MeetingPageSpeakerLabelsEnabled;
@@ -84,8 +86,11 @@ public sealed partial class AgentEngine : IAsyncDisposable
         var visibleIds = lines.Select(line => line.Id).ToHashSet();
         var timeline = lines.Concat(timingContext.Where(line => !visibleIds.Contains(line.Id))
             .Select(line => line with { IsLocked = true, RawSpeakerId = null })).ToArray();
-        return DingTalkSpeakerAlignment.AlignDetailed(recording, chunks, timeline,
-            provider => provider == MeetingPageProvider.DingTalk ? dingTalk : otherProviders, learning, includeSuggestions);
+        var labels = DingTalkSpeakerAlignment.AlignDetailed(recording, chunks, timeline,
+            provider => provider == MeetingPageProvider.DingTalk ? dingTalk : otherProviders, learning, includeSuggestions, people);
+        // Screen before any caller can apply a page name. Only the interactive review collects
+        // the rejected IDs, but exports, minutes and sample evaluation must honor the same veto.
+        return MeetingPageConflicts.Screen(labels, chunks, lines, people, conflicts);
     }
 
     private void Changed(Guid? id = null, string? message = null)
@@ -102,7 +107,7 @@ public sealed partial class AgentEngine : IAsyncDisposable
         recoveringSavedResponses = true;
         try { await RecoverAsrRequestsAsync(ct); }
         finally { recoveringSavedResponses = false; }
-        foreach (var recording in store.GetLibraryRecordings().Where(r => r.State == RecordingState.Preprocessing)) store.SaveRecording(recording with { State = RecordingState.Queued });
+        foreach (var recording in store.GetRecoveryRecordings(RecordingState.Preprocessing)) store.SaveRecording(recording with { State = RecordingState.Queued });
         runner = Task.Run(RunAsync);
         if (startScanner) StartScanner();
         Changed();
@@ -121,26 +126,39 @@ public sealed partial class AgentEngine : IAsyncDisposable
     internal async Task<IReadOnlyDictionary<Guid, string>> GetMeetingPersonNamesAsync(CancellationToken ct)
         => (await voice.GetPersonsAsync(ct).ConfigureAwait(false)).ToDictionary(person => person.Id, person => person.Name);
 
-    internal IReadOnlyList<MeetingSourceSnapshot> GetMeetingSourceSnapshots(IReadOnlyDictionary<Guid, string> names, CancellationToken ct, Guid? recordingId = null)
+    internal IReadOnlyList<MeetingSourceSnapshot> GetMeetingSourceSnapshots(IReadOnlyDictionary<Guid, string> names,
+        CancellationToken ct, Guid? recordingId = null, IReadOnlyCollection<Guid>? selection = null,
+        bool forMinutesImport = false)
     {
         ct.ThrowIfCancellationRequested();
-        var snapshots = store.GetRecordingTranscriptSnapshots(recordingId);
+        var snapshots = store.GetRecordingTranscriptSnapshots(recordingId, selection, forMinutesImport, ct);
         return snapshots.Select(snapshot =>
         {
+            ct.ThrowIfCancellationRequested();
             var recording = snapshot.Recording;
-            if (recording.Capture is { DingTalkSpeakerSamples: not null } capture)
+            if (recording.Capture is { } capture &&
+                (capture.DingTalkSpeakerSamples != null || capture.SpeakerPageIssue != PageSamplingIssue.Unknown))
             {
                 var lines = snapshot.Utterances;
-                var labels = GetMeetingPageLabels(recording, snapshot.Chunks, lines, snapshot.MeetingPageAttributionTimeline);
+                var labels = GetMeetingPageLabels(recording, snapshot.Chunks, lines, snapshot.MeetingPageAttributionTimeline, people: names);
                 if (labels.Count > 0)
                     lines = lines.Select(line => labels.TryGetValue(line.Id, out var label)
                         ? label.Apply(line) : line).ToArray();
                 // Source snapshots feed minutes and exports. Keep raw observations in the capture record only.
                 snapshot = snapshot with
                 {
-                    Recording = recording with { Capture = capture with { DingTalkSpeakerSamples = null } },
+                    Recording = recording with { Capture = capture with { DingTalkSpeakerSamples = null, SpeakerPageIssue = default } },
                     Utterances = lines,
                     MeetingPageAttributionTimeline = null
+                };
+            }
+            if (recording.SegmentRecordingIds is { Count: > 0 } &&
+                (recording.MergedPageCandidatesRevoked || snapshot.Chunks.Any(c => c.MergedOrigin != null)))
+            {
+                snapshot = snapshot with
+                {
+                    Recording = snapshot.Recording with { MergedPageCandidatesRevoked = false },
+                    Chunks = snapshot.Chunks.Select(c => c.MergedOrigin == null ? c : c with { MergedOrigin = null }).ToArray()
                 };
             }
             return new MeetingSourceSnapshot(snapshot, names);
@@ -151,7 +169,7 @@ public sealed partial class AgentEngine : IAsyncDisposable
         IReadOnlyDictionary<Guid, SqliteRepository.ListedRecording>? listing = null)
     {
         IReadOnlyList<SourceVersion> Sources(Guid id) => listing?.GetValueOrDefault(id)?.Sources ?? store.GetSources(id);
-        Recording Part(Guid id) => listing?.GetValueOrDefault(id)?.Metadata ?? store.GetRecording(id);
+        Recording Part(Guid id) => listing?.GetValueOrDefault(id)?.Metadata ?? store.GetPartWithoutPageSamples(id);
         chunks ??= store.GetChunks(r.Id);
         var sources = Sources(r.Id);
         var source = sources.FirstOrDefault();
@@ -205,7 +223,33 @@ public sealed partial class AgentEngine : IAsyncDisposable
     public async Task<TranscriptDocument> GetTranscriptAsync(Guid recordingId, CancellationToken ct = default) =>
         await ReadTranscriptAsync(GetTranscriptRecording(recordingId), ct).ConfigureAwait(false);
 
-    private async Task<TranscriptDocument> ReadTranscriptAsync(Recording recording, CancellationToken ct)
+    internal Task<TranscriptDocument> GetReviewTranscriptAsync(Guid recordingId, CancellationToken ct = default) =>
+        Task.Run(() => ReadActiveTranscriptAsync(recordingId, ct, reviewSpeakers: true), ct);
+
+    private async Task<TranscriptDocument> ReadActiveTranscriptAsync(Guid recordingId, CancellationToken ct, bool reviewSpeakers)
+    {
+        var recording = GetTranscriptRecording(recordingId);
+        if (MeetingPageSpeakerLabelsEnabled && audio is AudioService source && MeetingStereo.HasRelevantPage(recording))
+        {
+            var chunks = store.GetChunks(recordingId);
+            if (chunks.Any(c => c.MeetingStereoActivity == null))
+            {
+                using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.Token);
+                var (raw, exclusions) = store.ReadTranscriptSpeech(recordingId);
+                var visible = new TranscriptSpeechFilter(exclusions).Visible(TranscriptSpeechProjection.Build(recording, chunks, raw).Visible);
+                var reviewed = await source.ReviewStereoAsync(recording, chunks, visible, linked.Token).ConfigureAwait(false);
+                // A user can revoke, exclude, edit or delete while the decoder runs.
+                var current = GetTranscriptRecording(recordingId);
+                if (current.ContentHash == recording.ContentHash && current.AudioRetiredAtUtc == null)
+                    return await ReadTranscriptAsync(current, ct, reviewed, reviewSpeakers).ConfigureAwait(false);
+                recording = current;
+            }
+        }
+        return await ReadTranscriptAsync(recording, ct, reviewSpeakers: reviewSpeakers).ConfigureAwait(false);
+    }
+
+    private async Task<TranscriptDocument> ReadTranscriptAsync(Recording recording, CancellationToken ct,
+        IReadOnlyList<Chunk>? reviewed = null, bool reviewSpeakers = false)
     {
         var recordingId = recording.Id;
         var people = await voice.GetPersonsAsync(ct);
@@ -217,7 +261,25 @@ public sealed partial class AgentEngine : IAsyncDisposable
         var names = people.ToDictionary(person => person.Id, person => person.Name);
         var projection = TranscriptSpeechProjection.Build(recording, chunks, raw);
         var visible = speech.Visible(projection.Visible);
-        var labels = GetMeetingPageLabels(recording, chunks, visible, projection.Visible, includeSuggestions: true);
+        var reviewChunks = reviewed != null && reviewed.Count == chunks.Count &&
+            reviewed.Zip(chunks).All(p => p.First.Id == p.Second.Id && p.First.Sha256 == p.Second.Sha256)
+            ? reviewed : chunks;
+        var conflicts = reviewSpeakers ? new HashSet<Guid>() : null;
+        var labels = GetMeetingPageLabels(recording, reviewChunks, visible, projection.Visible,
+            includeSuggestions: true, people: names, conflicts: conflicts);
+        MergedPageReview? merged = null;
+        // Only the review may map merged sources. A merged hint never becomes an attribution.
+        if (reviewSpeakers && recording.SegmentRecordingIds is { Count: > 0 })
+        {
+            // Disabling names must not re-enable group suggestions over the wrong device.
+            var includeNames = !recording.MergedPageCandidatesRevoked && recording.Capture?.MeetingPageSpeakerLabelsRevoked != true
+                && (DingTalkSpeakerLabelsEnabled || MeetingPageSpeakerLabelsEnabled);
+            var sources = store.ReadMergedPageSources(recordingId, includeNames, ct);
+            merged = MergedPageReview.Build(recording, reviewChunks, projection.Visible, visible, sources,
+                provider => provider == MeetingPageProvider.DingTalk ? DingTalkSpeakerLabelsEnabled : MeetingPageSpeakerLabelsEnabled,
+                names, ct);
+            labels = MeetingPageConflicts.Screen(merged.Labels, reviewChunks, visible, names, conflicts);
+        }
         var speakerNumbers = TranscriptSpeechProjection.NumberUnclusteredSpeakers(projection.All);
         Utterance NumberSpeaker(Utterance line)
         {
@@ -253,8 +315,10 @@ public sealed partial class AgentEngine : IAsyncDisposable
             AllUtterances = projection.All.Select(NumberSpeaker).ToArray(), NonSpeechRanges = projection.NonSpeechRanges, SpeechProcessingNote = projection.Note,
             MicrophoneFilterApplied = projection.MicrophoneFilterApplied, MicrophoneReview = projection.MicrophoneReview,
             MicrophoneFilterSafetyReason = projection.MicrophoneFilterSafetyReason,
-            HasMeetingPageAttribution = recording.Capture is
-                { MeetingPageSpeakerLabelsRevoked: false, DingTalkSpeakerSamples: { Count: > 0 } }
+            SpeakerReview = conflicts != null ? SpeakerReviewSummary.Build(recording, reviewChunks, utterances, names,
+                conflicts, DingTalkSpeakerLabelsEnabled, MeetingPageSpeakerLabelsEnabled, merged) : null,
+            HasMeetingPageAttribution = merged is { Available: > 0 } || recording.Capture is
+                { MeetingPageSpeakerLabelsRevoked: false, HasPageNames: true }
         };
     }
 
@@ -471,6 +535,7 @@ public sealed partial class AgentEngine : IAsyncDisposable
         {
             foreach (var id in store.AssignUtterancePerson(utteranceIds, personId, isLocked))
             {
+                lastTranscriptReview = null;
                 store.InvalidateVoiceMatch(id);
                 NotifyVoiceAdvisoriesChanged(id);
                 Changed(id);
@@ -517,7 +582,7 @@ public sealed partial class AgentEngine : IAsyncDisposable
     public static bool IsPersonAssignmentValidationError(InvalidOperationException error) =>
         error.Data.Contains(PersonAssignmentValidationMarker);
 
-    private static InvalidOperationException PersonAssignmentValidationError(string message)
+    internal static InvalidOperationException PersonAssignmentValidationError(string message)
     {
         var error = new InvalidOperationException(message);
         error.Data[PersonAssignmentValidationMarker] = true;
@@ -526,9 +591,11 @@ public sealed partial class AgentEngine : IAsyncDisposable
 
     private async Task<PersonAssignmentResult> SaveConfirmedPersonAssignmentAsync(Guid recordingId, IReadOnlyList<Utterance> selected,
         Guid? personId, bool isLocked, bool learnVoice, CancellationToken ct,
-        IReadOnlyDictionary<Guid, TimeRange>? coverage = null, string basis = "manual-lines", bool reconcileSources = false)
+        IReadOnlyDictionary<Guid, TimeRange>? coverage = null, string basis = "manual-lines", bool reconcileSources = false,
+        TranscriptReviewCommit? review = null)
     {
-        store.AssignUtterancePerson(selected.Select(line => line.Id), personId, isLocked, learnVoice, coverage, basis);
+        store.ApplyPersonAssignment(selected.Select(line => line.Id), personId, isLocked, learnVoice, coverage, basis, review);
+        lastTranscriptReview = null;
         store.InvalidateVoiceMatch(recordingId);
         NotifyVoiceAdvisoriesChanged(recordingId);
         var sampleCount = 0;
@@ -536,9 +603,9 @@ public sealed partial class AgentEngine : IAsyncDisposable
         var reused = 0;
         if (learnVoice || reconcileSources)
         {
-            warning = await RetireCorrectedSamplesAsync(recordingId, selected, personId, coverage, ct);
+            warning = await RetireCorrectedSamplesAsync(recordingId, selected, personId, coverage, ct, review);
             if (learnVoice && personId is { } confirmedPerson && warning is null)
-                (sampleCount, reused, warning) = await LearnConfirmedVoiceAsync(recordingId, selected, confirmedPerson, ct);
+                (sampleCount, reused, warning) = await LearnConfirmedVoiceAsync(recordingId, selected, confirmedPerson, ct, review);
         }
         if (personId.HasValue && voice is IMeetingVoiceService)
         {
@@ -556,10 +623,16 @@ public sealed partial class AgentEngine : IAsyncDisposable
         if (learnVoice || reconcileSources || personId.HasValue) QueueHistoricalVoiceWork();
         Changed(recordingId);
         await WriteAutomaticExportsAsync(recordingId, ct);
-        return new(selected.Count, sampleCount, warning) { ReusedCount = reused };
+        lastTranscriptReview = review;
+        return new(selected.Count, sampleCount, warning)
+        {
+            ReusedCount = reused,
+            UndoToken = review?.Token,
+            SkippedLearningCount = review is null ? 0 : review.Learn.Count - review.Learned.Count
+        };
     }
     private async Task<string?> RetireCorrectedSamplesAsync(Guid recordingId, IReadOnlyList<Utterance> selected, Guid? personId,
-        IReadOnlyDictionary<Guid, TimeRange>? coverage, CancellationToken ct)
+        IReadOnlyDictionary<Guid, TimeRange>? coverage, CancellationToken ct, TranscriptReviewCommit? review)
     {
         var durations = store.GetChunks(recordingId).ToDictionary(chunk => chunk.Id, chunk => chunk.DurationMs);
         var addressed = selected.Where(line => coverage is null || coverage.ContainsKey(line.Id)).Select(line =>
@@ -590,6 +663,7 @@ public sealed partial class AgentEngine : IAsyncDisposable
                         if (Corrected(proof.Primary) || Corrected(proof.Witness) ||
                             proof.Verification is { } otherProof && (Corrected(otherProof.Primary) || Corrected(otherProof.Witness)))
                         {
+                            if (review is not null) review.PriorSamplesAffected = true;
                             await voice.ReviewSampleAsync(sample, sample.PersonId, true, VoiceSampleInfo.SourceCorrectionReason, ct);
                             continue;
                         }
@@ -606,6 +680,7 @@ public sealed partial class AgentEngine : IAsyncDisposable
                     var pending = VoiceSampleInfo.SourceCorrectionPending + Convert.ToHexString(
                         System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(eventData)));
                     if (sample.IsPaused && sample.ReviewReason != pending) continue;
+                    if (review is not null) review.PriorSamplesAffected = true;
                     if (!sample.IsPaused)
                         await voice.ReviewSampleAsync(sample, sample.PersonId, true, pending, ct);
                     var suspended = sample with { IsPaused = true, ReviewReason = pending };
@@ -659,7 +734,7 @@ public sealed partial class AgentEngine : IAsyncDisposable
                 line.VoiceConfirmationBasis ?? "historical-manual", line.IsOverlapping))).ToArray();
 
     private async Task<(int Count, int Reused, string? Warning)> LearnConfirmedVoiceAsync(Guid recordingId, IReadOnlyList<Utterance> selection,
-        Guid personId, CancellationToken ct)
+        Guid personId, CancellationToken ct, TranscriptReviewCommit? review)
     {
         var scopes = selection.Select(TranscriptSpeechFilter.ChunkSpeakerKey).OfType<string>().ToHashSet(StringComparer.Ordinal);
         var explicitlySelected = selection.Select(line => line.Id).ToHashSet();
@@ -667,7 +742,8 @@ public sealed partial class AgentEngine : IAsyncDisposable
         var all = raw.ToLookup(line => line.ChunkId);
         var confirmedByChunk = new TranscriptSpeechFilter(exclusions).Visible(raw)
             .Where(line => line.ManualPersonId == personId && line.IdentitySource == IdentitySource.Manual &&
-                (explicitlySelected.Contains(line.Id) || TranscriptSpeechFilter.ChunkSpeakerKey(line) is { } scope && scopes.Contains(scope)))
+                (review is not null ? review.Learn.Contains(line.Id) :
+                    explicitlySelected.Contains(line.Id) || TranscriptSpeechFilter.ChunkSpeakerKey(line) is { } scope && scopes.Contains(scope)))
             .ToLookup(line => line.ChunkId);
 
         var sampleCount = 0;
@@ -679,12 +755,16 @@ public sealed partial class AgentEngine : IAsyncDisposable
             if (ranges.Count == 0) continue;
             try
             {
+                var components = EnrollmentComponents(confirmedByChunk[chunk.Id], chunk, all[chunk.Id].ToArray(), raw);
                 var registration = await voice.RegisterConfirmedSampleAsync(new(personId, recordingId, chunk.Id, chunk.WavPath, ranges, UserConfirmed: true)
                 {
                     FromAssignment = true,
-                    Components = EnrollmentComponents(confirmedByChunk[chunk.Id], chunk, all[chunk.Id].ToArray(), raw),
+                    Components = components,
+                    PreserveExistingSamples = review is not null,
                     ExpectedSourceSha256 = chunk.Sha256
                 }, ct);
+                review?.RecordEnrollment(components, registration);
+                warning ??= registration.Warning;
                 reused.UnionWith(registration.ReusedSampleIds);
                 if (registration.Sample.IsPaused) warning ??= "样本已暂停，请在人物页试听复核。" + registration.Sample.ReviewReason;
                 else if (registration.Added) sampleCount++;
@@ -775,7 +855,7 @@ public sealed partial class AgentEngine : IAsyncDisposable
             Changed(id);
         }
     }
-    public async Task<ExportResult> ExportAsync(Guid recordingId, ExportFormat format, string destinationPath, CancellationToken ct = default) => ExportService.Export(await GetTranscriptAsync(recordingId, ct), format, destinationPath);
+    public async Task<ExportResult> ExportAsync(Guid recordingId, ExportFormat format, string destinationPath, CancellationToken ct = default) => ExportService.Export(await ReadActiveTranscriptAsync(recordingId, ct, reviewSpeakers: false), format, destinationPath);
     public async Task RefreshExportsAsync(Guid? recordingId = null, CancellationToken ct = default)
     {
         if (recordingId is { } target) await WriteAutomaticExportsAsync(target, ct).ConfigureAwait(false);
@@ -937,6 +1017,7 @@ public sealed partial class AgentEngine : IAsyncDisposable
         if (exports is not null) await exports.ConfigureAwait(false);
         lifetime.Cancel();
         await StopScansAsync().ConfigureAwait(false);
+        intakeCache.Dispose();
         if (runner is not null) await runner;
         if (preparation is not null) await preparation;
         await Task.WhenAll(active.Values.Select(work => work.Task));

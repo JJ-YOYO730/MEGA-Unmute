@@ -1,6 +1,8 @@
 // 全部录音：按周分组的录音库，多选操作、筛选与试听。
 let state = null, chip = 0, flat = false, filterText = '', anchorId = null, player = { active: false };
-let menuAnchor = null;
+let menuAnchor = null, menuScroll = 0, menuOptions = '';
+let selectionEpoch = 0, appliedSelection = new Set();
+const pendingActions = new Set();
 let scanActive = false;
 let merging = false;
 let retrying = false;
@@ -8,63 +10,112 @@ let previousOnly = false;
 const selected = new Set(), collapsed = new Set();
 const call = (method, args) => bridge.call(method, args).catch(e => { toast(e.message, null, 'error'); throw e; });
 const collectionFor = v => v === 5 ? 'filtered' : v === 6 ? 'deleted' : 'library';
-let rosters = new Map();
+let rowsById = new Map(), rowCache = new WeakMap();
+const rowNodes = new Map(), searchTerms = new WeakMap();
+let revision = 0, reloading = false;
+let rosters = new Map(), rosterTimer, rosterDeadline;
+const visibleRosters = new Set(), baseLabels = new WeakMap();
 const rosterObserver = new IntersectionObserver(entries => {
   for (const { target, isIntersecting } of entries) {
-    if (!isIntersecting) continue;
-    rosterObserver.unobserve(target);
-    void fillRoster(target);
+    if (isIntersecting && target.isConnected) {
+      visibleRosters.add(target);
+      void fillRoster(target);
+    } else visibleRosters.delete(target);
   }
 }, { root: $('#page') });
 
+// An attribution edit may leave the summary unchanged. Invalidate outstanding
+// replies immediately, but coalesce work for the visible rows during progress bursts.
+function invalidateRosters(refresh) {
+  rosters = new Map();
+  clearTimeout(rosterTimer);
+  if (!refresh || !visibleRosters.size) { rosterDeadline = 0; return; }
+  rosterDeadline ||= performance.now() + 4000;
+  rosterTimer = setTimeout(() => {
+    rosterDeadline = 0;
+    visibleRosters.forEach(target => { void fillRoster(target); });
+  }, Math.min(650, rosterDeadline - performance.now()));
+}
+
 async function fillRoster(target) {
+  if (!target.isConnected) return;
   const rec = target.closest('.rec'), id = rec.dataset.id, cache = rosters;
   if (!cache.has(id)) cache.set(id, bridge.call('participants', { id }));
   try {
     const roster = await cache.get(id);
-    if (!target.isConnected || !roster) return;
+    if (!target.isConnected || cache !== rosters) return;
+    if (!roster) { cache.delete(id); return; }
     const { names, unknownCount, hasPending } = roster;
-    if (!names.length && !unknownCount && !hasPending) return;
     const unknown = unknownCount ? `另有 ${unknownCount} 个匿名发言分组` : '';
-    target.title = [...names, unknown, hasPending ? '有待归属发言' : ''].filter(Boolean).join('、');
-    rec.setAttribute('aria-label', rec.getAttribute('aria-label') + '，参会人：' + target.title);
-    if (!names.length) {
-      const meta = target.closest('.rec-meta');
-      meta.title = [meta.title, target.title].filter(Boolean).join(' · ');
-    }
+    const title = [...names, unknown, hasPending ? '有待归属发言' : ''].filter(Boolean).join('、');
+    if (title === target.title) return;
+    const meta = target.closest('.rec-meta');
+    if (!baseLabels.has(target)) baseLabels.set(target, { aria: rec.getAttribute('aria-label'), title: meta.title });
+    const base = baseLabels.get(target);
+    target.title = title;
+    rec.setAttribute('aria-label', title ? base.aria + '，参会人：' + title : base.aria);
+    meta.title = names.length ? base.title : [base.title, title].filter(Boolean).join(' · ');
     target.replaceChildren(...names.slice(0, 3).map(personAvatar));
     if (names.length > 3) target.append('+' + (names.length - 3));
   } catch (error) { cache.delete(id); bridgeLog(error.message); }
 }
 
 /* ---------- render ---------- */
+function receiveUpdate(update) {
+  const { header, from, order, rows } = update;
+  if (update.revision <= revision) return;
+  if (from != null && (from !== revision || state?.collection !== header.collection)) {
+    if (!reloading) {
+      reloading = true;
+      void libraryAction('reload-recordings').finally(() => { reloading = false; });
+    }
+    return;
+  }
+  let next = rows;
+  if (from != null) {
+    const changes = new Map(rows.map(r => [r.id, r]));
+    next = order ? order.map(id => changes.get(id) || rowsById.get(id))
+      : rows.length ? state.rows.map(r => changes.get(r.id) || r) : state.rows;
+  }
+  render({ ...header, rows: next });
+  revision = update.revision;
+}
+
 function render(s) {
-  if (state?.rosterRevision !== s.rosterRevision) rosters = new Map();
+  const sameView = state?.collection === s.collection && state.readOnly === s.readOnly;
+  if (!sameView || state.rosterRevision !== s.rosterRevision) invalidateRosters(sameView && s.collection === 'library');
+  if (!sameView) rowCache = new WeakMap();
+  let refreshList = !sameView || s.rows !== state.rows;
+  if (refreshList) rowsById = new Map(s.rows.map(r => [r.id, r]));
   state = s;
   if (!s.previousMinutes && previousOnly) {
     previousOnly = false;
     setChip(0, false);
     selected.clear(); anchorId = null;
+    refreshList = true;
   }
   window.__renders = (window.__renders || 0) + 1;
-  if (s.collection === collectionFor(chip)) {
-    const ids = new Set(s.rows.map(r => r.id));
-    for (const id of selected) if (!ids.has(id)) selected.delete(id);
+  if (refreshList && s.collection === collectionFor(chip)) {
+    for (const id of selected) if (!rowsById.has(id)) selected.delete(id);
+    if (!rowsById.has(anchorId)) anchorId = null;
   }
   $('#captureBtn').hidden = !s.hasCapture;
   $('#scanBtn').disabled = s.readOnly || scanActive;
   const sw = $('#autoSwitch');
   sw.disabled = s.readOnly;
-  sw.setAttribute('role', s.autoRun === null ? 'checkbox' : 'switch');
-  sw.setAttribute('aria-checked', s.autoRun === null ? 'mixed' : String(s.autoRun === true));
-  sw.classList.toggle('on', s.autoRun === true); sw.classList.toggle('mixed', s.autoRun === null); sw.classList.toggle('disabled', s.readOnly);
+  sw.setAttribute('role', s.autoRun == null ? 'checkbox' : 'switch');
+  sw.setAttribute('aria-checked', s.autoRun == null ? 'mixed' : String(s.autoRun === true));
+  sw.classList.toggle('on', s.autoRun === true); sw.classList.toggle('mixed', s.autoRun == null); sw.classList.toggle('disabled', s.readOnly);
   sw.title = s.autoHint || '会议自动录音在设置中单独控制';
   $('#autoLabel').textContent = s.autoLabel || '自动运行';
   sw.setAttribute('aria-label', '自动运行，' + $('#autoLabel').textContent + '。' + sw.title);
   sw.classList.toggle('waiting', !!s.needsSetup);
   renderNotes(s);
-  renderList();
+  if (refreshList && !showPendingFocus()) renderList(sameView);
+  else if (menuAnchor) positionRowMenu();
 }
+
+let notesHtml = null;
 
 function renderNotes(s) {
   const notes = [];
@@ -100,43 +151,143 @@ function renderNotes(s) {
   if (s.continuations > 0 && !s.readOnly) actions.push(`<button class="btn plain sm" data-call="continuations">${icon('merge')}续录合并建议</button>`);
   if (s.importReport) actions.push(`<button class="btn plain sm" data-call="import-report" title="${esc(s.scanSummary)}">导入核对结果</button>`);
   if (actions.length) notes.push(`<div class="note-actions">${actions.join('')}</div>`);
-  $('#notes').innerHTML = notes.join('');
+  const html = notes.join('');
+  if (html !== notesHtml) { $('#notes').innerHTML = html; notesHtml = html; }
 }
 
-const matches = r => (!previousOnly || r.previousService) && (!filterText || r.search.toLowerCase().includes(filterText.toLowerCase()))
+function searchTerm(r) {
+  if (!searchTerms.has(r)) searchTerms.set(r, r.search.toLowerCase());
+  return searchTerms.get(r);
+}
+const matches = r => (!previousOnly || r.previousService) && (!filterText || searchTerm(r).includes(filterText))
   && (chip === 0 || chip > 4 || (chip === 1 && r.todo) || (chip === 2 && r.problem) || (chip === 3 && r.complete) || (chip === 4 && r.running));
 
 function visibleRows() { return state?.collection === collectionFor(chip) ? state.rows.filter(matches) : []; }
 
-function renderList() {
-  const list = $('#list'), rows = visibleRows();
-  rosterObserver.disconnect();
+function clearList(html) {
   closeRowMenu();
-  list.classList.toggle('selecting', selected.size > 0);
+  rosterObserver.disconnect(); visibleRosters.clear();
+  rowNodes.clear();
+  $('#list').innerHTML = html;
+  updateSelection();
+}
+
+function scrollAnchor() {
+  const page = $('#page');
+  if (!page.scrollTop) return null;
+  const rect = page.getBoundingClientRect();
+  const el = document.elementFromPoint(rect.left + rect.width / 2, rect.top + 70)?.closest('.rec');
+  return el && { id: el.dataset.id, y: el.getBoundingClientRect().top };
+}
+
+function renderList(preservePosition = false) {
+  const list = $('#list'), rows = visibleRows();
   list.dataset.collection = collectionFor(chip);
-  if (state.collection !== collectionFor(chip)) {
-    list.innerHTML = loadingList('正在读取录音…');
-    updateSelection(); return;
-  }
+  list.classList.toggle('large-list', state.rows.length >= 400);
+  if (state.collection !== collectionFor(chip)) return clearList(loadingList('正在读取录音…'));
   if (!rows.length) {
     const library = state.collection === 'library', filtered = state.rows.length > 0;
     const title = filtered ? '没有符合条件的录音' : library ? '还没有录音' : state.collection === 'filtered' ? '暂无已过滤的录音' : '暂无最近删除的录音';
     const action = filtered ? '<button class="btn plain" id="resetFilters">清除筛选</button>'
       : library && !state.readOnly ? `<button class="btn primary" data-call="import"${scanActive ? ' disabled' : ''}>${icon('plus')}导入录音文件夹</button>` : '';
-    list.innerHTML = `<div class="empty-lib"><img class="empty-pip" src="AppIconSmall.png" alt="" width="40" height="40"><b>${title}</b>${action}</div>`;
-    updateSelection(); return;
+    return clearList(`<div class="empty-lib"><img class="empty-pip" src="AppIconSmall.png" alt="" width="40" height="40"><b>${title}</b>${action}</div>`);
   }
-  const groups = flat ? [''] : ['本周', '上周', '更早', '日期待核对'];
-  list.innerHTML = groups.map(week => {
-    const items = week ? rows.filter(r => r.week === week) : rows;
-    if (!items.length) return '';
-    const closed = week && collapsed.has(week);
-    const heading = week ? `<button class="day-h${closed ? ' collapsed' : ''}" data-day="${week}" aria-expanded="${!closed}">${icon('chev')}<b>${week}</b></button>` : '';
-    return `<section>${heading}${closed ? '' : `<div class="list" role="listbox" aria-label="${week || '全部录音'}" aria-multiselectable="true">${items.map(row).join('')}</div>`}</section>`;
-  }).join('');
-  $$('.rec-people', list).forEach(el => rosterObserver.observe(el));
+
+  const anchor = preservePosition && scrollAnchor();
+  const focused = document.activeElement, focusId = focused.closest('.rec')?.dataset.id;
+  const groups = new Map((flat ? [''] : ['本周', '上周', '更早', '日期待核对']).map(k => [k, []]));
+  for (const r of rows) groups.get(flat ? '' : r.week).push(r);
+  const wanted = new Set(rows.filter(r => flat || !collapsed.has(r.week)));
+  for (const [id, el] of rowNodes) {
+    const r = rowsById.get(id);
+    if (wanted.has(r) && rowCache.get(r) === el) continue;
+    const people = $('.rec-people', el);
+    if (people) { rosterObserver.unobserve(people); visibleRosters.delete(people); }
+    el.remove(); rowNodes.delete(id);
+  }
+  const sections = new Map($$('section', list).map(el => [el.dataset.week, el]));
+  if (!sections.size) list.replaceChildren();
+  let position = list.firstElementChild;
+  for (const [week, items] of groups) {
+    if (!items.length) continue;
+    let section = sections.get(week);
+    if (!section) {
+      section = document.createElement('section');
+      section.dataset.week = week;
+      if (week) section.innerHTML = `<button class="day-h" data-day="${week}">${icon('chev')}<b>${week}</b></button>`;
+    }
+    if (position === section) position = position.nextElementSibling;
+    else list.insertBefore(section, position);
+    sections.delete(week);
+    const closed = collapsed.has(week), heading = section.querySelector('[data-day]');
+    if (heading) {
+      heading.classList.toggle('collapsed', closed);
+      heading.setAttribute('aria-expanded', String(!closed));
+    }
+    let body = $('.list', section);
+    if (closed) { body?.remove(); continue; }
+    if (!body) {
+      body = document.createElement('div');
+      body.className = 'list';
+      body.setAttribute('role', 'listbox');
+      body.setAttribute('aria-label', week || '全部录音');
+      body.setAttribute('aria-multiselectable', 'true');
+      section.append(body);
+    }
+    reconcileRows(body, items);
+  }
+  for (const section of sections.values()) section.remove();
+  if (menuAnchor && !menuAnchor.isConnected) {
+    const id = $('#recMenu').dataset.recordingId;
+    const replacement = rowNodes.get(id)?.querySelector('[data-act="more"]');
+    if (replacement && menuOptions === rowMenuHtml(rowById(id))) {
+      menuAnchor.setAttribute('aria-expanded', 'false');
+      menuAnchor = replacement;
+      menuAnchor.setAttribute('aria-expanded', 'true');
+    } else {
+      closeRowMenu();
+      if ($('#recMenu').contains(focused)) replacement?.focus({ preventScroll: true });
+    }
+  }
+  if (focusId && document.activeElement !== focused) {
+    const el = rowNodes.get(focusId);
+    const act = focused.dataset.act;
+    if (el) ((act && $(`[data-act="${act}"]`, el)) || el).focus({ preventScroll: true });
+  }
   enterList(list, '.rec');
   updateSelection();
+  if (anchor && rowNodes.has(anchor.id)) {
+    const delta = rowNodes.get(anchor.id).getBoundingClientRect().top - anchor.y;
+    if (Math.abs(delta) >= 1) $('#page').scrollTop += delta;
+  }
+  if (menuAnchor) positionRowMenu();
+}
+
+function reconcileRows(body, items) {
+  // Parse a whole group once on first load. A row object survives patches and owns
+  // its detached node while filtered, so clearing a search also reuses existing DOM.
+  const fresh = !body.firstElementChild && !items.some(r => rowCache.has(r));
+  if (fresh) body.innerHTML = items.map(row).join('');
+  let cursor = body.firstElementChild;
+  for (const r of items) {
+    let el = fresh ? cursor : rowCache.get(r);
+    if (!el) {
+      const box = document.createElement('div');
+      box.innerHTML = row(r);
+      el = box.firstElementChild;
+    }
+    if (cursor === el) cursor = cursor.nextElementSibling;
+    else body.insertBefore(el, cursor);
+    if (rowNodes.has(r.id)) continue;
+    if (!fresh && rowCache.has(r)) {
+      applySelected(el, selected.has(r.id));
+      applyPlaying(el);
+    }
+    rowCache.set(r, el);
+    rowNodes.set(r.id, el);
+    const people = $('.rec-people', el);
+    if (people) rosterObserver.observe(people);
+  }
 }
 
 function row(r) {
@@ -170,11 +321,19 @@ function rowActions(r, playing) {
       ${more}`;
 }
 
+function applySelected(el, on) {
+  if (!el || el.classList.contains('sel') === on) return;
+  el.classList.toggle('sel', on);
+  el.setAttribute('aria-selected', String(on));
+}
+
 function updateSelection() {
-  const rows = state?.collection === collectionFor(chip) ? state.rows.filter(r => selected.has(r.id)) : [];
+  const rows = state?.collection === collectionFor(chip) ? [...selected].map(rowById).filter(Boolean) : [];
   $('#selCount').textContent = `已选 ${rows.length} 项`;
   const ro = state?.readOnly;
   $('#startSel').hidden = ro || !rows.some(r => r.canStart);
+  $('#startSel').disabled = pendingActions.has('start');
+  $('#confirmSel').disabled = pendingActions.has('confirm');
   $('#confirmSel').hidden = ro || !rows.some(r => r.canConfirm);
   $('#retrySel').hidden = ro || state?.collection !== 'library' || !rows.some(r => r.canRetryFailed);
   $('#retrySel').disabled = retrying;
@@ -187,14 +346,17 @@ function updateSelection() {
   const blocked = rows.find(r => !r.canDelete)?.deletionBlockReason || '';
   const deleteButton = $('#deleteSel');
   deleteButton.hidden = ro || rows.length === 0;
-  deleteButton.disabled = !!blocked;
+  deleteButton.disabled = !!blocked || pendingActions.has('delete');
   deleteButton.title = blocked;
   $('#selDeleteReason').textContent = blocked;
   $('#selDeleteReason').hidden = !blocked || ro;
   $('#floatbar').classList.toggle('on', rows.length > 0);
   $('#floatbar').inert = !rows.length;
   $('#floatbar').classList.toggle('lifted', player.active);
-  $$('.rec').forEach(el => { const on = selected.has(el.dataset.id); el.classList.toggle('sel', on); el.setAttribute('aria-selected', on); });
+  let changed = false;
+  for (const id of appliedSelection) if (!selected.has(id)) { applySelected(rowNodes.get(id), false); changed = true; }
+  for (const id of selected) if (!appliedSelection.has(id)) { applySelected(rowNodes.get(id), true); changed = true; }
+  if (changed) { selectionEpoch++; appliedSelection = new Set(selected); }
   $('#list').classList.toggle('selecting', rows.length > 0);
 }
 
@@ -207,7 +369,7 @@ function toggle(id, shift) {
   selected.has(id) ? selected.delete(id) : selected.add(id);
   anchorId = id; updateSelection();
 }
-const rowById = id => state.rows.find(r => r.id === id);
+const rowById = id => rowsById.get(id);
 function open(id, kind) { const r = rowById(id); if (!r || state.collection !== 'library') return; call(kind === 'transcript' || !r.hasMeeting ? 'open-transcript' : 'open-meeting', { id }); }
 
 async function libraryAction(method, args) {
@@ -218,10 +380,11 @@ async function retryFailed(selection) {
   if (retrying || state?.collection !== 'library' || state.readOnly) return;
   const ids = selection.filter(id => rowById(id)?.canRetryFailed);
   if (!ids.length) return;
+  const epoch = selectionEpoch;
   retrying = true;
   updateSelection();
   try {
-    if (await call('retry-failed', { ids })) selection.forEach(id => selected.delete(id));
+    if (await call('retry-failed', { ids }) && epoch === selectionEpoch) ids.forEach(id => selected.delete(id));
   } catch { /* call() already displays the error. */ }
   finally { retrying = false; updateSelection(); }
 }
@@ -234,14 +397,11 @@ function closeRowMenu(returnFocus = false) {
   menu.classList.remove('on');
   anchor.setAttribute('aria-expanded', 'false');
   menuAnchor = null;
-  if (returnFocus) anchor.focus();
+  if (returnFocus) anchor.focus({ preventScroll: true });
 }
 
-function showRowMenu(anchor, r) {
-  if (menuAnchor === anchor) { closeRowMenu(true); return; }
-  closeRowMenu();
-  const menu = $('#recMenu');
-  menu.innerHTML = `
+function rowMenuHtml(r) {
+  return `
     ${state.collection === 'filtered' ? '<button type="button" role="menuitem" data-library-action="restore-transcribe">恢复并转写</button>' : ''}
     ${r.canRetryFailed ? `<button type="button" role="menuitem" data-library-action="retry-failed"${retrying ? ' disabled' : ''}>重试失败片段</button>` : ''}
     ${r.canRetranscribe ? '<button type="button" role="menuitem" data-library-action="retranscribe">重新转写</button>' : ''}
@@ -249,15 +409,29 @@ function showRowMenu(anchor, r) {
     <button type="button" role="menuitem" class="danger" data-library-action="delete"
       ${r.canDelete ? '' : 'disabled aria-describedby="rowDeleteReason"'}>删除</button>
     ${r.deletionBlockReason ? `<p class="label" id="rowDeleteReason">${esc(r.deletionBlockReason)}</p>` : ''}`;
+}
+
+function showRowMenu(anchor, r) {
+  if (menuAnchor === anchor) { closeRowMenu(true); return; }
+  closeRowMenu();
+  const menu = $('#recMenu');
+  menuOptions = rowMenuHtml(r);
+  menu.innerHTML = menuOptions;
   menuAnchor = anchor;
   anchor.setAttribute('aria-expanded', 'true');
   menu.dataset.recordingId = r.id;
   menu.hidden = false;
   menu.classList.add('on');
-  const rect = anchor.getBoundingClientRect();
+  positionRowMenu();
+  menu.querySelector('button:not(:disabled)')?.focus();
+}
+
+function positionRowMenu() {
+  const menu = $('#recMenu');
+  menuScroll = $('#page').scrollTop;
+  const rect = menuAnchor.getBoundingClientRect();
   menu.style.left = Math.max(8, Math.min(rect.right - menu.offsetWidth, innerWidth - menu.offsetWidth - 8)) + 'px';
   menu.style.top = Math.max(8, Math.min(rect.bottom + 6, innerHeight - menu.offsetHeight - 8)) + 'px';
-  menu.querySelector('button:not(:disabled)')?.focus();
 }
 
 document.addEventListener('click', e => {
@@ -297,9 +471,13 @@ document.addEventListener('click', e => {
   if (!rec) return;
   const act = t.closest('[data-act]');
   if (act) {
-    if (act.dataset.act === 'play') { player.active && player.id === rec.dataset.id ? call('player', { cmd: 'toggle' }) : call('play', { id: rec.dataset.id }); }
+    if (act.disabled) return;
+    if (act.dataset.act === 'play') { player.active && player.id === rec.dataset.id ? controlPlayer('toggle') : call('play', { id: rec.dataset.id }); }
     else if (act.dataset.act === 'more') showRowMenu(act, rowById(rec.dataset.id));
-    else if (act.dataset.act === 'restore' || act.dataset.act === 'purge') libraryAction(act.dataset.act, { id: rec.dataset.id });
+    else if (act.dataset.act === 'restore' || act.dataset.act === 'purge') {
+      act.disabled = true;
+      void libraryAction(act.dataset.act, { id: rec.dataset.id }).finally(() => { act.disabled = false; });
+    }
     else open(rec.dataset.id, act.dataset.act);
     return;
   }
@@ -309,26 +487,40 @@ document.addEventListener('click', e => {
 });
 document.addEventListener('dblclick', e => { const rec = e.target.closest('.rec'); if (rec && !e.target.closest('[data-act]')) open(rec.dataset.id); });
 
-$('#startSel').onclick = async () => { const ids = [...selected]; await call('start', { ids }); selected.clear(); updateSelection(); };
-$('#confirmSel').onclick = async () => { await call('confirm', { ids: [...selected] }); };
+async function selectionAction(method, button) {
+  if (button.disabled || button.hidden || !selected.size || state.readOnly || state.collection !== collectionFor(chip)) return;
+  const epoch = selectionEpoch, ids = [...selected];
+  pendingActions.add(method);
+  updateSelection();
+  try {
+    const applied = await call(method, { ids });
+    if (method === 'start' && applied !== false && epoch === selectionEpoch) { selected.clear(); anchorId = null; }
+  } catch { /* call() already displays the error. */ }
+  finally { pendingActions.delete(method); updateSelection(); }
+}
+
+for (const method of ['start', 'confirm', 'delete']) {
+  const button = $('#' + method + 'Sel');
+  button.onclick = () => selectionAction(method, button);
+}
 $('#retrySel').onclick = () => retryFailed([...selected]);
 $('#mergeSel').onclick = async () => {
   if (merging || $('#mergeSel').disabled || $('#mergeSel').hidden) return;
-  const ids = [...selected];
+  const epoch = selectionEpoch, ids = [...selected];
   merging = true;
   updateSelection();
   try {
-    if (await call('merge', { ids })) ids.forEach(id => selected.delete(id));
+    if (await call('merge', { ids }) && epoch === selectionEpoch) ids.forEach(id => selected.delete(id));
   } catch { /* call already displayed the failure. */ }
   finally { merging = false; updateSelection(); }
 };
 $('#openSel').onclick = () => open([...selected][0]);
-$('#deleteSel').onclick = () => libraryAction('delete', { ids: [...selected] });
-$('#clearSel').onclick = () => { selected.clear(); updateSelection(); };
+$('#clearSel').onclick = () => { selected.clear(); anchorId = null; updateSelection(); };
 $('#autoSwitch').onclick = () => { if (state && !state.readOnly) call('auto', { on: state.autoRun !== true }); };
 
 /* keyboard: ↑↓ move, Space select, Enter open, Ctrl+A select all, Esc clear */
 document.addEventListener('keydown', e => {
+  if (e.isComposing) return;
   if (menuAnchor) {
     if (e.key === 'Escape') { closeRowMenu(true); e.preventDefault(); }
     else if (e.key === 'Tab') closeRowMenu();
@@ -343,16 +535,17 @@ document.addEventListener('keydown', e => {
   }
   if (e.target.matches('input')) { if (e.key === 'Escape') { setFilterText('', true); if (state) renderList(); e.target.blur(); } return; }
   if (e.target.closest('button') || state?.collection === 'deleted') return;
-  const recs = $$('.rec'), cur = document.activeElement?.closest?.('.rec'), i = recs.indexOf(cur);
+  const cur = document.activeElement?.closest?.('.rec');
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    const recs = $$('.rec'), i = recs.indexOf(cur);
     const next = recs[Math.max(0, Math.min(recs.length - 1, i < 0 ? 0 : i + (e.key === 'ArrowDown' ? 1 : -1)))];
     if (next) { next.focus(); next.scrollIntoView({ block: 'nearest' }); if (e.shiftKey && cur) toggle(next.dataset.id, false); }
     e.preventDefault();
   } else if (e.key === ' ' && cur) { toggle(cur.dataset.id, e.shiftKey); e.preventDefault(); }
   else if (e.key === 'Enter' && cur) { open(cur.dataset.id); e.preventDefault(); }
   else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a') { visibleRows().forEach(r => selected.add(r.id)); updateSelection(); e.preventDefault(); }
-  else if (e.key === 'Escape') { selected.clear(); updateSelection(); }
-  else if (e.target === document.body && e.key === 'k' && player.active) { call('player', { cmd: 'toggle' }); }
+  else if (e.key === 'Escape') { selected.clear(); anchorId = null; updateSelection(); }
+  else if (e.target === document.body && e.key === 'k' && player.active) { controlPlayer('toggle'); }
 });
 
 /* filters */
@@ -374,15 +567,31 @@ function setChip(v, sync = true) {
   });
 }
 $$('[data-chip]').forEach(c => c.onclick = () => { if (state) { setChip(+c.dataset.chip); renderList(); } });
-$('#page').addEventListener('scroll', () => closeRowMenu(), { passive: true });
+$('#page').addEventListener('scroll', e => { if (e.target.scrollTop !== menuScroll) closeRowMenu(); }, { passive: true });
 window.addEventListener('resize', () => closeRowMenu());
+let filterTimer;
 function setFilterText(value, sync = false) {
+  clearTimeout(filterTimer);
   const input = $('#filterInput');
   if (input.value !== value) input.value = value;
-  filterText = value.trim();
+  filterText = value.trim().toLowerCase();
   if (sync && bridge.available) call('set-search', { text: value });
 }
-$('#filterInput').oninput = e => { setFilterText(e.target.value, true); if (state) renderList(); };
+const filterInput = $('#filterInput');
+filterInput.addEventListener('compositionstart', () => clearTimeout(filterTimer));
+filterInput.addEventListener('compositionend', applyInput);
+filterInput.addEventListener('input', applyInput);
+function applyInput(e) {
+  clearTimeout(filterTimer);
+  if (e.isComposing) return;
+  const apply = () => {
+    const previous = filterText;
+    setFilterText(filterInput.value, true);
+    if (state && filterText !== previous) renderList();
+  };
+  if (state?.rows.length >= 400 || e.type === 'compositionend') filterTimer = setTimeout(apply, state?.rows.length >= 400 ? 100 : 0);
+  else apply();
+}
 (() => {
   const btns = $$('#layoutSeg button');
   btns.forEach((b, i) => b.onclick = () => {
@@ -394,6 +603,9 @@ $('#filterInput').oninput = e => { setFilterText(e.target.value, true); if (stat
 
 /* ---------- player ---------- */
 const mmss = ms => { const s = Math.max(0, Math.floor((ms || 0) / 1000)); const h = Math.floor(s / 3600); const m = String(Math.floor(s / 60) % 60).padStart(2, '0'); const sec = String(s % 60).padStart(2, '0'); return h ? `${h}:${m}:${sec}` : `${m}:${sec}`; };
+function controlPlayer(cmd, ms) {
+  if (player.active) void libraryAction('player', { id: player.id, cmd, ms });
+}
 function renderPlayer(p) {
   const was = player; player = p;
   const bar = $('#player');
@@ -404,20 +616,27 @@ function renderPlayer(p) {
   $('#playToggle').innerHTML = icon(p.playing ? 'pause' : 'play');
   $('#floatbar').classList.toggle('lifted', p.active);
   if (was.id !== p.id || was.active !== p.active || was.playing !== p.playing) {
-    $$('.rec').forEach(el => {
-      const on = p.active && p.id === el.dataset.id; el.classList.toggle('playing', on);
-      const btn = $('[data-act=play]', el); if (btn) btn.innerHTML = icon(on && p.playing ? 'pause' : 'play');
-    });
+    for (const id of new Set([was.id, p.id])) {
+      const el = rowNodes.get(id);
+      if (el) applyPlaying(el);
+    }
   }
 }
-$('#playToggle').onclick = () => call('player', { cmd: 'toggle' });
-$('#playerClose').onclick = () => call('player', { cmd: 'stop' });
+function applyPlaying(el) {
+  const on = player.active && player.id === el.dataset.id;
+  if (!on && !el.classList.contains('playing')) return;
+  el.classList.toggle('playing', on);
+  const btn = $('[data-act=play]', el);
+  if (btn) btn.innerHTML = icon(on && player.playing ? 'pause' : 'play');
+}
+$('#playToggle').onclick = () => controlPlayer('toggle');
+$('#playerClose').onclick = () => controlPlayer('stop');
 $('#playerOpen').onclick = () => player.id && open(player.id);
-$('#track').onclick = e => { if (!player.endMs) return; const r = e.currentTarget.getBoundingClientRect(); call('player', { cmd: 'seek', ms: Math.round((e.clientX - r.left) / r.width * player.endMs) }); };
-$('#track').onkeydown = e => { if (!player.endMs) return; const step = e.key === 'ArrowRight' ? 5000 : e.key === 'ArrowLeft' ? -5000 : 0; if (step) { call('player', { cmd: 'seek', ms: player.positionMs + step }); e.preventDefault(); } };
+$('#track').onclick = e => { if (!player.endMs) return; const r = e.currentTarget.getBoundingClientRect(); controlPlayer('seek', Math.round((e.clientX - r.left) / r.width * player.endMs)); };
+$('#track').onkeydown = e => { if (!player.endMs) return; const step = e.key === 'ArrowRight' ? 5000 : e.key === 'ArrowLeft' ? -5000 : 0; if (step) { controlPlayer('seek', player.positionMs + step); e.preventDefault(); } };
 
 /* ---------- events from the app ---------- */
-bridge.on('recordings', render);
+bridge.on('recordings', receiveUpdate);
 bridge.on('scan-active', value => {
   scanActive = value.active;
   $('#scanBtn').disabled = state?.readOnly || scanActive;
@@ -425,19 +644,42 @@ bridge.on('scan-active', value => {
   if (importBtn) importBtn.disabled = scanActive;
 });
 bridge.on('player', renderPlayer);
-bridge.on('search', s => { setFilterText(s.text || ''); if (state) renderList(); });
+bridge.on('search', s => {
+  const previous = filterText;
+  setFilterText(s.text || '');
+  if (state && filterText !== previous) renderList();
+});
+
+let pendingFocus = null;
+function showPendingFocus() {
+  if (!pendingFocus || state?.collection !== 'library' || performance.now() > pendingFocus.until) return false;
+  const ids = pendingFocus.ids.filter(id => rowsById.has(id));
+  if (!ids.length) return false;
+  pendingFocus = null;
+  selectionEpoch++;
+  selected.clear(); anchorId = null;
+  for (const id of ids) { selected.add(id); collapsed.delete(rowById(id).week); }
+  renderList();
+  const first = rowNodes.get(ids[0]);
+  if (first) {
+    first.scrollIntoView({ block: 'center' });
+    first.focus({ preventScroll: true });
+    for (const id of ids) {
+      const el = rowNodes.get(id);
+      if (el) { el.classList.add('flash'); setTimeout(() => el.classList.remove('flash'), 1200); }
+    }
+  }
+  return true;
+}
+for (const event of ['pointerdown', 'keydown', 'wheel', 'input']) {
+  document.addEventListener(event, () => { pendingFocus = null; }, { capture: true, passive: true });
+}
 bridge.on('focus', f => {
   setChip(0, false);
-  selected.clear(); f.ids.forEach(id => selected.add(id));
+  selected.clear(); anchorId = null;
   setFilterText('', true);
-  const show = () => {
-    if (!state) return;
-    for (const id of f.ids) { const r = rowById(id); if (r) collapsed.delete(r.week); }
-    renderList();
-    const first = $(`.rec[data-id="${f.ids[0]}"]`);
-    if (first) { first.scrollIntoView({ block: 'center' }); f.ids.forEach(id => $(`.rec[data-id="${id}"]`)?.classList.add('flash')); first.focus(); }
-  };
-  show(); setTimeout(show, 600);
+  pendingFocus = { ids: f.ids, until: performance.now() + 2000 };
+  if (!showPendingFocus() && state) renderList();
 });
 bridge.ready();
 

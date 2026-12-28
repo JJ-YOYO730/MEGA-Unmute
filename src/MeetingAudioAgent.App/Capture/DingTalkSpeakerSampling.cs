@@ -17,6 +17,7 @@ internal sealed class DingTalkSpeakerSampling
     private int _targetVersion;
     private nint _view;
     private bool _closed;
+    private PageSamplingIssue _missing = PageSamplingIssue.NoObservation;
 
     internal MeetingPageProvider Provider { get; }
 
@@ -43,15 +44,17 @@ internal sealed class DingTalkSpeakerSampling
         }
     }
 
-    internal IReadOnlyList<DingTalkSpeakerSample>? Stop()
+    internal IReadOnlyList<DingTalkSpeakerSample>? Stop(out PageSamplingIssue issue)
     {
         IReadOnlyList<DingTalkSpeakerSample>? result;
         lock (_gate)
         {
+            issue = _missing;
             if (_closed) return null;
             MarkGap(AtMs(_clock.GetTimestamp()));
             _closed = true;
             result = _samples.Any(sample => sample.Name is not null) ? _samples.ToArray() : null;
+            if (result is not null) issue = PageSamplingIssue.Unknown;
         }
         _ = StopReaderAsync();
         return result;
@@ -59,7 +62,8 @@ internal sealed class DingTalkSpeakerSampling
 
     private async Task ReadAsync(Func<int, CancellationToken, Task<DingTalkWindowReading>> read, CancellationToken ct)
     {
-        using var timer = new PeriodicTimer(PollInterval, _clock);
+        var signals = Provider == MeetingPageProvider.WeCom ? (read.Target as MeetingPageSpeakerObserver)?.WeComSignals : null;
+        using var timer = signals is null ? new PeriodicTimer(PollInterval, _clock) : null;
         try
         {
             do
@@ -71,13 +75,19 @@ internal sealed class DingTalkSpeakerSampling
                     processId = _processId;
                     targetVersion = _targetVersion;
                 }
-                if (processId == 0) continue;
+                if (processId == 0) { signals?.Reset(); continue; }
                 var started = _clock.GetTimestamp();
                 var frame = await ObserveAsync(read, processId, ct).ConfigureAwait(false);
                 lock (_gate)
                 {
                     if (_closed) return;
                     if (targetVersion != _targetVersion) continue;
+                    if (frame.Available && !string.IsNullOrWhiteSpace(frame.Name))
+                        _missing = PageSamplingIssue.Filtered;
+                    else if (frame.Available && _missing != PageSamplingIssue.Filtered)
+                        _missing = PageSamplingIssue.NoName;
+                    else if (_missing == PageSamplingIssue.NoObservation)
+                        _missing = PageSamplingIssue.WindowUnavailable;
                     var at = AtMs(frame.FrameTimestamp ?? started);
                     var previousView = _view;
                     _view = frame.ViewHandle;
@@ -95,9 +105,12 @@ internal sealed class DingTalkSpeakerSampling
                         LaneHint = name is null ? null : frame.LaneHint
                     });
                 }
-            } while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false));
+            } while (signals is not null
+                ? await signals.WaitAsync(ct).ConfigureAwait(false)
+                : await timer!.WaitForNextTickAsync(ct).ConfigureAwait(false));
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        finally { signals?.Reset(); }
     }
 
     private static async Task<DingTalkWindowReading> ObserveAsync(

@@ -29,6 +29,31 @@ public class RealModelSmokeTests
         var error = Assert.Throws<InvalidOperationException>(() => new CampPlusExtractor(path));
         Assert.Contains("未创建",error.Message);
     }
+    [RealModelFact]
+    public async Task Idle_cpu_model_is_released_and_reloads_without_touching_people()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingAudioAgent-IdleSmoke", Guid.NewGuid().ToString("N"));
+        using var service = new LocalVoiceService(new AppPaths(root),
+            new AppSettings { VoiceModelPath = Environment.GetEnvironmentVariable("MEETING_AUDIO_AGENT_TEST_MODEL") },
+            TimeSpan.FromMilliseconds(300));
+        var person = await service.CreatePersonAsync("本地测试");
+        Assert.True((await service.GetStatusAsync()).Available);
+        Assert.True(service.IsModelLoaded);
+        var timeout = Stopwatch.StartNew();
+        while (service.IsModelLoaded && timeout.Elapsed < TimeSpan.FromSeconds(10))
+        {
+            Assert.Equal(person.Id, Assert.Single(await service.GetPersonsAsync()).Id);
+            await Task.Delay(35);
+        }
+        Assert.False(service.IsModelLoaded);
+        var statuses = await Task.WhenAll(Enumerable.Range(0, 3).Select(_ => service.GetStatusAsync()));
+        Assert.All(statuses, status => Assert.True(status.Available));
+        Assert.Equal(person.Id, Assert.Single(await service.GetPersonsAsync()).Id);
+        service.Dispose();
+        Assert.False(service.IsModelLoaded);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => service.GetStatusAsync());
+    }
+
     [RealModelFact] public async Task PinnedModelLoadsWithRealNativeCpuRuntime()
     {
         var root = Path.Combine(Path.GetTempPath(),"MeetingAudioAgent-ModelSmoke",Guid.NewGuid().ToString("N"));

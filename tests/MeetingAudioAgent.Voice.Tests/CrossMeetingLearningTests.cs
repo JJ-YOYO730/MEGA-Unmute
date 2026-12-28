@@ -63,6 +63,59 @@ public sealed class CrossMeetingLearningTests
     }
 
     [PageVoicesFact]
+    public async Task Rejected_segments_report_safe_specific_reasons_without_changing_the_voice_library()
+    {
+        using var f = new Fixture();
+        var original = f.Meeting(0);
+        var path = original.Primary.WavPath;
+        const string first = "第 1 段（主样本）";
+
+        async Task Reject(MeetingLearningRequest input, string reason)
+        {
+            Assert.False(await f.Learn(input));
+            var entry = (await f.Service.LearningEventsAsync())[0];
+            Assert.Equal(first + reason, entry.Result);
+            Assert.Null(entry.PairScore);
+        }
+
+        MeetingLearningRequest ReplaceAudio(short[] samples)
+        {
+            VoiceQuality.WriteWave(path, samples);
+            var hash = Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(path)));
+            return original with
+            {
+                Primary = original.Primary with { ExpectedSourceSha256 = hash },
+                Witness = original.Witness! with { ExpectedSourceSha256 = hash }
+            };
+        }
+
+        var pcm = new short[19 * VoiceQuality.SampleRate];
+        var silent = ReplaceAudio(pcm);
+        await Reject(original, "的音频与转写时不一致");
+        await Reject(silent, "未通过音频片段检查，请核对时间范围和录音质量");
+
+        // 149 active 20 ms frames pass the clip checks but fall just short of 3 seconds.
+        for (var i = 0; i < 2980 * 16; i++)
+            pcm[i] = (short)(9000 * Math.Sin(i * 2 * Math.PI * 220 / VoiceQuality.SampleRate));
+        await Reject(ReplaceAudio(pcm), "的有效人声共 2.98 秒，至少需要 3 秒");
+
+        // Enough total sound across separate bursts must still fail continuous speech.
+        Array.Copy(pcm, 0, pcm, 5000 * 16, 1600 * 16);
+        var bursts = ReplaceAudio(pcm);
+        var continuous = LocalRecordingSpeechDetector.MeasureContinuousSpeech(pcm, original.Primary.Ranges[0], default);
+        Assert.InRange(continuous, 0L, 2999L);
+        await Reject(bursts, FormattableString.Invariant($"的最长连续人声为 {continuous / 1000d:0.###} 秒，至少需要 3 秒"));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            f.Service.EvaluateMeetingPageAsync(bursts, new CancellationToken(canceled: true)));
+        File.Delete(path);
+        await Assert.ThrowsAsync<FileNotFoundException>(() => f.Learn(bursts));
+        Assert.Equal(4, (await f.Service.LearningEventsAsync()).Count);
+        Assert.Empty(await f.Service.GetPersonsAsync());
+        Assert.Empty(Directory.GetFiles(f.Paths.VoiceSamplesDirectory));
+    }
+
+    [PageVoicesFact]
     public async Task Preview_runs_cross_meeting_checks_without_writing_or_affecting_matches()
     {
         using var f = new Fixture();

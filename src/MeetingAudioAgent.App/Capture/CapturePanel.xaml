@@ -28,6 +28,8 @@
                                   VerticalAlignment="Center" Margin="0,0,0,8"/>
                     </WrapPanel>
                     <TextBlock x:Name="ChannelStatus" Visibility="Collapsed" Foreground="{DynamicResource Brush.Text.Secondary}" TextWrapping="Wrap"/>
+                    <TextBlock x:Name="HealthLine" Visibility="Collapsed" Margin="0,6,0,0"
+                               Foreground="{DynamicResource Brush.Warning.Foreground}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
                     <TextBlock x:Name="PanelError" Foreground="{DynamicResource Brush.Danger.Foreground}" TextWrapping="Wrap"
                                AutomationProperties.LiveSetting="Polite"/>
                 </StackPanel>
@@ -63,7 +65,7 @@
             </Border>
 
             <Border x:Name="ReportPanel" Style="{StaticResource Panel}" Visibility="Collapsed">
-                <Expander Header="录音报告" IsExpanded="False">
+                <Expander x:Name="RecordingReport" Header="录音报告" IsExpanded="False">
                     <TextBox x:Name="Report" IsReadOnly="True" Margin="0,8,0,0" TextWrapping="Wrap" AutomationProperties.Name="录音报告"/>
                 </Expander>
             </Border>

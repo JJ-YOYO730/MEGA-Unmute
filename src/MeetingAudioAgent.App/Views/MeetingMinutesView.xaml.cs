@@ -173,7 +173,7 @@ public partial class MeetingMinutesView : System.Windows.Controls.UserControl
         Retry.SetResourceReference(StyleProperty, Retry.IsEnabled ? "Primary" : typeof(System.Windows.Controls.Button));
         OpenTranscript.IsEnabled = true;
         AllowPartial.Visibility = meeting.IsComplete ? Visibility.Collapsed : Visibility.Visible;
-        if (reset) AllowPartial.IsChecked = false;
+        if (reset || running || meeting.IsComplete) AllowPartial.IsChecked = false;
         if (!_metadataDirty) PopulateMetadata();
         var selectedId = !reset && History.Visibility == Visibility.Visible ? _preview?.Id ?? meeting.CurrentVersionId : meeting.CurrentVersionId;
         _populating = true;
@@ -380,6 +380,9 @@ public partial class MeetingMinutesView : System.Windows.Controls.UserControl
     private async Task GenerateCurrentAsync(bool allowPartial)
     {
         if (_detail is not { } detail || _editor is not null || _services?.IsReviewOnly == true) return;
+        if (!detail.Meeting.IsComplete && !allowPartial)
+            throw new InvalidOperationException("转写尚不完整，请先勾选整理已完成的部分转写。");
+        AllowPartial.IsChecked = false;
         var regenerate = detail.CurrentVersion is not null;
         if (regenerate || detail.Meeting.RequiresGenerationConfirmation)
         {
@@ -387,21 +390,25 @@ public partial class MeetingMinutesView : System.Windows.Controls.UserControl
                 ? $"{detail.Meeting.Error}\n\n当前服务为 {previous.Destination}。\n确认后将向该服务重新发送本场有效转写和必要的姓名信息，可能产生费用。不会重新转写音频。"
                 : regenerate ? "重新整理会再次发送转写文字，可能产生费用。完成后自动使用新纪要，当前版保留在版本历史中。是否继续？"
                 : "这场会议有旧版整理记录。继续会用新版流程重新发送文字请求，可能产生费用。是否继续？";
+            if (!detail.Meeting.IsComplete) message += "\n本次仍仅有部分转写，生成内容可能遗漏。";
             if (!await DangerConfirmationDialog.ConfirmAsync(this, "重新整理会议", message, "重新整理", danger: false))
                 return;
         }
         if (detail.Meeting.PreviousService is { } reviewed)
-            await _services!.Meetings.QueueReviewedMeetingAsync(detail.Meeting.Id, reviewed.ReviewKey);
+            await _services!.Meetings.QueueReviewedMeetingAsync(detail.Meeting.Id, reviewed.ReviewKey, allowPartial);
         else await _services!.Meetings.QueueMeetingAsync(detail.Meeting.Id, force: regenerate, allowPartial: allowPartial);
         await RefreshAsync();
     }
-    private async void Retry_Click(object sender, RoutedEventArgs e) => await _run(RetryCurrentAsync);
-    private async Task RetryCurrentAsync()
+    private async void Retry_Click(object sender, RoutedEventArgs e) => await _run(() => RetryCurrentAsync(AllowPartial.IsChecked == true));
+    private async Task RetryCurrentAsync(bool allowPartial)
     {
-        if (_detail is null || _services?.IsReviewOnly == true) return;
-        if (_detail.Status == MinutesJobState.Uncertain && !await DangerConfirmationDialog.ConfirmAsync(this, "重试结果不确定的整理",
+        if (_detail is not { } detail || _services?.IsReviewOnly == true) return;
+        if (!detail.Meeting.IsComplete && !allowPartial)
+            throw new InvalidOperationException("转写仍不完整，请重新勾选允许整理部分转写。");
+        AllowPartial.IsChecked = false;
+        if (detail.Status == MinutesJobState.Uncertain && !await DangerConfirmationDialog.ConfirmAsync(this, "重试结果不确定的整理",
             "前一次整理可能已被服务处理。再次发送可能产生重复费用。是否重试尚未保存结果的整理步骤？", "重试", danger: false)) return;
-        await _services!.Meetings.RetryMeetingAsync(_detail.Meeting.Id);
+        await _services!.Meetings.RetryMeetingAsync(detail.Meeting.Id, allowPartial);
         await RefreshAsync();
     }
     private async void Adopt_Click(object sender, RoutedEventArgs e) => await _run(RestoreVersionAsync);

@@ -22,7 +22,8 @@ internal static class SettingsActionsCheck
             await WaitAsync(() => Task.FromResult(window.SettingsSurface is { IsReady: true }), "settings-ready");
             var surface = window.SettingsSurface!;
             await WaitAsync(async () => await surface.EvalAsync($"""
-                document.querySelectorAll('[data-group]').length === 5 &&
+                Array.from(document.querySelectorAll('#groups [data-group]')).map(item => item.dataset.group).join(',') ===
+                    'recording,speech,minutes,calendar,assistant,about' &&
                 !document.querySelector('#RecordingMinimumSeconds').disabled &&
                 document.querySelector('#saveBar').hidden &&
                 Number(document.querySelector('#RecordingMinimumSeconds').value) === {original}
@@ -86,7 +87,9 @@ internal static class SettingsActionsCheck
             await WaitAsync(() => DraftVisibleAsync(surface), "weekday-save-draft");
             await ClickAsync(surface, "save");
             await WaitAsync(async () => !await DraftVisibleAsync(surface), "weekday-save");
-            checks["weekday-persists-profile"] = (await services.FollowUps.ReadStoredCenterAsync()).Settings == initial with { WeekdaysOnly = !initial.WeekdaysOnly };
+            var expected = initial with { WeekdaysOnly = !initial.WeekdaysOnly };
+            await WaitAsync(async () => (await services.FollowUps.ReadStoredCenterAsync()).Settings == expected, "weekday-persists-profile");
+            checks["weekday-persists-profile"] = await surface.EvalAsync($"{weekday}.checked !== {checkedValue}") == "true";
             await services.FollowUps.SaveSettingsAsync(initial);
             window.Settings.RefreshCompanionPreferences(discardChanges: true);
             await surface.EvalAsync("$('[data-group=about]').click()");
@@ -107,6 +110,20 @@ internal static class SettingsActionsCheck
                         action.textContent === '导出问题日志…' && $('#issueExportStatus').getAttribute('role') === 'status';
                     })()
                     """) == "true";
+            await surface.EvalAsync("$('[data-action=database-check]').click()");
+            await WaitAsync(async () => await surface.EvalAsync("""
+                $('#databaseStatus').textContent.includes('检查通过') && !$('#databaseStatus').dataset.tone &&
+                !document.querySelector('[data-action=database-backup]').disabled
+                """) == "true", "database-check-local");
+            checks["database-check-local"] = true;
+            await surface.EvalAsync("$('[data-action=database-backup]').click()");
+            await WaitAsync(async () => await surface.EvalAsync("""
+                $('#databaseStatus').textContent.includes('备份已通过检查') &&
+                !document.querySelector('[data-action=database-restore]').disabled
+                """) == "true", "database-backup-local");
+            checks["database-backup-local"] = Directory.EnumerateDirectories(
+                MeetingAudioAgent.Core.Storage.DatabaseMaintenance.BackupRoot(services.Paths), "Unmute-*")
+                .Any(directory => File.Exists(Path.Combine(directory, "unmute-databases.json")));
             using var transport = new CatalogFixture();
             using var http = new HttpClient(transport);
             window.Settings.ModelCatalogForCheck = new ApiModelCatalog(services.Settings, service, http);
@@ -124,7 +141,7 @@ internal static class SettingsActionsCheck
             if (window.Settings.HasUnsavedChanges) window.Settings.DiscardChanges();
         }
         Directory.CreateDirectory(folder);
-        var passed = checks.Count == 17 && checks.Values.All(value => value);
+        var passed = checks.Count == 19 && checks.Values.All(value => value);
         await File.WriteAllTextAsync(Path.Combine(folder, "ui-actions-settings.json"),
             JsonSerializer.Serialize(new { passed, checks }, new JsonSerializerOptions { WriteIndented = true }));
         return passed;

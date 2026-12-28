@@ -12,11 +12,19 @@ public partial class ApiUsageWindow : Window
     private readonly ApiUsageStore usage;
     private RequestRow[] requests = [];
     private bool loading;
+    private readonly TimeZoneInfo timeZone = TimeZoneInfo.Local;
+    private Func<ApiUsageRequest, bool>? historyScope;
 
-    public ApiUsageWindow(ApiUsageStore usage, int filter = 0)
+    public ApiUsageWindow(ApiUsageStore usage, int filter = 0, string? pricingDirectory = null)
     {
         this.usage = usage;
+        this.pricingDirectory = pricingDirectory;
         InitializeComponent();
+        Closed += (_, _) =>
+        {
+            closed = true;
+            calculation?.Cancel();
+        };
         HistoryFilter.SelectedIndex = filter;
         Loaded += async (_, _) => await RefreshAsync();
     }
@@ -30,26 +38,59 @@ public partial class ApiUsageWindow : Window
         RefreshUsage.IsEnabled = false;
         try
         {
-            var (summary, history) = await Task.Run(() => (usage.GetReport(), usage.GetRequestHistory()));
+            var (summary, rows, byMeeting, byDay) = await Task.Run(() =>
+            {
+                var (report, history) = usage.GetSnapshot();
+                return (report, history.Select(request => new RequestRow(request)).ToArray(),
+                    ApiUsageGroup.ByRecording(history).Select(group => new GroupRow(group)).ToArray(),
+                    ApiUsageGroup.ByDay(history, timeZone).Select(group => new GroupRow(group)).ToArray());
+            });
             var totals = new List<UsageRow> { UsageRow.From(Label(null), summary.Speech) };
             totals.AddRange(Enum.GetValues<TextUsagePurpose>()
                 .Where(purpose => purpose != TextUsagePurpose.Other || summary.Text.ContainsKey(purpose))
                 .Select(purpose => UsageRow.From(Label(purpose), summary.Text.GetValueOrDefault(purpose))));
             UsageTable.ItemsSource = totals;
-            requests = history.Select(request => new RequestRow(request)).ToArray();
+            requests = rows;
+            MeetingGroups.Content = byMeeting;
+            DayGroups.Content = byDay;
             FilterHistory();
-            var note = "按服务回传计量，缺少数值时显示 —。";
+            var note = "— 表示未知。用量分组仅累计已报合计。单价请填在“费用试算”，费用以账单为准。";
             if (summary.SummaryOnlyTextResponses > 0)
                 note += $" 旧版 {summary.SummaryOnlyTextResponses} 次文字应答仅保存了汇总。";
             if (summary.TextWriteFailed)
                 note += " 部分文本用量写入失败。";
             UiFeedback.Show(UsageNote, note, summary.TextWriteFailed ? StatusTone.Warning : StatusTone.Info);
+            await RefreshPricingAsync(summary.SummaryOnlyTextResponses);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or Microsoft.Data.Sqlite.SqliteException)
         {
             UiFeedback.Show(UsageNote, "读取用量失败，可稍后刷新。", StatusTone.Warning);
         }
         finally { loading = false; RefreshUsage.IsEnabled = true; }
+    }
+
+    private void ViewGroup_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { DataContext: GroupRow row }) return;
+        ViewHistory(row.Label, request => row.Group.Includes(request, timeZone));
+    }
+
+    private void ViewHistory(string label, Func<ApiUsageRequest, bool> scope)
+    {
+        historyScope = scope;
+        ClearGroup.Visibility = Visibility.Visible;
+        CurrentGroup.Text = "取消筛选 · " + label;
+        HistoryFilter.SelectedIndex = 0;
+        HistorySearch.Clear();
+        FilterHistory();
+        UsageTabs.SelectedIndex = 1;
+    }
+
+    private void ClearGroup_Click(object sender, RoutedEventArgs e)
+    {
+        historyScope = null;
+        ClearGroup.Visibility = Visibility.Collapsed;
+        FilterHistory();
     }
 
     private void HistoryFilter_Changed(object sender, SelectionChangedEventArgs e) => FilterHistory();
@@ -60,7 +101,8 @@ public partial class ApiUsageWindow : Window
         if (HistoryTable is null || HistoryCount is null) return;
         var term = HistorySearch.Text.Trim();
         var previouslySelected = (HistoryTable.SelectedItem as RequestRow)?.Request;
-        var filtered = requests.Where(row => HistoryFilter.SelectedIndex switch
+        var filtered = requests.Where(row => historyScope?.Invoke(row.Request) != false)
+            .Where(row => HistoryFilter.SelectedIndex switch
         {
             1 => row.Request.Purpose is null,
             2 => row.Request.Purpose is not null,
@@ -95,6 +137,7 @@ public partial class ApiUsageWindow : Window
         }
         if (request.ReasoningTokens is { } reasoning) tokens.Add($"推理 {Format(reasoning)}");
         RequestTokens.Text = string.Join(" · ", tokens);
+        ShowRequestPrice();
         RequestDetails.Visibility = Visibility.Visible;
     }
 
@@ -125,6 +168,16 @@ public partial class ApiUsageWindow : Window
         public static UsageRow From(string label, ApiUsageSummary? summary) =>
             new(label, Format(summary?.InputTokens), Format(summary?.OutputTokens), Format(summary?.TotalTokens),
                 $"{Format(summary?.ReportedResponses ?? 0)} / {Format(summary?.Responses ?? 0)}");
+    }
+
+    private sealed record GroupRow(ApiUsageGroup Group)
+    {
+        public string Label => Group.RequestDay is { } day ? day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+            : $"{Group.RecordingName} · {Group.LastRequestUtc.ToLocalTime():MM-dd HH:mm} · {Group.RecordingId!.Value.ToString("N")[..6]}";
+        public string Speech => Format(Group.SpeechTokens);
+        public string Text => Format(Group.TextTokens);
+        public string Total => Format(Group.TotalTokens);
+        public string Coverage => $"{Group.ReportedTotals:N0} / {Group.Requests:N0}";
     }
 
     private sealed record RequestRow(ApiUsageRequest Request)

@@ -28,7 +28,7 @@ internal static class ProcessingActionsCheck
                 && !vm.Settings.AutoGenerateMinutes && !vm.Settings.AutoProcessNewRecordings, "Processing check requires the offline fixture.");
             var repo = new SqliteRepository(vm.Paths);
             window.WindowState = WindowState.Normal;
-            window.Activate();
+            if (window.ShowActivated) window.Activate();
             window.Navigate(AppPage.Today);
             await WaitAsync(() => window.TodayWeb?.IsShown == true, "the overview surface");
             await WaitAsync(NoActionableIssues, "zero actionable issues");

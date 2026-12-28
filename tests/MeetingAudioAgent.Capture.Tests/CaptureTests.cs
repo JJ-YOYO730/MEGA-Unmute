@@ -19,6 +19,61 @@ public sealed class CaptureTests : IDisposable
     private string ArchiveRoot => Path.Combine(_root, "测试归档");
     private string StateRoot => Path.Combine(_root, "state");
 
+    [Theory]
+    [InlineData(nameof(PageSamplingIssue.DisabledAtStop))]
+    [InlineData(nameof(PageSamplingIssue.NoReader))]
+    [InlineData(nameof(PageSamplingIssue.NoObservation))]
+    [InlineData(nameof(PageSamplingIssue.WindowUnavailable))]
+    [InlineData(nameof(PageSamplingIssue.NoName))]
+    [InlineData(nameof(PageSamplingIssue.Filtered))]
+    public async Task PageSamplingStoresOnlyTheReasonWhenThereIsNoUsableName(string status)
+    {
+        var expected = Enum.Parse<PageSamplingIssue>(status);
+        var clock = new TestClock();
+        var options = new RecordingCaptureOptions
+        {
+            ArchiveRoot = ArchiveRoot, MeetingPageSpeakerLabelsEnabled = expected != PageSamplingIssue.DisabledAtStop
+        };
+        var registered = new TaskCompletionSource<CapturedRecording>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        async Task<DingTalkWindowReading> Read(int pid, CancellationToken ct)
+        {
+            if (Interlocked.Increment(ref reads) == 1 && expected != PageSamplingIssue.NoObservation)
+            {
+                if (expected == PageSamplingIssue.WindowUnavailable) throw new IOException("test");
+                return new(true, expected == PageSamplingIssue.Filtered ? "测试姓名的屏幕共享" : null, clock.GetTimestamp());
+            }
+            blocked.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            return default;
+        }
+        var platform = TestPlatform(clock, new FakeEndpoints(clock)) with
+        {
+            Scan = _ => new([new(725, "wwmapp", "测试会议", "test-out")], true),
+            CreateMeetingPageSpeakerReader = expected == PageSamplingIssue.NoReader ? null : _ => Read
+        };
+        await using var controller = new RecordingCaptureController(() => options, value => options = value,
+            (capture, _) => { registered.TrySetResult(capture); return Task.CompletedTask; }, StateRoot, false, platform);
+        var timeout = TimeSpan.FromSeconds(6);
+        await controller.InitializeAsync();
+        await controller.StartManualAsync();
+        if (expected is PageSamplingIssue.NoReader or PageSamplingIssue.DisabledAtStop)
+            Assert.Equal(0, Volatile.Read(ref reads));
+        else await blocked.Task.WaitAsync(timeout);
+        clock.Advance(2);
+        await controller.StopAsync().WaitAsync(timeout);
+        var recording = await registered.Task.WaitAsync(timeout);
+        Assert.Null(recording.DingTalkSpeakerSamples);
+        Assert.Equal(expected, recording.SpeakerPageIssue);
+        Assert.Equal(expected, recording.ToCapturedAudio().SpeakerPageIssue);
+        Assert.DoesNotContain("测试姓名", JsonSerializer.Serialize(recording.ToCapturedAudio()));
+        var old = new CaptureJournalEntry(recording.Id, recording.ArchiveRoot, "test", null, recording.StartedAt, false);
+        Assert.DoesNotContain("SpeakerPageIssue", JsonSerializer.Serialize(old));
+        var journal = JsonSerializer.Serialize(old with { SpeakerPageIssue = expected });
+        Assert.Equal(expected, JsonSerializer.Deserialize<CaptureJournalEntry>(journal)!.SpeakerPageIssue);
+    }
+
     [Fact]
     public async Task DingTalkCaptureUsesFrameTimeAndStopsReadingWhenDisabled()
     {
@@ -69,6 +124,8 @@ public sealed class CaptureTests : IDisposable
 
         var recording = await registered.Task.WaitAsync(timeout);
         var observations = Assert.IsAssignableFrom<IReadOnlyList<MeetingAudioAgent.Core.Domain.DingTalkSpeakerSample>>(recording.DingTalkSpeakerSamples);
+        Assert.Equal(PageSamplingIssue.Unknown, recording.SpeakerPageIssue);
+        Assert.DoesNotContain("SpeakerPageIssue", JsonSerializer.Serialize(recording));
         var named = Assert.Single(observations, sample => sample.Name is not null);
         Assert.Equal(1250, named.AtMs);
         Assert.Equal("测试发言人", named.Name);
@@ -692,6 +749,124 @@ public sealed class CaptureTests : IDisposable
     }
 
     [Fact]
+    public async Task ConfirmedExitDuringDestinationPreparationPreventsLateEndpointOpens()
+    {
+        var clock = new TestClock();
+        var endpoints = new FakeEndpoints(clock);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var timeout = TimeSpan.FromSeconds(10);
+        await using var controller = new RecordingCaptureController(
+            () => new() { ArchiveRoot = ArchiveRoot }, _ => { }, (_, _) => Task.CompletedTask,
+            StateRoot, false, TestPlatform(clock, endpoints))
+        {
+            ArchiveLocation = () =>
+            {
+                entered.TrySetResult();
+                if (!release.Wait(timeout)) throw new TimeoutException();
+                return ArchiveRoot;
+            }
+        };
+        var startup = new CaptureStartup(controller, _ => { });
+        await startup.ActivateAsync();
+        var starting = controller.StartManualAsync();
+        Task closing;
+        try
+        {
+            await entered.Task.WaitAsync(timeout);
+            Assert.True(controller.Current.IsStarting);
+            closing = startup.Abort();
+            Assert.False(closing.IsCompleted);
+        }
+        finally { release.Set(); }
+        await Task.WhenAll(starting, closing).WaitAsync(timeout);
+        Assert.False(controller.Current.IsStarting);
+        Assert.False(controller.Current.IsRecording);
+        Assert.False(controller.Current.IsSaving);
+        Assert.False(controller.Current.CanStart);
+        Assert.Equal(0, endpoints.OpenAttempts);
+        Assert.Empty(new CaptureArchive(StateRoot).Load());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConfirmedExitSealsBeforeLibraryRecoveryAndCannotRestartForLaterMeetingAudio(bool alreadyRecording)
+    {
+        var clock = new TestClock();
+        var endpoints = new FakeEndpoints(clock);
+        var meeting = new AudioMeeting(22, "Zoom", "模拟会议", "test-out") { HasSignal = true };
+        var scans = 0;
+        var registrations = 0;
+        var announced = false;
+        var platform = TestPlatform(clock, endpoints) with
+        {
+            Scan = _ =>
+            {
+                Interlocked.Increment(ref scans);
+                return Volatile.Read(ref announced) ? new([meeting], true) : new([], true);
+            }
+        };
+        var options = new RecordingCaptureOptions { ArchiveRoot = ArchiveRoot, AutoRecordMeetings = true };
+        await using var controller = new RecordingCaptureController(() => options, _ => { }, (_, _) =>
+        {
+            Interlocked.Increment(ref registrations);
+            return Task.CompletedTask;
+        }, StateRoot, false, platform);
+        var startup = new CaptureStartup(controller, _ => { });
+        var library = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        startup.WarmUp();
+        var binding = startup.BindLibraryAsync(library.Task);
+        await startup.ActivateAsync();
+        await WaitForAsync(() => Volatile.Read(ref scans) > 0);
+        Assert.True(controller.Current.IsMonitoring);
+        if (alreadyRecording)
+        {
+            await controller.StartManualAsync();
+            Assert.True(controller.Current.IsRecording);
+            clock.Advance(2);
+        }
+        var opens = endpoints.OpenAttempts;
+        var closing = startup.Abort();
+        Assert.Same(closing, startup.Abort());
+        Assert.Same(closing, controller.DisposeAsync().AsTask());
+        await closing.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(binding.IsCompleted);
+        Assert.False(controller.Current.IsMonitoring);
+        Assert.False(controller.Current.CanStart);
+        Assert.False(controller.Current.IsRecording);
+        if (alreadyRecording)
+        {
+            var saved = Assert.Single(new CaptureArchive(StateRoot).Load());
+            Assert.Equal(CaptureFileState.ReadyToRegister, saved.State);
+            Assert.Equal(TimeSpan.FromSeconds(2), saved.Report!.Duration);
+            Assert.True(saved.Report.FramesWritten > 0);
+            Assert.True(new FileInfo(saved.PartialPath).Length > 0);
+            Assert.True(Assert.Single(controller.Current.Pending).CanRecover);
+            Assert.All(endpoints.Opened, endpoint => Assert.True(endpoint.Stopped));
+        }
+
+        // Let a persistent session outlast the automatic-start debounce while the
+        // library remains blocked. Real timers drive the monitor, all audio is fake.
+        var lastScan = Volatile.Read(ref scans);
+        Volatile.Write(ref announced, true);
+        for (var second = 0; second < 5; second++)
+        {
+            clock.Advance(1);
+            await Task.Delay(TimeSpan.FromSeconds(1));
+        }
+        library.SetResult(true);
+        await binding;
+        await startup.ActivateAsync();
+        Assert.False(await controller.RegistrationReady);
+        Assert.Equal(lastScan, Volatile.Read(ref scans));
+        Assert.Equal(opens, endpoints.OpenAttempts);
+        Assert.Equal(0, Volatile.Read(ref registrations));
+        Assert.False(controller.Current.IsMonitoring);
+        Assert.False(controller.Current.IsRecording);
+    }
+
+    [Fact]
     public async Task PendingRegistrationReplaysOnNextInitialization()
     {
         var options = new RecordingCaptureOptions { ArchiveRoot = ArchiveRoot };
@@ -739,6 +914,177 @@ public sealed class CaptureTests : IDisposable
         Assert.Equal(3, attempts.Count);
         Assert.All(attempts, recording => Assert.Equal(attempts[0], recording));
         Assert.Empty(replay.Current.Pending);
+    }
+
+    [Fact]
+    public async Task OutputLossDuringManualMuteWarnsOnlyForOutputAndRecoversInPlace()
+    {
+        var clock = new TestClock();
+        var endpoints = new FakeEndpoints(clock);
+        var options = new RecordingCaptureOptions { ArchiveRoot = ArchiveRoot };
+        var archive = new CaptureArchive(StateRoot);
+        var entry = archive.Prepare(ArchiveRoot, "模拟双通道", null, clock.GetLocalNow(), false);
+        var worker = new WasapiCaptureRecording(entry, options, "test-out", endpoints, clock, clock.GetTimestamp());
+        try
+        {
+            Assert.True(await worker.Started.WaitAsync(TimeSpan.FromSeconds(5)));
+            worker.SetManualMute(true);
+            clock.Advance(1);
+            await WaitForAsync(() => worker.Report.MicrophoneMuteReason == "手动关闭麦克风");
+            endpoints.OutputConnected = false;
+            for (var second = 2; second <= 10; second++)
+            {
+                clock.Advance(1);
+                await WaitForAsync(() => worker.Report.Duration >= TimeSpan.FromSeconds(second));
+            }
+            Assert.Contains("电脑声音设备不可用", worker.Report.HealthWarning);
+            Assert.DoesNotContain("麦克风", worker.Report.HealthWarning);
+            endpoints.OutputConnected = true;
+            clock.Advance(1);
+            await WaitForAsync(() => worker.Report.ComputerOutput == "test-out");
+            clock.Advance(1);
+            await WaitForAsync(() => worker.Report.Duration >= TimeSpan.FromSeconds(12));
+            Assert.Null(worker.Report.HealthWarning);
+            Assert.Contains(worker.Report.Events, item => item.Description.Contains("电脑声音已恢复"));
+            var result = await worker.StopAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Null(result.Failure);
+            Assert.Equal(0, result.Report.MicrophoneFrames);
+            Assert.True(result.Report.ComputerSilentFrames > 7 * CaptureTimeline.SampleRate);
+            var published = await archive.PublishAsync(archive.Seal(entry, result.Report, interrupted: false));
+            using var document = JsonDocument.Parse(File.ReadAllText(archive.ReceiptPath(entry)));
+            var receipt = document.RootElement.GetProperty("report");
+            Assert.False(receipt.TryGetProperty("healthWarning", out _));
+            Assert.Equal(published.Id, receipt.GetProperty("id").GetGuid());
+            Assert.Contains(receipt.GetProperty("events").EnumerateArray(),
+                item => item.GetProperty("description").GetString()!.Contains("电脑声音已恢复"));
+        }
+        finally { await worker.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+    }
+
+    [Theory]
+    [InlineData("DingTalk")]
+    [InlineData("WXWork")]
+    [InlineData("Feishu")]
+    public async Task AudibleDefaultFallbackIsArchivedWithNoPageNameEvidence(string process)
+    {
+        var clock = new TestClock();
+        var endpoints = new FakeEndpoints(clock);
+        var options = new RecordingCaptureOptions { ArchiveRoot = ArchiveRoot, MeetingPageSpeakerLabelsEnabled = true };
+        var registered = new TaskCompletionSource<CapturedRecording>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var sampled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var reads = 0;
+        async Task<DingTalkWindowReading> Read(int _, CancellationToken ct)
+        {
+            if (Interlocked.Increment(ref reads) <= 2)
+            {
+                clock.Advance(TimeSpan.FromMilliseconds(450));
+                return new(true, "错误路由发言人", clock.GetTimestamp())
+                {
+                    ViewHandle = 43, ReliableName = true, LaneHint = AudioChannel.Computer
+                };
+            }
+            sampled.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+            return default;
+        }
+        var platform = TestPlatform(clock, endpoints) with
+        {
+            Scan = _ => new([new(725, process, "测试会议", "bad")], true),
+            CreateDingTalkSpeakerReader = () => Read,
+            CreateMeetingPageSpeakerReader = _ => Read
+        };
+        await using var controller = new RecordingCaptureController(() => options, value => options = value,
+            (capture, _) => { registered.TrySetResult(capture); return Task.CompletedTask; }, StateRoot, false, platform);
+        var timeout = TimeSpan.FromSeconds(8);
+        await controller.InitializeAsync();
+        await controller.StartManualAsync();
+        await sampled.Task.WaitAsync(timeout);
+        clock.Advance(TimeSpan.FromMilliseconds(200));
+        await controller.StopAsync().WaitAsync(timeout);
+        var recording = await registered.Task.WaitAsync(timeout);
+        Assert.Contains(endpoints.Opened, endpoint => endpoint.Id == "test-out");
+        Assert.True(controller.Current.Report?.ComputerFrames > 0);
+        // The audio remains recoverable. No name, confidence, lane or provider
+        // observation may survive. Keep the anonymous veto even after reopening.
+        var marker = Assert.Single(recording.DingTalkSpeakerSamples!);
+        Assert.Equal(0, marker.AtMs);
+        Assert.True(marker.WrongOutputUntilMs >= 900);
+        Assert.Equal(new DingTalkSpeakerSample(0, false, null) { WrongOutputUntilMs = marker.WrongOutputUntilMs }, marker);
+        var json = JsonSerializer.Serialize(recording.DingTalkSpeakerSamples);
+        Assert.DoesNotContain("错误路由发言人", json);
+        Assert.Equal(marker, Assert.Single(JsonSerializer.Deserialize<DingTalkSpeakerSample[]>(json)!));
+    }
+
+    [Fact]
+    public async Task DeviceChangeSwitchesOutputWithoutWaitingForNextPeriodicRefresh()
+    {
+        var clock = new TestClock();
+        var endpoints = new FakeEndpoints(clock);
+        var options = new RecordingCaptureOptions { ArchiveRoot = ArchiveRoot };
+        var entry = new CaptureArchive(StateRoot).Prepare(ArchiveRoot, "模拟设备切换", null, clock.GetLocalNow(), false);
+        var worker = new WasapiCaptureRecording(entry, options, "usb", endpoints, clock, clock.GetTimestamp());
+        try
+        {
+            Assert.True(await worker.Started.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal("usb", worker.Report.ComputerOutput);
+            worker.SetMeetingOutput("bluetooth");
+            clock.Advance(TimeSpan.FromMilliseconds(300));
+            await WaitForAsync(() => worker.Report.ComputerOutput == "bluetooth");
+            Assert.True(endpoints.Opened.Single(item => item.Id == "usb").Stopped);
+            Assert.Single(endpoints.Opened, item => item.Id == "test-mic");
+        }
+        finally { await worker.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ExtendedSleepPreservesOnlyTheCapturedPrefixAndRequiresRecovery(bool stopOnWake)
+    {
+        var clock = new TestClock();
+        var archive = new CaptureArchive(StateRoot);
+        var entry = archive.Prepare(ArchiveRoot, "模拟休眠", null, clock.GetLocalNow(), automatic: false);
+        var worker = new WasapiCaptureRecording(entry, new(), "usb", new FakeEndpoints(clock), clock, clock.GetTimestamp());
+        try
+        {
+            Assert.True(await worker.Started.WaitAsync(TimeSpan.FromSeconds(5)));
+            clock.Advance(1);
+            await WaitForAsync(() => worker.Report.ComputerFrames > 0);
+            clock.Advance(3600);
+            var result = await (stopOnWake ? worker.StopAsync() : worker.Completion).WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(result.MonitoringInterrupted);
+            Assert.Contains("中断超过一分钟", result.Failure);
+            Assert.Equal(TimeSpan.FromSeconds(1), result.Report.Duration);
+            Assert.Equal(CaptureTimeline.SampleRate, result.Report.FramesWritten);
+            var pending = archive.NeedsReview(entry, result.Failure!, result.Report);
+            var recovered = archive.Recover(pending);
+            Assert.True(recovered.Interrupted);
+            Assert.True(File.Exists(entry.PartialPath));
+            Assert.True(recovered.Report!.Duration <= TimeSpan.FromSeconds(1));
+        }
+        finally { await worker.StopAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
+    }
+
+    [Fact]
+    public void CrashCheckpointRetainsEventsWithoutTruncatingAudioRecordedAfterTheCheckpoint()
+    {
+        var archive = new CaptureArchive(StateRoot);
+        var entry = archive.Prepare(ArchiveRoot, "模拟异常退出", null, DateTimeOffset.Now, false);
+        WriteSynthesizedMp3(entry.PartialPath);
+        var report = new CaptureReport(entry.Id, entry.Title, entry.StartedAt, null, TimeSpan.FromSeconds(1),
+            false, "test-mic", "test-out", null, "模拟", 1, 1, 0, 0, 1, [new CaptureEvent(TimeSpan.Zero, "模拟设备切换")]);
+        archive.Checkpoint(entry, report);
+        var checkpoint = Assert.Single(archive.Load());
+        Assert.Null(checkpoint.Report);
+        Assert.NotNull(checkpoint.ProgressReport);
+        var recovered = new CaptureArchive(StateRoot).Recover(checkpoint);
+        Assert.True(recovered.Interrupted);
+        Assert.Null(recovered.ProgressReport);
+        Assert.InRange(recovered.Report!.Duration, TimeSpan.FromSeconds(1.9), TimeSpan.FromSeconds(2.1));
+        Assert.Contains(recovered.Report.Events, item => item.Description == "模拟设备切换");
+        Assert.Contains(recovered.Report.Events, item => item.Description.Contains("最后一次记录"));
+        Assert.Throws<InvalidOperationException>(() => archive.Checkpoint(entry, report with { Id = Guid.NewGuid() }));
+        Assert.Throws<InvalidOperationException>(() => archive.Checkpoint(recovered, report));
     }
 
     private static CapturePlatform TestPlatform(TimeProvider clock, ICaptureEndpoints endpoints) => new(clock, endpoints,
@@ -822,6 +1168,7 @@ public sealed class CaptureTests : IDisposable
     {
         internal List<FakeEndpoint> Opened { get; } = [];
         internal volatile bool Connected = true;
+        internal volatile bool OutputConnected = true;
         private int _openAttempts;
         internal int OpenAttempts => Volatile.Read(ref _openAttempts);
         public IReadOnlyList<CaptureMicrophone> Microphones() => [new("", "模拟默认麦克风"), new("new-mic", "模拟替换麦克风")];
@@ -829,8 +1176,9 @@ public sealed class CaptureTests : IDisposable
         public ICaptureEndpoint Start(CaptureChannel channel, string? id)
         {
             Interlocked.Increment(ref _openAttempts);
-            if (id == "bad" || !Connected) throw new IOException("fixture disconnected");
-            var endpoint = new FakeEndpoint(clock, id ?? DefaultId(channel), channel, () => Connected);
+            bool Available() => Connected && (channel != CaptureChannel.Computer || OutputConnected);
+            if (id == "bad" || !Available()) throw new IOException("fixture disconnected");
+            var endpoint = new FakeEndpoint(clock, id ?? DefaultId(channel), channel, Available);
             Opened.Add(endpoint);
             return endpoint;
         }

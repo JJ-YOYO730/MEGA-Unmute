@@ -47,11 +47,11 @@ public sealed record TranscriptAssignmentTargets(Guid[] Ids, int GroupCount, str
             .Select(line => line.Id).ToArray(), groups.Count);
     }
 
-    private static string? Group(Utterance line, TranscriptAssignmentScope scope) =>
+    public static string? Group(Utterance line, TranscriptAssignmentScope scope) =>
         scope == TranscriptAssignmentScope.MeetingSpeaker && !string.IsNullOrWhiteSpace(line.MeetingSpeakerKey)
             ? line.MeetingSpeakerKey : TranscriptSpeechFilter.ChunkSpeakerKey(line);
 
-    private static bool Eligible(Utterance line, Guid? person) =>
+    public static bool Eligible(Utterance line, Guid? person) =>
         !line.IsLocked && !line.ExplicitlyClearedIdentity && !line.IsOverlapping && line.RecognitionWarning is null
         && line.ManualPersonId is null && line.IdentitySource != IdentitySource.Manual
         && (person is null || line.RejectedVoicePersonIds?.Contains(person.Value) != true);

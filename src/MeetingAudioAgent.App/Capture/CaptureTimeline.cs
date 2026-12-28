@@ -17,21 +17,36 @@ internal sealed class CaptureTimeline
     private readonly byte[] _pcm = new byte[ChunkFrames * 4];
     private int _level;
     private int _wavePeak;
-    private int _micPeakMax;
+    private long _routeCheckedThrough;
+    private bool _wasWrongOutput;
+    internal CaptureSignalHealth? Health { get; init; }
+    internal volatile WeComSpeechActivity? SpeakerActivity;
 
     internal long FramesWritten { get; private set; }
     internal long MicrophoneFrames => _microphone.Frames;
     internal long ComputerFrames => _computer.Frames;
     internal RecordingLevel TakeLevel() => (RecordingLevel)Interlocked.Exchange(ref _level, 0);
     internal int TakeWavePeak() => Interlocked.Exchange(ref _wavePeak, 0);
-    /// <summary>Microphone frames written and the loudest microphone sample since recording started.</summary>
-    internal (long Frames, int Peak) MicrophoneHealth() => (_microphone.Frames, Volatile.Read(ref _micPeakMax));
+
+    // Route observations use capture time. The encoder trails the devices by 250 ms,
+    // so observing only the current device at encode time would trust the fallback tail.
+    internal void ObserveOutputRoute(long atFrame)
+    {
+        var wrong = Health?.WrongOutput == true;
+        if (wrong || _wasWrongOutput) SpeakerActivity?.ExcludeOutput(_routeCheckedThrough, atFrame);
+        _routeCheckedThrough = Math.Max(_routeCheckedThrough, atFrame);
+        _wasWrongOutput = wrong;
+    }
 
     internal void Put(CaptureChannel channel, long startFrame, ReadOnlySpan<float> samples)
     {
         var destination = GetChannel(channel);
         var first = Math.Max(startFrame, FramesWritten);
         var end = Math.Min(startFrame + samples.Length, FramesWritten + Capacity);
+        // Delayed packets retain their actual timestamp, including a block straddling
+        // the moment we detected the mismatch. Keep the PCM exactly as received.
+        if (channel == CaptureChannel.Computer && Health?.WrongOutput == true)
+            SpeakerActivity?.ExcludeOutput(first, end);
         for (var frame = first; frame < end; frame++)
         {
             var slot = (int)(frame % Capacity);
@@ -48,13 +63,17 @@ internal sealed class CaptureTimeline
 
     internal void WriteUntil(long targetFrame, Action<byte[], int> write)
     {
+        if (targetFrame > _routeCheckedThrough && Health?.WrongOutput == true)
+            SpeakerActivity?.ExcludeOutput(Math.Max(FramesWritten, _routeCheckedThrough), targetFrame);
         while (FramesWritten < targetFrame)
         {
             var count = (int)Math.Min(targetFrame - FramesWritten, ChunkFrames);
             var microphoneFrames = 0;
             var computerFrames = 0;
-            var peak = 0;
             var micPeak = 0;
+            var computerPeak = 0;
+            var activity = SpeakerActivity;
+            if (activity is not null) count = Math.Min(count, ChunkFrames - (int)(FramesWritten % ChunkFrames));
             for (var i = 0; i < count; i++)
             {
                 var frame = FramesWritten + i;
@@ -65,16 +84,18 @@ internal sealed class CaptureTimeline
                 var output = hasComputer ? Quantize(_computer.Data[slot]) : (short)0;
                 BinaryPrimitives.WriteInt16LittleEndian(_pcm.AsSpan(i * 4), mic);
                 BinaryPrimitives.WriteInt16LittleEndian(_pcm.AsSpan(i * 4 + 2), output);
-                peak = Math.Max(peak, Math.Max(Math.Abs((int)mic), Math.Abs((int)output)));
+                computerPeak = Math.Max(computerPeak, Math.Abs((int)output));
                 micPeak = Math.Max(micPeak, Math.Abs((int)mic));
                 if (hasMic) microphoneFrames++;
                 if (hasComputer) computerFrames++;
             }
+            var peak = Math.Max(micPeak, computerPeak);
+            activity?.Record(FramesWritten, count, micPeak, computerPeak);
             write(_pcm, count * 4);
             var level = peak >= 8192 ? RecordingLevel.High : peak >= 2048 ? RecordingLevel.Medium : RecordingLevel.Low;
             if ((int)level > Volatile.Read(ref _level)) Volatile.Write(ref _level, (int)level);
             if (peak > Volatile.Read(ref _wavePeak)) Volatile.Write(ref _wavePeak, peak);
-            if (micPeak > Volatile.Read(ref _micPeakMax)) Volatile.Write(ref _micPeakMax, micPeak);
+            Health?.Observe(FramesWritten, count, microphoneFrames, computerFrames, micPeak, computerPeak);
             _microphone.Frames += microphoneFrames;
             _computer.Frames += computerFrames;
             FramesWritten += count;

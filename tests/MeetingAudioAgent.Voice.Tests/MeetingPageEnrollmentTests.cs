@@ -54,10 +54,15 @@ public sealed class MeetingPageEnrollmentTests
             Assert.False(await Check(Turn(500)));
             Assert.False(await Check(Turn(30000)));
             Assert.False(await Check(second with { ExpectedSourceSha256 = new string('0', 64) }));
+            Assert.Equal("第 2 段（核验样本）的音频与转写时不一致", (await service.LearningEventsAsync())[0].Result);
             Assert.False(await Check(second with { RecordingId = Guid.NewGuid() }));
             Assert.False(await Check(other));
             Assert.Empty(await service.GetPersonsAsync());
             Assert.True(await Check(second));
+            Assert.NotNull((await service.LearningEventsAsync())[0].PairScore);
+            Assert.False(await service.EvaluateMeetingPageAsync(new("另一位", first, second, null,
+                DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch.AddMinutes(1), true), default));
+            Assert.Equal("第 1 段（主样本）与已登记的声音样本区间重叠，不能重复使用", (await service.LearningEventsAsync())[0].Result);
             var person = Assert.Single(await service.GetPersonsAsync());
             var sample = Assert.Single(await service.GetSamplesAsync(person.Id));
             Assert.True(sample.IsMeetingCandidate);

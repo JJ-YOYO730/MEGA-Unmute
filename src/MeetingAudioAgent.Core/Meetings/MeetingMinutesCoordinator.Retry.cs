@@ -24,7 +24,7 @@ public sealed partial class MeetingMinutesCoordinator
                 attempts[jobId] = attempt;
             }
             ct.ThrowIfCancellationRequested();
-            queued = repository.RetryFailedMeetings(attempts);
+            queued = repository.RetryFailedMeetings(attempts, settings.EnableLongMeetingSplit);
         }
         finally { operations.Release(); }
         if (queued > 0) { RaiseChanged(); Wake(); }

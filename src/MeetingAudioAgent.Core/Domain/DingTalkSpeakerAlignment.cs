@@ -11,10 +11,11 @@ internal sealed record MeetingPageSpeakerLabel(string Name, MeetingPageProvider 
     internal long TurnStartMs { get; init; }
     internal AudioChannel Lane { get; init; }
     internal Guid? CorroboratingLineId { get; init; }
+    internal bool StereoSupported { get; init; }
     internal bool ConflictingSpeaker { get; init; }
     internal MeetingNameConfidence Confidence => ConflictingSpeaker || Suggestion.HasValue ? MeetingNameConfidence.Low
         : ReliableName || CorroboratingLineId.HasValue ? MeetingNameConfidence.High
-        : Evidence != MeetingNameEvidence.None ? MeetingNameConfidence.Medium : MeetingNameConfidence.Low;
+        : StereoSupported || Evidence != MeetingNameEvidence.None ? MeetingNameConfidence.Medium : MeetingNameConfidence.Low;
 
     internal string Source => Provider switch
     {
@@ -32,6 +33,7 @@ internal sealed record MeetingPageSpeakerLabel(string Name, MeetingPageProvider 
             MeetingPageSpeakerName = Name,
             MeetingPageSpeakerSource = Source,
             MeetingPageSpeakerReliable = ReliableName,
+            MeetingPageStereoSupported = StereoSupported,
             MeetingPageConfidence = Confidence
         };
 }
@@ -56,9 +58,13 @@ internal static partial class DingTalkSpeakerAlignment
             .GroupBy(sample => sample.AtMs).OrderBy(group => group.Key).Select(group =>
             {
                 var first = group.First();
+                // A status boundary wins even if a poll shares this timestamp.
+                var until = group.Count() == 1 ? first.WrongOutputUntilMs : group.Max(sample => sample.WrongOutputUntilMs);
+                if (until > group.Key && group.Key < durationMs)
+                    return new DingTalkSpeakerSample(group.Key, false, null) { WrongOutputUntilMs = Math.Min(durationMs, until) };
                 var name = first.Name?.Trim();
                 return !first.Available || !Enum.IsDefined(first.Provider) || name is { Length: > 96 } || name?.Any(char.IsControl) == true
-                    || group.Any(sample => sample != first)
+                    || IsWeComShareFrame(first) || group.Any(sample => sample != first)
                     ? new DingTalkSpeakerSample(group.Key, false, null)
                     : first with
                     {
@@ -69,7 +75,18 @@ internal static partial class DingTalkSpeakerAlignment
                         LaneHint = first.LaneHint is AudioChannel.Microphone or AudioChannel.Computer ? first.LaneHint : null
                     };
             }).ToArray();
-        return sorted.Any(sample => sample.Name is not null) ? sorted : null;
+        return KeepNamesOrMismatches(sorted);
+    }
+
+    // When every name was rejected keep only anonymous device intervals. They
+    // still veto group suggestions but cannot supply a name or a learning sample.
+    internal static IReadOnlyList<DingTalkSpeakerSample>? KeepNamesOrMismatches(IReadOnlyList<DingTalkSpeakerSample> samples)
+    {
+        if (samples.Any(s => s.Name is not null)) return samples;
+        var intervals = samples.Where(s => s.WrongOutputUntilMs > s.AtMs)
+            .Select(s => new DingTalkSpeakerSample(s.AtMs, false, null) { WrongOutputUntilMs = s.WrongOutputUntilMs })
+            .ToArray();
+        return intervals.Length > 0 ? intervals : null;
     }
 
     internal static IReadOnlyDictionary<Guid, string> Align(Recording recording, IReadOnlyList<Chunk> chunks,
@@ -80,19 +97,26 @@ internal static partial class DingTalkSpeakerAlignment
 
     internal static IReadOnlyDictionary<Guid, MeetingPageSpeakerLabel> AlignDetailed(Recording recording,
         IReadOnlyList<Chunk> chunks, IReadOnlyList<Utterance> lines, Func<MeetingPageProvider, bool>? enabled = null,
-        bool learning = false, bool includeSuggestions = false)
+        bool learning = false, bool includeSuggestions = false, IReadOnlyDictionary<Guid, string>? people = null)
     {
         var result = new Dictionary<Guid, MeetingPageSpeakerLabel>();
-        // A combined recording has its own layout and offset mapping. Until evidence follows that mapping,
-        // restrict it to the original capture rather than reusing source times as combined times.
+        // Only align an original capture. MergedPageReview maps source clocks for explicit review
+        // and keeps those hints out of normal attribution and enrollment.
         if (recording.SegmentRecordingIds is { Count: > 0 }
             || recording.Capture is not { MeetingPageSpeakerLabelsRevoked: false, DingTalkSpeakerSamples: { Count: > 1 } samples })
             return result;
 
+        // Older recordings may contain reliable-looking share titles that predate Normalize's filter.
+        // Keep their timestamps as gaps. A visible blank could incorrectly arm the next onset.
+        if (samples.Any(IsWeComShareFrame))
+            samples = samples.Select(sample => IsWeComShareFrame(sample)
+                ? new DingTalkSpeakerSample(sample.AtMs, false, null) : sample).ToArray();
+
         var byChunk = chunks.ToDictionary(chunk => chunk.Id);
         var timed = lines.Where(line => line.TimingWarning is null && line.StartMs is >= 0 && line.EndMs > line.StartMs)
             .OrderBy(line => line.StartMs).ThenBy(line => line.EndMs).ToArray();
-        var turns = BuildTurns(recording.Id, byChunk, timed);
+        var wrongOutput = WrongOutputLines(samples, timed);
+        var turns = BuildTurns(recording.Id, byChunk, timed, wrongOutput);
         var (cues, visible) = ReadCues(samples);
         // Only the transcript opts in. Suggestions never enter corroboration or the learning path.
         var suggest = includeSuggestions && !learning && enabled?.Invoke(MeetingPageProvider.WeCom) != false
@@ -158,6 +182,9 @@ internal static partial class DingTalkSpeakerAlignment
         }
         CorroborateNames(timed, result);
         if (suggest) AddWeComSuggestions(result, turns, lateStarts, samples);
+        // Relative levels can corroborate a displayed name, never an enrolment.
+        if (!learning && MeetingStereo.HasRelevantPage(recording) && chunks.Any(c => c.MeetingStereoActivity != null))
+            AddStereoLabels(recording.Id, byChunk, timed, samples, result, enabled, people, includeSuggestions, wrongOutput);
         return result;
     }
 
@@ -231,7 +258,25 @@ internal static partial class DingTalkSpeakerAlignment
         return left;
     }
 
-    private static List<Turn> BuildTurns(Guid recordingId, IReadOnlyDictionary<Guid, Chunk> chunks, Utterance[] lines)
+    // Both inputs are chronological. A known output mismatch invalidates the whole
+    // sentence, even if its clean prefix or principal range is long enough on its own.
+    // Advance by interval end so a sentence between two page polls is also covered.
+    internal static HashSet<Guid> WrongOutputLines(IReadOnlyList<DingTalkSpeakerSample> samples, IEnumerable<Utterance> ordered)
+    {
+        var excluded = new HashSet<Guid>();
+        int i = 0;
+        foreach (var line in ordered)
+        {
+            if (line.StartMs is not long start || line.EndMs is not long end || start < 0 || end <= start) continue;
+            while (i < samples.Count && samples[i].WrongOutputUntilMs <= start) i++;
+            if (i == samples.Count) break;
+            if (samples[i].AtMs < end) excluded.Add(line.Id);
+        }
+        return excluded;
+    }
+
+    private static List<Turn> BuildTurns(Guid recordingId, IReadOnlyDictionary<Guid, Chunk> chunks, Utterance[] lines,
+        IReadOnlySet<Guid> wrongOutput)
     {
         var turns = new List<Turn>();
         long previousEnd = 0;
@@ -243,7 +288,9 @@ internal static partial class DingTalkSpeakerAlignment
             var overlaps = line.IsOverlapping || previousEnd > start || i + 1 < lines.Length && lines[i + 1].StartMs < end;
             previousEnd = Math.Max(previousEnd, end);
             var chunk = chunks.GetValueOrDefault(line.ChunkId);
-            var lane = overlaps || chunk is null || chunk.SourceRecordingId is { } source && source != recordingId
+            // Keep rejected turns as barriers against delayed cues and speaker transitions.
+            var lane = overlaps || wrongOutput.Contains(line.Id) || chunk is null ||
+                chunk.SourceRecordingId is { } source && source != recordingId
                 ? null : ExclusiveLane(line, chunk);
             var last = turns.Count == 0 ? null : turns[^1];
             if (lane is not null && last?.Lane == lane && last.Lines[^1].ChunkId == line.ChunkId

@@ -34,13 +34,20 @@ public partial class MainWindow
         var previousFocus = Keyboard.FocusedElement is DependencyObject focused && ReferenceEquals(Window.GetWindow(focused), this)
             ? Keyboard.FocusedElement : FocusManager.GetFocusedElement(this);
         IReadOnlyList<FollowUpTask> tasks = [];
-        var palette = new CommandPaletteWindow(this, query => FindPaletteEntries(query, tasks), item => RunAsync(item.Execute),
+        var quotes = new PaletteSearch();
+        var palette = new CommandPaletteWindow(this, query => FindPaletteEntries(query, tasks, quotes), item => RunAsync(item.Execute),
             AskFromPaletteAsync, evidence => RunAsync(() => OpenCompanionEvidenceAsync(evidence)),
-            () => { Navigate(AppPage.Settings); _settingsSurface?.Push("group", "minutes"); });
+            () => { Navigate(AppPage.Settings); _settingsSurface?.Push("group", "minutes"); },
+            () => !_services.IsReviewOnly && !HasPaletteTextService());
         ActiveCommandPalette = palette;
         palette.Query.TextChanged += LoadTasks;
+        palette.Query.TextChanged += LoadQuotes;
+        _services.Meetings.Changed += InvalidateQuotes;
         palette.Closed += (_, _) =>
         {
+            _services.Meetings.Changed -= InvalidateQuotes;
+            palette.Query.TextChanged -= LoadQuotes;
+            quotes.Work?.Cancel();
             ActiveCommandPalette = null;
             if (palette.Query.Text.Trim() is { Length: > 0 } query)
                 RememberPaletteValue(RecentSearches(), query, RecentSearchesFile, StringComparer.OrdinalIgnoreCase);
@@ -59,6 +66,51 @@ public partial class MainWindow
         };
         palette.Show();
         palette.FocusQuery();
+
+        void LoadQuotes(object sender, TextChangedEventArgs e) => _ = SearchQuotesAsync();
+        void InvalidateQuotes(object? sender, EventArgs e) => Dispatcher.BeginInvoke(() =>
+        {
+            if (ActiveCommandPalette == palette && quotes.Query is not null)
+            {
+                _ = SearchQuotesAsync();
+                palette.RefreshEntries(preserveSelection: true);
+            }
+        });
+
+        async Task SearchQuotesAsync()
+        {
+            quotes.Work?.Cancel();
+            quotes.Work = null;
+            quotes.Hits = [];
+            quotes.Error = false;
+            quotes.Query = null;
+            var query = palette.Query.Text.Trim();
+            if (query.Length < 2 || CommandPaletteWindow.IsMeetingQuestion(query)) return;
+            quotes.Query = query;
+            using var work = new CancellationTokenSource();
+            quotes.Work = work;
+            try
+            {
+                await Task.Delay(80, work.Token);
+                var hits = await _services.FollowUps.FindVisibleQuotesAsync(query, PaletteGroupLimit, work.Token);
+                if (quotes.Work == work && !work.IsCancellationRequested) quotes.Hits = hits;
+            }
+            catch (OperationCanceledException) when (work.IsCancellationRequested) { }
+            catch (Exception error) when (error is not OutOfMemoryException)
+            {
+                if (quotes.Work == work) quotes.Error = true;
+                AppLog.Write("CommandPalette", "原话检索暂不可用 " + error.GetType().Name);
+            }
+            finally
+            {
+                if (quotes.Work == work)
+                {
+                    quotes.Work = null;
+                    if (!work.IsCancellationRequested && palette == ActiveCommandPalette)
+                        palette.RefreshEntries(preserveSelection: true);
+                }
+            }
+        }
 
         async void LoadTasks(object sender, TextChangedEventArgs e)
         {
@@ -82,45 +134,21 @@ public partial class MainWindow
     private static bool MatchesRecordingSearch(RecordingRow row, string query) =>
         query.Length == 0 || row.SearchText.Contains(query, StringComparison.OrdinalIgnoreCase);
 
-    private sealed record QuoteLine(Guid Meeting, string Title, string LineId, string Speaker, string Text, long? StartMs);
-    private QuoteLine[]? _quoteIndex;
-    private bool _quoteIndexBuilding, _quoteIndexHooked;
+    private bool HasPaletteTextService() => !_services.IsReviewOnly && _services.SettingsService.HasTextApiKey
+        && !string.IsNullOrWhiteSpace(ViewModel.Settings.TextApiBaseUrl)
+        && !string.IsNullOrWhiteSpace(ViewModel.Settings.TextApiModel);
 
-    private void EnsureQuoteIndex()
+    // Per-window, cancellable literal search. Keep only the three snippets being shown,
+    // never an in-memory copy of every visible historical transcript.
+    private sealed class PaletteSearch
     {
-        if (!_quoteIndexHooked)
-        {
-            _quoteIndexHooked = true;
-            _services.Meetings.Changed += (_, _) => Volatile.Write(ref _quoteIndex, null);
-        }
-        if (Volatile.Read(ref _quoteIndex) is not null || _quoteIndexBuilding) return;
-        _quoteIndexBuilding = true;
-        _ = Task.Run(async () =>
-        {
-            var lines = new List<QuoteLine>();
-            try
-            {
-                foreach (var summary in await _services.Meetings.GetMeetingSummariesAsync())
-                {
-                    try
-                    {
-                        var detail = await _services.Meetings.GetMeetingAsync(summary.Id);
-                        foreach (var line in detail.Source.Lines)
-                            if (!string.IsNullOrWhiteSpace(line.Text))
-                                lines.Add(new(summary.Id, detail.Meeting.Title, line.UtteranceId.ToString("N"), line.Speaker, line.Text, line.StartMs));
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException) { AppLog.Write("CommandPalette", $"跳过无法读取的会议 {summary.Id}：{ex.Message}"); }
-                }
-            }
-            finally
-            {
-                Volatile.Write(ref _quoteIndex, lines.ToArray());
-                _ = Dispatcher.BeginInvoke(() => { _quoteIndexBuilding = false; ActiveCommandPalette?.RefreshEntries(preserveSelection: true); });
-            }
-        });
+        internal string? Query;
+        internal IReadOnlyList<FollowUpService.QuotePreview> Hits = [];
+        internal CancellationTokenSource? Work;
+        internal bool Error;
     }
 
-    private IEnumerable<CommandPaletteItem> FindPaletteEntries(string query, IReadOnlyList<FollowUpTask> tasks)
+    private IEnumerable<CommandPaletteItem> FindPaletteEntries(string query, IReadOnlyList<FollowUpTask> tasks, PaletteSearch quotes)
     {
         var isQuestion = CommandPaletteWindow.IsMeetingQuestion(query);
         var actions = MatchingEntries(PalettePages().Concat(PaletteActions()), query);
@@ -162,23 +190,23 @@ public partial class MainWindow
             string.IsNullOrWhiteSpace(person.AliasText) ? "人物档案" : person.AliasText,
             () => OpenPersonMemoryAsync(person.Id), Key: person.Id.ToString("N")));
         foreach (var item in MatchingEntries(people, query).Take(PaletteGroupLimit)) yield return item;
-        // Quotes across all meetings (local index of finished transcripts).
         if (query.Length >= 2 && !isQuestion)
         {
-            EnsureQuoteIndex();
-            if (_quoteIndex is { } index)
-                foreach (var hit in index.Where(line => line.Text.Contains(query, StringComparison.OrdinalIgnoreCase)).Take(PaletteGroupLimit))
-                {
-                    var at = hit.Text.IndexOf(query, StringComparison.OrdinalIgnoreCase);
-                    var from = Math.Max(0, at - 12);
-                    var snippet = (from > 0 ? "…" : "") + hit.Text[from..Math.Min(hit.Text.Length, at + query.Length + 24)] + (at + query.Length + 24 < hit.Text.Length ? "…" : "");
-                    var time = hit.StartMs is { } ms ? $" · {ms / 60000:00}:{ms / 1000 % 60:00}" : "";
-                    var meeting = hit.Meeting; var line = hit.LineId;
-                    yield return new("原话", snippet, (string.IsNullOrWhiteSpace(hit.Speaker) ? "" : hit.Speaker + " · ") + hit.Title + time,
-                        () => OpenTranscriptAtAsync(meeting, line), Key: hit.Meeting.ToString("N") + line);
-                }
-            else if (_quoteIndexBuilding)
-                yield return new("原话", "正在建立原话索引…", "首次搜索需要几秒钟", () => Task.CompletedTask, Key: "quote-index");
+            if (quotes.Query != query || quotes.Work is not null)
+                yield return new("原话", "正在查找原话…", "仅在本机检索", () => Task.CompletedTask, Key: "quote-index") { IsActionable = false };
+            else if (quotes.Error)
+                yield return new("原话", "会议正在更新", "请稍后再查", () => Task.CompletedTask, Key: "quote-error") { IsActionable = false };
+            else foreach (var hit in quotes.Hits)
+            {
+                var at = hit.Text.IndexOf(query, StringComparison.OrdinalIgnoreCase);
+                if (at < 0) continue;
+                var from = Math.Max(0, at - 12);
+                var end = Math.Min(hit.Text.Length, at + query.Length + 24);
+                var snippet = (from > 0 ? "…" : "") + hit.Text[from..end] + (end < hit.Text.Length ? "…" : "");
+                var time = hit.StartMs is { } ms ? $" · {ms / 60000:00}:{ms / 1000 % 60:00}" : "";
+                yield return new("原话", snippet, (string.IsNullOrWhiteSpace(hit.Speaker) ? "" : hit.Speaker + " · ") + hit.Title + time,
+                    () => OpenTranscriptAtAsync(hit.Meeting, hit.LineId), Key: hit.Meeting.ToString("N") + hit.LineId);
+            }
         }
         if (!isQuestion)
             foreach (var action in actions.Take(PaletteGroupLimit)) yield return action;
@@ -205,15 +233,11 @@ public partial class MainWindow
         PageEntry(AppPage.Capture, "会议录音", "查看录制状态")
     ];
 
-    private Task<FollowUpAnswer?> AskFromPaletteAsync(string question, CancellationToken ct)
+    private async Task<FollowUpAnswer?> AskFromPaletteAsync(string question, CancellationToken ct)
     {
-        if (_services.IsReviewOnly || !_services.SettingsService.HasTextApiKey
-            || string.IsNullOrWhiteSpace(ViewModel.Settings.TextApiBaseUrl)
-            || string.IsNullOrWhiteSpace(ViewModel.Settings.TextApiModel))
-            return Task.FromResult<FollowUpAnswer?>(null);
-        return AskConfiguredAsync();
-
-        async Task<FollowUpAnswer?> AskConfiguredAsync() => await _services.FollowUps.AskWithTextAsync(
+        if (!HasPaletteTextService())
+            return await _services.FollowUps.AskAsync(question, ct: ct);
+        return await _services.FollowUps.AskWithTextAsync(
             question, _services.TextClient, TextApiConfiguration.From(ViewModel.Settings), ct);
     }
 

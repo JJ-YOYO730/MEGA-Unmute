@@ -147,7 +147,7 @@ internal static class CaptureUiActionsCheck
                 window.TopRecord.IsMouseOver || window.TopRecord.IsPressed ? "Brush.Button.Primary.Hover" : "Brush.Button.Primary"));
             async Task Snapshot(string name)
             {
-                window.WindowState = WindowState.Normal; window.Show(); window.Activate();
+                window.WindowState = WindowState.Normal; window.Show(); if (window.ShowActivated) window.Activate();
                 await UiTourRunner.ResizeForTourAsync(window, 96, 1366, 768); await Task.Delay(250);
                 await UiTourRunner.CapturePageAsync(window, Path.Combine(folder, name));
             }
@@ -163,7 +163,7 @@ internal static class CaptureUiActionsCheck
         catch (Exception error) { checks[error.ToString()] = false; }
         finally { if (capture.Current.IsRecording) await capture.StopAsync(); }
         var pipChecks = menu is null ? 0 : 3;
-        var passed = checks.Count == 27 + (menu is null ? 0 : 2) + pipChecks && checks.Values.All(v => v);
+        var passed = checks.Count == 35 + (menu is null ? 0 : 2) + pipChecks && checks.Values.All(v => v);
         await File.WriteAllTextAsync(Path.Combine(folder, "ui-actions-capture.json"), JsonSerializer.Serialize(new { passed, checks }, new JsonSerializerOptions { WriteIndented = true }));
         return passed;
     }
@@ -211,16 +211,50 @@ internal static class CaptureUiActionsCheck
             services.Engine.SetMeetingPageSpeakerLabelsEnabled(true);
             await window.OpenTranscriptAsync(id);
             var detail = window.Detail;
+            if (detail.ReviewForChecks is { } reader)
+            {
+                await wait(() => detail.PresentedRevisionForChecks > 0);
+                await reader.EvalAsync($"advanced(lines.findIndex(l => l.uid === '{pageLine.Id:D}'))");
+                await wait(() => !detail.TranscriptWeb.IsVisible && detail.Sentences.IsVisible);
+            }
             detail.SelectUtterance(pageLine.Id);
             checks["meeting-page-speaker-shows-name-and-source"] = detail.RevokePageSpeakerLabelsButton.IsVisible
                 && detail.Sentences.SelectedItem is UtteranceRow { PersonName: pageName, Identity: "飞书会议", HasVoiceCandidate: false };
+            var original = await services.Engine.GetReviewTranscriptAsync(id);
             detail.EditedText = "未保存的转写修订";
             detail.RevokePageSpeakerLabelsButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            await wait(() => !detail.RevokePageSpeakerLabelsButton.IsVisible);
-            checks["meeting-page-undo-preserves-draft-and-manual-identity"] = detail.EditedText == "未保存的转写修订"
-                && detail.Sentences.Items.OfType<UtteranceRow>().Any(row => row.Model.Id == manualLine.Id && row.Model.ManualPersonId == manualPerson.Id)
-                && detail.Sentences.Items.OfType<UtteranceRow>().Any(row => row.Model.Id == pageLine.Id && row.Model.MeetingPageSpeakerName is null)
-                && !(await services.Engine.GetTranscriptAsync(id)).HasMeetingPageAttribution;
+            await wait(() => detail.RevokePageSpeakerLabelsButton.IsEnabled &&
+                detail.RevokePageSpeakerLabelsButton.Visibility == Visibility.Collapsed);
+            var current = await services.Engine.GetReviewTranscriptAsync(id);
+            var refreshed = current.Utterances;
+            var rows = detail.Sentences.Items.OfType<UtteranceRow>().ToArray();
+            await File.WriteAllTextAsync(Path.Combine(folder, "page-undo-evidence.json"), JsonSerializer.Serialize(new
+            {
+                hasLine = rows.Any(row => row.Model.Id == pageLine.Id),
+                hasPageName = rows.Any(row => row.Model.Id == pageLine.Id && row.PersonName == pageName),
+                refreshedHasLine = refreshed.Any(row => row.Id == pageLine.Id),
+                refreshedHasLabel = refreshed.Any(row => row.Id == pageLine.Id && row.MeetingPageSpeakerName is not null),
+                onScreen = detail.Sentences.IsVisible, rowCount = rows.Length, snapshotCount = refreshed.Count,
+                detailVisible = detail.IsVisible, readerVisible = detail.TranscriptWeb.IsVisible,
+                selectedPage = window.Pages.SelectedIndex, isTranscript = window.Pages.SelectedIndex == (int)AppPage.Transcript
+            }));
+            checks["page-undo-preserves-draft"] = detail.EditedText == "未保存的转写修订";
+            checks["page-undo-preserves-manual-identity"] = detail.Sentences.Items.OfType<UtteranceRow>()
+                .Any(row => row.Model.Id == manualLine.Id && row.Model.ManualPersonId == manualPerson.Id);
+            checks["page-undo-removes-visible-label"] = detail.Sentences.Items.OfType<UtteranceRow>()
+                .Any(row => row.Model.Id == pageLine.Id && row.Model.MeetingPageSpeakerName is null);
+            checks["page-undo-persists"] = !(await services.Engine.GetTranscriptAsync(id)).HasMeetingPageAttribution;
+            foreach (var backgroundFirst in new[] { true, false })
+            {
+                await detail.CheckReversedReadsAsync(original, current, backgroundFirst);
+                checks[backgroundFirst ? "ignore-late-background" : "ignore-late-explicit"] =
+                    original.HasMeetingPageAttribution && !current.HasMeetingPageAttribution
+                    && detail.Sentences.Items.OfType<UtteranceRow>().Any(row =>
+                        row.Model.Id == pageLine.Id && row.Model.MeetingPageSpeakerName is null && row.PersonName != pageName)
+                    && detail.Sentences.Items.OfType<UtteranceRow>().Any(row =>
+                        row.Model.Id == manualLine.Id && row.Model.ManualPersonId == manualPerson.Id)
+                    && detail.EditedText == "未保存的转写修订";
+            }
         }
         finally
         {

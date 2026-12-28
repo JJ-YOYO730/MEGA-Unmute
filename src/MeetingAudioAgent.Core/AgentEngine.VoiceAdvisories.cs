@@ -42,8 +42,18 @@ public sealed partial class AgentEngine
         return results.OrderBy(item => item.SuggestedAtUtc).ThenBy(item => item.RecordingId).ThenBy(item => item.StartMs).ToArray();
     }
 
-    public async Task<bool> ResolveVoiceAdvisoryAsync(Guid recordingId, Guid utteranceId, Guid expectedPersonId,
-        bool accept, CancellationToken ct = default, bool learnVoice = true)
+    public Task<bool> ResolveVoiceAdvisoryAsync(Guid recordingId, Guid utteranceId, Guid expectedPersonId,
+        bool accept, CancellationToken ct = default, bool learnVoice = true) =>
+        ResolveAdvisoryAsync(recordingId, utteranceId, expectedPersonId, accept, ct, learnVoice, singleLine: false);
+
+    // The inline transcript action is deliberately narrower than the group action. A
+    // confirmation identifies this turn only, without training or changing other turns.
+    internal Task<bool> ResolveSingleAdvisoryAsync(Guid recordingId, Guid utteranceId, Guid expectedPersonId,
+        bool accept, CancellationToken ct = default) =>
+        ResolveAdvisoryAsync(recordingId, utteranceId, expectedPersonId, accept, ct, learnVoice: false, singleLine: true);
+
+    private async Task<bool> ResolveAdvisoryAsync(Guid recordingId, Guid utteranceId, Guid expectedPersonId,
+        bool accept, CancellationToken ct, bool learnVoice, bool singleLine)
     {
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.Token);
         ct = linked.Token;
@@ -59,7 +69,7 @@ public sealed partial class AgentEngine
             if (current is null || !(await voice.GetPersonsAsync(ct).ConfigureAwait(false)).Any(person => person.Id == expectedPersonId))
                 return false;
             var scope = AdvisorySpeakerKey(current);
-            Utterance[] selected = current.IsOverlapping ? [current] : visible.Where(line => !line.IsOverlapping &&
+            Utterance[] selected = singleLine || current.IsOverlapping ? [current] : visible.Where(line => !line.IsOverlapping &&
                 line.AdvisoryPersonId == expectedPersonId && AdvisorySpeakerKey(line) == scope).ToArray();
             if (accept)
             {

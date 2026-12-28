@@ -6,7 +6,7 @@ using MeetingAudioAgent.Core.Domain;
 using MeetingAudioAgent.Core.Settings;
 namespace MeetingAudioAgent.Core.Audio;
 
-public sealed class AudioService(AppPaths paths, AppSettings settings) : IAudioService
+public sealed partial class AudioService(AppPaths paths, AppSettings settings) : IAudioService
 {
     private const int SampleRate = 16_000;
 
@@ -87,11 +87,13 @@ public sealed class AudioService(AppPaths paths, AppSettings settings) : IAudioS
         using var mixed = stereo && mixedPath is not null ? File.Create(mixedPath) : null;
         if (mixed is not null) WavePcm.WriteHeader(mixed, SampleRate, 1, format.SampleCount);
         var trackDingTalk = stereo && canVerifyQuiet && recording.ChannelLayout == CaptureChannelLayout.LeftMicrophoneRightComputer
-            && recording.Capture?.DingTalkSpeakerSamples is { Count: > 0 };
+            && recording.Capture?.HasPageNames == true;
         var analyzer = new AudioNonSpeechAnalyzer(trackDingTalk);
         var secondAnalyzer = stereo ? new AudioNonSpeechAnalyzer(trackDingTalk) : null;
         var bytes = new byte[checked((int)Math.Min(format.SampleCount, limit) * format.Channels * 2)];
         var result = new List<Chunk>();
+        var trackActivity = trackDingTalk && MeetingStereo.HasRelevantPage(recording);
+        byte[]? activity = null;
 
         for (long offset = 0; offset < format.SampleCount; offset += limit)
         {
@@ -102,6 +104,7 @@ public sealed class AudioService(AppPaths paths, AppSettings settings) : IAudioS
             if (stereo)
             {
                 var (left, right) = Deinterleave(bytes, count);
+                if (trackActivity) activity = MeetingStereo.Measure(left, right);
                 analyzer.Observe(MemoryMarshal.Cast<byte, short>(left));
                 secondAnalyzer!.Observe(MemoryMarshal.Cast<byte, short>(right));
                 if (split)
@@ -161,6 +164,7 @@ public sealed class AudioService(AppPaths paths, AppSettings settings) : IAudioS
             result.Add(new(Guid.NewGuid(), recording.Id, result.Count, recording.ConfigVersion, wavPath, offset, count, SampleRate, hash)
             {
                 Channel = channel,
+                MeetingStereoActivity = activity,
                 MicrophoneSelfPersonId = channel == AudioChannel.Microphone ? recording.MicrophoneSelfPersonId : null
             });
         }

@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using MeetingAudioAgent.Core.Contracts;
 
@@ -34,22 +35,34 @@ public static class VoiceQuality
             if (r.IsOverlapping || r.StartMs < previousEnd) throw new VoiceQualityException("重叠讲话区间不能用于人物声音注册或匹配。");
             previousEnd = r.EndMs.Value;
         }
-        var selected = new List<short>(SampleRate * MaximumSeconds);
-        var used = new List<TimeRange>();
+        // Size the result before allocating. A short sample should not reserve a full minute
+        // of PCM, nor allocate another temporary array for each selected interval.
+        var used = new List<TimeRange>(ordered.Length);
+        int total = 0;
         foreach (var r in ordered)
         {
-            var start = checked((int)(r.StartMs!.Value * SampleRate / 1000));
-            var count = (int)Math.Min(r.EndMs!.Value * SampleRate / 1000 - start,SampleRate * MaximumSeconds-selected.Count);
-            if (count <= 0) break;
-            selected.AddRange(pcm.AsSpan(start,count).ToArray());
-            used.Add(new(r.StartMs,start * 1000L / SampleRate + count * 1000L / SampleRate));
+            var size = (int)Math.Min((r.EndMs!.Value - r.StartMs!.Value) * SampleRate / 1000,
+                SampleRate * MaximumSeconds - total);
+            if (size <= 0) break;
+            used.Add(new(r.StartMs, r.StartMs + size * 1000L / SampleRate));
+            total += size;
         }
-        if (selected.Count < SampleRate * minimumDurationMs / 1000 || !used.Any(range => range.EndMs - range.StartMs >= minimumContinuousMs))
+        if (total < SampleRate * minimumDurationMs / 1000 || !used.Any(range => range.EndMs - range.StartMs >= minimumContinuousMs))
             throw new VoiceQualityException(FormattableString.Invariant($"清晰声音总时长至少需要 {minimumDurationMs / 1000d:0.#} 秒。"));
-        var array = selected.ToArray(); var waveform = array.Select(x => x/32768f).ToArray();
+        var array = new short[total];
+        int offset = 0;
+        foreach (var range in used)
+        {
+            int start = checked((int)(range.StartMs!.Value * SampleRate / 1000));
+            int count = checked((int)(range.EndMs!.Value * SampleRate / 1000 - start));
+            pcm.AsSpan(start, count).CopyTo(array.AsSpan(offset));
+            offset += count;
+        }
+        var waveform = new float[total];
         var clipped = 0; var crossings = 0;
         for (var i = 0; i < array.Length; i++)
         {
+            waveform[i] = array[i] / 32768f;
             if (Math.Abs((int)array[i]) >= 32760) clipped++;
             if (i > 0 && Math.Sign(array[i]) != Math.Sign(array[i-1])) crossings++;
         }
@@ -63,8 +76,11 @@ public static class VoiceQuality
             // Audio that already passed is never rescaled, so existing samples and cached vectors keep their values.
             gain = QuietSpeechGain(level.FrameRms);
             if (gain <= 1) throw new VoiceQualityException("有效有声区间不足或音量过低，请选择清晰的单人发言。");
-            array = array.Select(x => (short)Math.Clamp(Math.Round(x * gain), short.MinValue, short.MaxValue)).ToArray();
-            waveform = array.Select(x => x/32768f).ToArray();
+            for (int i = 0; i < array.Length; i++)
+            {
+                array[i] = (short)Math.Clamp(Math.Round(array[i] * gain), short.MinValue, short.MaxValue);
+                waveform[i] = array[i] / 32768f;
+            }
             level = Measure(waveform, used);
             if (level.Rms < .005 || level.LongestActiveMs < minimumContinuousMs)
                 throw new VoiceQualityException("有效有声区间不足或音量过低，请选择清晰的单人发言。");
@@ -129,7 +145,7 @@ public static class VoiceQuality
         using var reader = new BinaryReader(stream,Encoding.ASCII);
         if (stream.Length < 44 || Encoding.ASCII.GetString(reader.ReadBytes(4)) != "RIFF") throw new VoiceQualityException("需要16kHz单声道PCM16 WAV处理副本。");
         reader.ReadUInt32(); if (Encoding.ASCII.GetString(reader.ReadBytes(4)) != "WAVE") throw new VoiceQualityException("WAV文件头无效。");
-        var formatOk = false; byte[]? data = null;
+        var formatOk = false; short[]? samples = null;
         while (stream.Position + 8 <= stream.Length)
         {
             var id = Encoding.ASCII.GetString(reader.ReadBytes(4)); var length = reader.ReadUInt32(); var end = stream.Position + length;
@@ -145,18 +161,22 @@ public static class VoiceQuality
             {
                 // Bound reads even when an arbitrary file is passed instead of the normal <=240s chunk.
                 if (length > SampleRate*2*3600 || length % 2 != 0) throw new VoiceQualityException("WAV声音数据长度无效或超过一小时。");
-                data = reader.ReadBytes((int)length);
+                // The Windows runtime is little-endian. Read directly into PCM storage instead
+                // of holding both a full byte buffer and a second copy of the same waveform.
+                samples = new short[length / 2];
+                stream.ReadExactly(MemoryMarshal.AsBytes(samples.AsSpan()));
             }
             stream.Position = end + (length & 1);
         }
-        if (!formatOk || data is null) throw new VoiceQualityException("需要16kHz单声道PCM16 WAV处理副本。");
-        var samples = new short[data.Length/2]; Buffer.BlockCopy(data,0,samples,0,data.Length); return samples;
+        if (!formatOk || samples is null) throw new VoiceQualityException("需要16kHz单声道PCM16 WAV处理副本。");
+        return samples;
     }
     public static void WriteWave(string path, short[] samples)
     {
         using var writer = new BinaryWriter(File.Create(path),Encoding.ASCII);
         writer.Write(Encoding.ASCII.GetBytes("RIFF")); writer.Write(36+samples.Length*2); writer.Write(Encoding.ASCII.GetBytes("WAVEfmt "));
         writer.Write(16); writer.Write((short)1); writer.Write((short)1); writer.Write(SampleRate); writer.Write(SampleRate*2); writer.Write((short)2); writer.Write((short)16);
-        writer.Write(Encoding.ASCII.GetBytes("data")); writer.Write(samples.Length*2); foreach (var sample in samples) writer.Write(sample);
+        writer.Write(Encoding.ASCII.GetBytes("data")); writer.Write(samples.Length*2);
+        writer.Write(MemoryMarshal.AsBytes(samples.AsSpan()));
     }
 }

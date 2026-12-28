@@ -26,6 +26,23 @@ internal sealed partial class CompanionActionsCheck
         return run.checks.Count > 0 && run.checks.All(check => check.Pass);
     }
 
+    internal static async Task PrepareCaptureFollowUpAsync(MainWindow window, AppServices services,
+        string folder, Clock clock, CompanionActionsFixture.FixtureMinutesGenerator? generator)
+    {
+        Require(!services.SettingsService.HasTextApiKey && !services.Settings.AutoGenerateMinutes, "Offline fixture required.");
+        var now = DateTimeOffset.UtcNow;
+        clock.Set(now);
+        var run = new CompanionActionsCheck(window, services, folder, clock, generator);
+        var self = await services.Voice.CreatePersonAsync("录音界面验收本人");
+        var colleague = await services.Voice.CreatePersonAsync("录音界面验收同事");
+        await services.FollowUps.SaveSettingsAsync(new() { SelfPersonId = self.Id, DesktopNotificationsEnabled = false });
+        var meeting = CompanionActionsFixture.AddMeeting(services, self, colleague, 2, now.AddMinutes(-10));
+        await run.GenerateLocallyAsync([meeting]);
+        var task = (await services.FollowUps.GetCenterAsync()).Tasks.First(t => t.Direction == FollowUpDirection.Promised);
+        await services.FollowUps.AcceptTaskAsync(task.Id, FollowUpDirection.Promised, now.AddMinutes(45));
+        window.TodayWeb?.FollowUpsChanged();
+    }
+
     private async Task CheckTodayAsync()
     {
         Require(!services.SettingsService.HasTextApiKey && !services.Settings.AutoGenerateMinutes, "Offline fixture required.");
@@ -98,6 +115,13 @@ internal sealed partial class CompanionActionsCheck
             window.Navigate(AppPage.Today);
             web.RequestRefresh(immediate: true);
             await UntilAsync(async () => await web.EvalAsync("state?.day.missingService === false && state.meetings.some(m => m.id === '" + meeting + "')") == "true", "configured local state");
+            await Wait("state?.day.requiresReview && !$('#retryDay').hidden && $('#retryDay').textContent === '核对后重新整理'");
+            Record("today-changed-service-needs-review", generator?.DayCalls == 0);
+            // Return to the same offline service that created the pending digest.
+            services.Settings.TextApiBaseUrl = "https://companion-fixture.invalid/v1";
+            services.Settings.TextApiModel = "local-fixture";
+            services.SettingsService.SaveTextApiKey("local-companion-fixture-never-sent", services.Settings.TextApiBaseUrl);
+            web.RequestRefresh(immediate: true);
             var zone = MeetingTime.GetTimeZone(services.Settings.MeetingsTimeZoneId);
             await CheckRetryDayAsync(web, DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(now, zone).DateTime), now);
             await Check("today-personal-facts", "$('#pipActivityFacts').textContent === '这周答应的 2 件做完了 1 件' && $('#digits').dataset.value === '50' && $('#pipActivity img').naturalWidth > 0");
@@ -109,7 +133,7 @@ internal sealed partial class CompanionActionsCheck
             foreach (var (width, height, dpi) in new[] { (1366, 768, 96), (1536, 864, 120), (900, 620, 96) })
             {
                 await UiTourRunner.ResizeForTourAsync(window, dpi, width, height);
-                window.Activate();
+                if (window.ShowActivated) window.Activate();
                 await Task.Delay(250); // Let the native shell and page transition finish before capturing.
                 var layout = JsonSerializer.Deserialize<JsonElement>(await web.EvalAsync("""
                     (() => {

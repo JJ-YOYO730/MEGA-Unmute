@@ -9,6 +9,25 @@ public sealed class CaptureStabilityTests : IDisposable
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "MeetingAudioAgent.Capture.Tests", Guid.NewGuid().ToString("N"));
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Speaker_switches_apply_before_the_recorder_or_meeting_import_starts(bool enabled)
+    {
+        var paths = new AppPaths(Path.Combine(_root, "data"));
+        var settings = new AppSettings { OutputDirectory = Path.Combine(_root, "archive") };
+        var preferences = new CapturePreferences(paths, settings);
+        preferences.Save(new RecordingCaptureOptions
+        {
+            ArchiveRoot = settings.OutputDirectory,
+            AutoRecordMeetings = false, MeetingPageSpeakerLabelsEnabled = enabled
+        });
+        await using var app = new AppServices(paths, settings, enableCapture: true, calendarOffline: true);
+        Assert.False(app.Capture!.Current.IsInitialized);
+        Assert.Equal(enabled, app.Engine.DingTalkSpeakerLabelsEnabled);
+        Assert.Equal(enabled, app.Engine.MeetingPageSpeakerLabelsEnabled);
+    }
+
     [Fact]
     public void NewProfileEnablesMeetingAutomationAndHonorsSavedOptOuts()
     {
@@ -315,6 +334,54 @@ public sealed class CaptureStabilityTests : IDisposable
         clock.Advance(TimeSpan.FromMilliseconds(250));
         clock.Timer.Fire();
         await EventuallyAsync(() => Volatile.Read(ref scans) == 1);
+    }
+
+    [Fact]
+    public async Task AutoMonitorCoalescesDeviceChangesAndBacksOffUnneededIdlePolls()
+    {
+        var clock = new ControlledClock();
+        var endpoints = new CountingEndpoints();
+        var legacy = 0;
+        var scans = 0;
+        Action? changed = null;
+        var lease = new WatchLease();
+        var platform = new CapturePlatform(clock, endpoints,
+            _ => { Interlocked.Increment(ref scans); return new([], true); }, _ => MeetingMuteState.Unknown,
+            () => null, () => { Interlocked.Increment(ref legacy); return false; }, () => false, "")
+        { WatchDevices = signal => { changed = signal; return lease; } };
+        var options = new RecordingCaptureOptions { AutoRecordMeetings = true, ArchiveRoot = Path.Combine(_root, "audio") };
+        await using (var controller = new RecordingCaptureController(() => options, _ => { }, (_, _) => Task.CompletedTask,
+            Path.Combine(_root, "state"), false, platform))
+        {
+            await controller.InitializeAsync();
+            Assert.NotNull(changed);
+            clock.Advance(TimeSpan.FromMilliseconds(250));
+            clock.Timer.Fire();
+            await EventuallyAsync(() => clock.Timer.Period == TimeSpan.FromSeconds(1));
+            Assert.Equal(1, Volatile.Read(ref scans));
+            for (var n = 1; n <= 4; n++)
+            {
+                clock.Advance(TimeSpan.FromSeconds(1));
+                clock.Timer.Fire();
+                await EventuallyAsync(() => Volatile.Read(ref scans) == n + 1);
+            }
+            // Initialization and one initial monitor check. A recording start would
+            // still acquire the legacy reservation directly before opening devices.
+            Assert.Equal(2, Volatile.Read(ref legacy));
+            Assert.Equal(1, endpoints.Enumerations);
+            for (var n = 0; n < 8; n++) changed();
+            clock.Advance(TimeSpan.FromMilliseconds(250));
+            clock.Timer.Fire();
+            await EventuallyAsync(() => endpoints.Enumerations == 2);
+            Assert.Equal(6, Volatile.Read(ref scans));
+        }
+        Assert.True(lease.Disposed);
+    }
+
+    private sealed class WatchLease : IDisposable
+    {
+        internal bool Disposed { get; private set; }
+        public void Dispose() => Disposed = true;
     }
 
     private string CreateExecutable(string version)

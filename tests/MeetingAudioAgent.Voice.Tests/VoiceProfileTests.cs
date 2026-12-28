@@ -175,7 +175,19 @@ public class VoiceProfileTests : IDisposable
         var reused = await reopened.RegisterSampleAsync(request);
         Assert.Equal(sampleId, reused.Id);
         Assert.True(reused.FromAssignment);
-        Assert.False((await reopened.RegisterConfirmedSampleAsync(request)).Added);
+        var registration = await reopened.RegisterConfirmedSampleAsync(request);
+        Assert.False(registration.Added);
+        Assert.Equal(sampleId, Assert.Single(registration.ReusedSampleIds));
+        Assert.Equal(ranges[0], Assert.Single(registration.ReusedRanges));
+        // An unusable second range must not hide the first one's successful reuse.
+        var partial = await reopened.RegisterConfirmedSampleAsync(request with
+        {
+            PreserveExistingSamples = true, Ranges = [ranges[0], new(5000, 8500)]
+        });
+        Assert.False(partial.Added);
+        Assert.Equal(sampleId, Assert.Single(partial.ReusedSampleIds));
+        Assert.Equal(ranges[0], Assert.Single(partial.ReusedRanges));
+        Assert.Contains("超出分片范围", partial.Warning);
         Assert.Equal(chunkId, reused.ChunkId);
         Assert.Equal(sampleId, (await reopened.RegisterSampleAsync(request)).Id);
         var continued = request with { RecordingId = Guid.NewGuid(), ChunkId = Guid.NewGuid() };
@@ -190,6 +202,15 @@ public class VoiceProfileTests : IDisposable
             () => reopened.RegisterSampleAsync(request with { ExpectedSourceSha256 = "wrong" }))).Message);
         Assert.Empty(await reopened.GetSamplesAsync(otherId));
         Assert.False(await reopened.BackfillConfirmedSampleAsync(request with { WavPath = "not-needed.wav" }));
+        await reopened.ReviewSampleAsync(reused, personId, true, VoiceSampleInfo.AssignmentUndoneReason);
+        var paused = Assert.Single(await reopened.GetSamplesAsync(personId));
+        Assert.True(paused.PausedForSourceCorrection);
+        Assert.False(await reopened.BackfillConfirmedSampleAsync(request with { WavPath = "not-needed.wav" }));
+        // An intentional re-enrollment must reach the model check instead of silently reusing
+        // the withdrawn sample. Neither this test nor historical work downloads a voice model.
+        var unavailable = await Assert.ThrowsAsync<InvalidOperationException>(() => reopened.RegisterConfirmedSampleAsync(request));
+        Assert.Contains("模型", unavailable.Message);
+        Assert.True(Assert.Single(await reopened.GetSamplesAsync(personId)).IsPaused);
         await reopened.RemoveSampleAsync(sampleId);
         // The older journal can lack per-chunk provenance. Preserve removal even for that library.
         Assert.False(await reopened.BackfillConfirmedSampleAsync(request with { WavPath = "not-needed.wav" }));

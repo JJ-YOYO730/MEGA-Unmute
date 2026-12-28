@@ -478,6 +478,35 @@ public sealed partial class ConfirmedPersonAssignmentTests
         Assert.Empty(fixture.Store.GetAttempts());
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InlineCandidateActionAffectsOneTurnWithoutTraining(bool accept)
+    {
+        await using var fixture = new Fixture();
+        var person = Guid.NewGuid();
+        fixture.Voice.PersonIds.Add(person);
+        var a = fixture.AddChunk(0, fingerprinted: true);
+        var b = fixture.AddChunk(1, fingerprinted: true);
+        var first = fixture.Line(a, 0, 0, 4000);
+        var second = fixture.Line(b, 0, 0, 4500) with { RawSpeakerId = "17" };
+        fixture.Store.SaveUtterances([first, second]);
+        fixture.SeedCachedEmbedding(a, first);
+        fixture.SeedCachedEmbedding(b, second);
+        fixture.Voice.Advisory = person;
+        await fixture.Engine.RematchAsync(fixture.RecordingId);
+        Assert.Single(fixture.Store.GetUtterances(fixture.RecordingId).Select(l => l.MeetingSpeakerNumber).Distinct());
+        Assert.False(await fixture.Engine.ResolveSingleAdvisoryAsync(fixture.RecordingId, first.Id, Guid.NewGuid(), accept));
+        Assert.True(await fixture.Engine.ResolveSingleAdvisoryAsync(fixture.RecordingId, first.Id, person, accept));
+        Assert.False(await fixture.Engine.ResolveSingleAdvisoryAsync(fixture.RecordingId, first.Id, person, !accept));
+        var after = fixture.Store.GetUtterances(fixture.RecordingId).ToDictionary(l => l.Id);
+        Assert.Equal(accept ? person : (Guid?)null, after[first.Id].ManualPersonId);
+        Assert.Null(after[first.Id].AdvisoryPersonId);
+        Assert.Equal(person, after[second.Id].AdvisoryPersonId);
+        Assert.Null(after[second.Id].PersonId);
+        Assert.Empty(fixture.Voice.Enrollments);
+    }
+
     [Fact]
     public async Task DenialSurvivesCachedRematchingAndAcceptanceLearnsTheCluster()
     {

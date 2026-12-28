@@ -6,7 +6,7 @@ public sealed partial class FollowUpService
 
     internal IReadOnlyList<FollowUpTask> ReadCompanionTasks(FollowUpRepository.Session db, Guid profileId)
     {
-        var visible = Volatile.Read(ref lastVisible);
+        var visible = CurrentVisibility?.Lines;
         var projects = db.Projects();
         var removed = DeletedMeetingIds();
         return db.Tasks(profileId)

@@ -454,21 +454,175 @@ public sealed class CompanionTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
     }
 
+    [Theory]
+    [InlineData("minutes")]
+    [InlineData("unavailable")]
+    public async Task MeetingQuestionRejectsReplacedMinutesOrUnreadableEvidenceAfterSending(string change)
+    {
+        using var fixture = new Fixture();
+        var (_, followUps) = await fixture.StartAsync();
+        var line = fixture.Line("安装包校验清单由林同事完成。", fixture.Self);
+        var meeting = fixture.Meeting(At(20, 8), [line], [], "交付会议");
+        var mock = new QuestionClient
+        {
+            AfterSend = () =>
+            {
+                if (change == "minutes")
+                    fixture.Meeting(At(20, 8), [line], [], "交付会议", meetingId: meeting);
+                else
+                    fixture.BeforeSummaries = () => throw new InvalidOperationException("internal diagnostic");
+                followUps.ClearSourceCache();
+            }
+        };
+
+        var answer = await followUps.AskWithTextAsync("安装包校验清单？", mock, new("https://offline.invalid", "fixture"));
+        Assert.Empty(answer.Findings);
+        Assert.Contains("已发送，可能计费，不自动重发", answer.Answer);
+        Assert.DoesNotContain("diagnostic", answer.Answer);
+        Assert.Equal(1, mock.Requests);
+    }
+
+    private sealed class QuestionTransport(Func<CancellationToken, Task<HttpResponseMessage>> respond) : HttpMessageHandler
+    {
+        internal int Count;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Interlocked.Increment(ref Count);
+            return respond(ct);
+        }
+        internal static HttpResponseMessage Ok() => new(System.Net.HttpStatusCode.OK)
+        {
+            Content = new StringContent("""{"choices":[{"finish_reason":"stop","message":{"content":"OK"}}]}""")
+        };
+    }
+
+    [Theory]
+    [InlineData("lookup-key")]
+    [InlineData("lookup-history")]
+    [InlineData("locked")]
+    [InlineData("paused")]
+    [InlineData("uncertain")]
+    public async Task MeetingQuestionPinsAccountBeforeLookingUpEvidenceAndPreservesUncertainResults(string scenario)
+    {
+        using var fixture = new Fixture();
+        var (_, followUps) = await fixture.StartAsync();
+        var line = fixture.Line("安装包校验清单由林同事完成。", fixture.Self);
+        fixture.Meeting(At(20, 8), [line], []);
+        var settings = new AppSettings { TextApiBaseUrl = "https://offline.invalid", TextApiModel = "fixture" };
+        var credentials = new SettingsService(fixture.Paths);
+        credentials.SaveTextApiKey("synthetic-key-a", settings.TextApiBaseUrl);
+        Assert.NotNull(TextServiceHistory.SavedBinding(credentials, settings.TextApiBaseUrl, create: true));
+        var history = Path.Combine(fixture.Paths.DataRoot, "text-service-status.dpapi");
+        if (scenario == "paused") TextServiceHistory.For(credentials).Pause(
+            TextServiceHistory.SavedScope(credentials, settings.TextApiBaseUrl)!, new(DateTimeOffset.UtcNow, 402, true, ""));
+        fixture.BeforeSummaries = () =>
+        {
+            if (scenario == "lookup-key") credentials.SaveTextApiKey("synthetic-key-b", settings.TextApiBaseUrl);
+            if (scenario == "lookup-history") File.WriteAllBytes(history, [1, 2, 3]);
+        };
+        using var locked = scenario == "locked" ? File.Open(history, FileMode.Open, FileAccess.ReadWrite, FileShare.None) : null;
+        var handler = new QuestionTransport(_ => throw new HttpRequestException("simulated loss"));
+        using var http = new HttpClient(handler);
+        using var client = new TextCompletionClient(settings, credentials, http);
+        var query = followUps.AskWithTextAsync("安装包校验清单？", client, TextApiConfiguration.From(settings));
+        if (scenario == "uncertain")
+        {
+            var error = await Assert.ThrowsAsync<GenerationFailureException>(() => query);
+            Assert.True(error.Uncertain);
+            Assert.False(error.BlockedBeforeSend);
+            Assert.Equal(1, handler.Count);
+            return;
+        }
+        Assert.Equal(line.Text, Assert.Single((await query).Findings).Text);
+        Assert.Equal(0, handler.Count);
+        if (scenario == "lookup-history") Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(history));
+    }
+
+    [Theory]
+    [InlineData("source")]
+    [InlineData("credential")]
+    public async Task MeetingQuestionRechecksVisibilityAndAccountAfterTheLimiterReleases(string change)
+    {
+        using var fixture = new Fixture();
+        var (_, followUps) = await fixture.StartAsync();
+        var line = fixture.Line("安装包校验清单由林同事完成。", fixture.Self);
+        fixture.Meeting(At(20, 8), [line], []);
+        var settings = new AppSettings
+            { TextApiBaseUrl = "https://offline.invalid", TextApiModel = "fixture", TextConcurrency = 1 };
+        var credentials = new SettingsService(fixture.Paths);
+        credentials.SaveTextApiKey("synthetic-key-a", settings.TextApiBaseUrl);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new QuestionTransport(async ct =>
+        {
+            started.TrySetResult();
+            await release.Task.WaitAsync(ct);
+            return QuestionTransport.Ok();
+        });
+        using var http = new HttpClient(handler);
+        using var client = new TextCompletionClient(settings, credentials, http);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var config = TextApiConfiguration.From(settings);
+        var first = client.CompleteAsync(config, "", "", deadline.Token);
+        await started.Task.WaitAsync(deadline.Token);
+        var query = followUps.AskWithTextAsync("安装包校验清单？", client, config, deadline.Token);
+        try
+        {
+            while (client.StartWorkload().CapacityWaits == 0) await Task.Delay(10, deadline.Token);
+            if (change == "source") followUps.ClearSourceCache();
+            else credentials.SaveTextApiKey("synthetic-key-b", settings.TextApiBaseUrl);
+        }
+        finally { release.TrySetResult(); }
+        Assert.Equal("OK", await first);
+        var answer = await query;
+        if (change == "source") Assert.Empty(answer.Findings);
+        else Assert.Equal(line.Text, Assert.Single(answer.Findings).Text);
+        Assert.Equal(1, handler.Count);
+    }
+
+    [Fact]
+    public async Task MeetingQuestionRechecksEvidenceBeforeRetryingAnUnbilledThrottle()
+    {
+        using var fixture = new Fixture();
+        var (_, followUps) = await fixture.StartAsync();
+        fixture.Meeting(At(20, 8), [fixture.Line("安装包校验清单由林同事完成。", fixture.Self)], []);
+        var settings = new AppSettings { TextApiBaseUrl = "https://offline.invalid", TextApiModel = "fixture" };
+        var credentials = new SettingsService(fixture.Paths);
+        credentials.SaveTextApiKey("synthetic-key-a", settings.TextApiBaseUrl);
+        var handler = new QuestionTransport(_ =>
+        {
+            followUps.ClearSourceCache();
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.TooManyRequests)
+                { Content = new StringContent("""{"error":{"message":"requests per minute"}}""") });
+        });
+        using var http = new HttpClient(handler);
+        using var client = new TextCompletionClient(settings, credentials, http);
+        var answer = await followUps.AskWithTextAsync("安装包校验清单？", client,
+            TextApiConfiguration.From(settings) with { RateLimitRetries = 1 });
+        Assert.Empty(answer.Findings);
+        Assert.Equal(1, handler.Count);
+    }
+
     private sealed class QuestionClient : ITextCompletionClient
     {
         public TaskCompletionSource CancellationStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TextUsagePurpose Purpose { get; private set; }
         public bool Cancel { get; set; }
+        public Action? AfterSend { get; init; }
+        public int Requests { get; private set; }
         public string Response { get; set; } = """{"findings":[{"text":"林同事负责","sources":[1]}]}""";
         public async Task<string> CompleteAsync(TextApiConfiguration configuration, string systemPrompt, string userPrompt,
             TextUsagePurpose purpose, TextUsageContext? context, CancellationToken ct)
         {
             Purpose = purpose;
+            if (context?.BeforeSend is { } beforeSend) await beforeSend(ct);
+            Requests++;
             if (Cancel)
             {
                 CancellationStarted.TrySetResult();
                 await Task.Delay(Timeout.InfiniteTimeSpan, ct);
             }
+            AfterSend?.Invoke();
             return Response;
         }
         public Task<string> CompleteAsync(TextApiConfiguration configuration, string systemPrompt, string userPrompt,
@@ -516,9 +670,12 @@ public sealed class CompanionTests
             return (new CompanionService(Paths, Summaries, followUps, reviewOnly, Clock), followUps);
         }
 
+        internal Action? BeforeSummaries;
+
         private Task<IReadOnlyList<MeetingSummary>> Summaries(CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
+            BeforeSummaries?.Invoke();
             return Task.FromResult<IReadOnlyList<MeetingSummary>>(meetings.Values.Select(detail => detail.Meeting).ToArray());
         }
 

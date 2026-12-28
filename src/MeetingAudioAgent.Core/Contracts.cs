@@ -9,13 +9,14 @@ public sealed record PersonProfile(Guid Id, string Name, int SampleCount, string
 }
 public sealed record VoiceSampleInfo(Guid Id, Guid PersonId, Guid RecordingId, string AudioPath, IReadOnlyList<TimeRange> Ranges, string ModelVersion, string PreprocessingVersion, DateTimeOffset CreatedAt)
 {
+    public const string AssignmentUndoneReason = "本次人工归属已撤销";
     public const string SourceCorrectionReason = "来源归属已人工修正";
     public const string SourceCorrectionPending = "正在按人工纠正范围重建：";
     public const string MeetingCandidateReason = "候选样本，等待另一场会议验证";
     public bool IsMeetingCandidate => FromAutomaticMeetingPage && IsPaused && ReviewReason == MeetingCandidateReason;
     public MeetingLearningProof? LearningProof { get; init; }
     public const string MeetingPageRevokedReason = "本场会议页面标注已撤销";
-    public bool PausedForSourceCorrection => IsPaused && (ReviewReason == SourceCorrectionReason ||
+    public bool PausedForSourceCorrection => IsPaused && (ReviewReason is SourceCorrectionReason or AssignmentUndoneReason ||
         ReviewReason.StartsWith(SourceCorrectionPending, StringComparison.Ordinal) ||
         FromAutomaticMeetingPage && ReviewReason == MeetingPageRevokedReason);
     public IReadOnlyList<VoiceSampleComponent> Components { get; init; } = [];
@@ -61,6 +62,9 @@ public sealed record VoiceSampleComponent(Guid UtteranceId, Guid SourceRecording
 public sealed record VoiceRegistration(VoiceSampleInfo Sample, bool Added)
 {
     public IReadOnlyList<Guid> ReusedSampleIds { get; init; } = [];
+    // Source-local intervals already covered by active samples, including continued recordings.
+    public IReadOnlyList<TimeRange> ReusedRanges { get; init; } = [];
+    public string? Warning { get; init; }
 }
 public sealed record VoiceEnrollmentRequest(Guid PersonId, Guid RecordingId, Guid ChunkId, string WavPath, IReadOnlyList<TimeRange> Ranges, bool UserConfirmed)
 {
@@ -68,10 +72,17 @@ public sealed record VoiceEnrollmentRequest(Guid PersonId, Guid RecordingId, Gui
     public IReadOnlyList<VoiceSampleComponent> Components { get; init; } = [];
     public string? ExpectedSourceSha256 { get; init; }
     public Guid? ReplacingPausedSampleId { get; init; }
+    // A reversible transcript review may reuse active samples, but must not convert
+    // an automatic sample into a permanent human confirmation.
+    public bool PreserveExistingSamples { get; init; }
 }
 public sealed record PersonAssignmentResult(int AssignedCount, int SampleCount, string? VoiceWarning)
 {
     public int ReusedCount { get; init; }
+    /// <summary>Requested utterances not represented by a newly active or reused sample.</summary>
+    public int SkippedLearningCount { get; init; }
+    /// <summary>Valid for the most recent transcript review on this running engine only.</summary>
+    public Guid? UndoToken { get; init; }
 }
 
 public sealed record VoiceScopeEmbedding(string SpeakerScopeKey, Guid ChunkId, float[]? Embedding)

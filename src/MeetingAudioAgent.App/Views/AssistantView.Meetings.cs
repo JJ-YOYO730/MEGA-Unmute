@@ -235,6 +235,26 @@ public partial class AssistantView
     }
 
     private async void Ask_Click(object sender, RoutedEventArgs e) => await SearchAsync();
+    private async void SearchChanges_Click(object sender, RoutedEventArgs e)
+    {
+        const string suffix = "结论变化";
+        if (!Question.Text.TrimEnd().EndsWith(suffix, StringComparison.Ordinal))
+        {
+            if (Question.Text.Trim().Length + suffix.Length > Question.MaxLength)
+            {
+                UiFeedback.Show(AnswerSummary, "请缩短议题后再查看结论变化。");
+                return;
+            }
+            Question.Text = Question.Text.Trim() + suffix;
+        }
+        await SearchAsync();
+    }
+
+    private async void SearchPromises_Click(object sender, RoutedEventArgs e)
+    {
+        Question.Text = "近30天我的未完成待办";
+        await SearchAsync();
+    }
 
     private async void Question_KeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {

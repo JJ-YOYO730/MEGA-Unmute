@@ -19,6 +19,17 @@ public partial class RecordingDetailView
     {
         UpdateEchoRecheck(document);
         var recording = document.Recording;
+        if (document.SpeakerReview is { } report)
+        {
+            SpeakerReviewPane.Visibility = Visibility.Visible;
+            if (_speechOptionsRecording != recording.Id) SpeakerReviewPane.IsExpanded = false;
+            var counts = document.Utterances.CountBy(report.Kind).Select(x => $"{SpeakerGroupName(x.Key)} {x.Value} 句");
+            SpeakerReviewNote.Text = string.Join(" · ", counts) + "\n" + report.Evidence + " " + report.Detail;
+        }
+        else SpeakerReviewPane.Visibility = Visibility.Collapsed;
+        RevokePageSpeakerLabelsButton.ToolTip = recording.SegmentCount > 0
+            ? "只撤销合并录音的页面姓名候选，原分段的标注和声纹样本均保留。"
+            : "撤销本场根据会议页面自动填写的姓名，暂停使用本场自动学习且未复核的声音样本。";
         var known = recording.ChannelLayout == CaptureChannelLayout.LeftMicrophoneRightComputer;
         var filter = _vm.Recordings.FirstOrDefault(row => row.Id == recording.Id)?.Filter;
         var editable = !_vm.IsReviewOnly && (recording.CanConfigureMicrophoneFilter || recording.CanToggleMicrophoneFilter)

@@ -28,6 +28,7 @@ internal sealed class FollowUpsWebPage : IDisposable
     private bool _pushing;
     private FollowUpCenter? _center;
     private bool _fullPending = true;
+    private DateOnly? _lastAnalysisDate;
 
     public event EventHandler? Unavailable;
 
@@ -40,7 +41,7 @@ internal sealed class FollowUpsWebPage : IDisposable
         _debounce = new DispatcherTimer(DispatcherPriority.Background, host.Dispatcher) { Interval = TimeSpan.FromMilliseconds(400) };
         _debounce.Tick += async (_, _) => { _debounce.Stop(); await PushAsync(); };
         _minute = new DispatcherTimer(DispatcherPriority.Background, host.Dispatcher) { Interval = TimeSpan.FromMinutes(1) };
-        _minute.Tick += (_, _) => RequestRefresh(full: true);
+        _minute.Tick += (_, _) => RequestRefresh(full: _center is null || _lastAnalysisDate != LocalDay(_center));
         host.IsVisibleChanged += (_, _) =>
         {
             if (host.IsVisible) { _minute.Start(); RequestRefresh(immediate: true, full: true); }
@@ -70,6 +71,9 @@ internal sealed class FollowUpsWebPage : IDisposable
         else if (!_debounce.IsEnabled) _debounce.Start();
     }
 
+    private DateOnly LocalDay(FollowUpCenter center) =>
+        DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(Now, Zone(center)).DateTime);
+
     private async Task PushAsync()
     {
         if (_pushing) { _debounce.Start(); return; }
@@ -78,17 +82,20 @@ internal sealed class FollowUpsWebPage : IDisposable
         {
             var full = _fullPending;
             _fullPending = false;
-            // Show stored follow-ups at once; a full re-analysis follows and replaces them.
-            var center = await Task.Run(() => _services.FollowUps.ReadStoredCenterAsync());
-            _center = center;
-            _surface.Push("followups", Build(center));
+            // A cache miss in ReadStoredCenterAsync already performs the full analysis.
+            // Refresh the displayed deadlines each minute, and re-analyse on change or day rollover.
+            if (!full || _services.FollowUps.HasStoredCenterSnapshot)
+            {
+                _center = await Task.Run(() => _services.FollowUps.ReadStoredCenterAsync());
+                _surface.Push("followups", Build(_center));
+            }
             if (full)
             {
                 var watch = System.Diagnostics.Stopwatch.StartNew();
-                center = await Task.Run(() => _services.FollowUps.GetCenterAsync());
+                _center = await _services.FollowUps.GetCenterAsync();
+                _lastAnalysisDate = LocalDay(_center);
                 _surface.Log($"followups full refresh {watch.ElapsedMilliseconds} ms");
-                _center = center;
-                _surface.Push("followups", Build(center));
+                _surface.Push("followups", Build(_center));
             }
         }
         catch (Exception error) when (error is not OutOfMemoryException)

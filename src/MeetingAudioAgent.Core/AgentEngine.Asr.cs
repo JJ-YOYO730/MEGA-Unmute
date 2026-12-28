@@ -58,6 +58,10 @@ public sealed partial class AgentEngine
                         && store.GetRecordingExclusion(next.Id) is null)
                         preparation = Task.Run(() => PrepareRecordingAsync(queued));
                     wait = StageReadyRequests(recordings);
+                    // Enqueue, unpause and state changes wake the pump. Retain a low-frequency
+                    // fallback for out-of-process writers without delaying scheduled retries.
+                    if (recordings.Count == 0 && active.Count == 0 && preparation is null)
+                        wait = TimeSpan.FromSeconds(10);
                 }
                 asrInFlight = active.Count != 0 || preparation is not null;
                 // Uncertain results and delayed retries do not require in-flight polling.
@@ -298,14 +302,10 @@ public sealed partial class AgentEngine
 
     private async Task RecoverAsrRequestsAsync(CancellationToken ct)
     {
-        var latestAttempts = store.GetAttempts().GroupBy(attempt => attempt.ChunkId)
-            .Select(group => group.MaxBy(attempt => attempt.Number)!);
         var completedBadRequests = new HashSet<Guid>();
-        foreach (var attempt in latestAttempts)
+        foreach (var (chunk, attempt) in store.GetRecoveryAttempts(ct))
         {
             ct.ThrowIfCancellationRequested();
-            var chunk = store.GetChunk(attempt.ChunkId);
-            if (store.GetRecordingExclusion(chunk.RecordingId) is not null) continue;
             if (chunk.State == ChunkState.Completed)
             {
                 if (attempt is { State: AttemptState.Completed, HttpStatus: 400 })
@@ -333,7 +333,8 @@ public sealed partial class AgentEngine
         }
         // The response checkpoint and its chunk state are atomic. A process may exit
         // before the subsequent meeting status refresh, even after the final chunk.
-        foreach (var recording in store.GetLibraryRecordings())
+        foreach (var recording in store.GetRecoveryRecordings(RecordingState.Transcribing, RecordingState.Matching,
+                     RecordingState.Uncertain, RecordingState.Partial, RecordingState.Failed))
         {
             ct.ThrowIfCancellationRequested();
             var finishBadRequest = completedBadRequests.Contains(recording.Id) &&

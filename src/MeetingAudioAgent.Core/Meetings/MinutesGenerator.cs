@@ -7,11 +7,12 @@ using MeetingAudioAgent.Core.TextProcessing;
 
 namespace MeetingAudioAgent.Core.Meetings;
 
-/// <summary>Whole-meeting extraction with one bounded classification retry, verified evidence and local rendering.</summary>
-public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGenerator
+/// <summary>Evidence-checked meetings, with optional bounded extraction for over-capacity transcripts.</summary>
+public sealed partial class MinutesGenerator(ITextCompletionClient client) : IMinutesGenerator
 {
     internal bool UsesSavedTextService => client is TextCompletionClient;
-    public MinutesGenerator(ITextCompletionClient client, AppSettings? settings) : this(client) { }
+    private readonly AppSettings? liveSettings;
+    public MinutesGenerator(ITextCompletionClient client, AppSettings? settings) : this(client) => liveSettings = settings;
 
     internal const string PriorSpeakerCodeTemplateVersion = ApprovedMinutesTemplate.Version + "/fact-evidence-refs-v4";
     internal const string SegmentedFactsTemplateVersion = ApprovedMinutesTemplate.Version + "/segmented-facts-v5";
@@ -81,15 +82,24 @@ public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGen
             return ApprovedMinutesTemplate.Rebuild(local.ToJsonString(Options), source, new MeetingAuxiliary("", explanation, [], []));
         }
         EnsureConfiguration(configuration);
-        var input = WholeMeetingInput(numbered, speakers).ToJsonString(Options);
-        var requiredCharacters = (long)FactSystem.Length + input.Length + 128;
-        if (requiredCharacters > configuration.InputCharacterLimit)
-            throw new GenerationFailureException($"整场转写和提示词需要 {requiredCharacters:N0} 字符，当前文本模型输入容量为 {configuration.InputCharacterLimit:N0} 字符。请提高输入容量后重试。");
+        ct.ThrowIfCancellationRequested();
+        configuration = MeetingGlossary.Effective(configuration, numberedLines);
+        if (configuration.MinutesGlossaryError is { } problem) throw new GenerationFailureException(problem);
+        if (client is TextCompletionClient transport) configuration = transport.BindForGeneration(configuration);
+        var whole = WholeMeetingInput(numbered, speakers);
+        MeetingGlossary.AddTo(whole, configuration.MinutesGlossary, numberedLines);
+        var system = FactSystem + (whole.ContainsKey("glossary") ? GlossaryGuidance : "");
+        var input = whole.ToJsonString(Options);
+        var requiredCharacters = (long)system.Length + input.Length + 128;
+        if (requiredCharacters > configuration.InputCharacterLimit && !configuration.EnableLongMeetingSplit)
+            throw new GenerationFailureException($"整场转写和提示词需要 {requiredCharacters:N0} 字符，当前文本模型输入容量为 {configuration.InputCharacterLimit:N0} 字符。请提高输入容量或在设置中允许分段整理后重试。分段可能额外计费。");
         var lines = numberedLines.Where(line => line.RecognitionWarning is null && MinutesProofQuote.HasWords(line.Text))
             .ToDictionary(line => line.Id, line => line.Text, StringComparer.Ordinal);
         var names = source.PersonRoster is { Count: > 0 } roster ? new MeetingPersonNames(roster) : null;
-        var facts = await ExtractFactsAsync(input, configuration, checkpoint, progress,
-            raw => ParseFacts(raw, numbered, lines, names), ct);
+        var facts = requiredCharacters <= configuration.InputCharacterLimit
+            ? await ExtractFactsAsync(system, input, configuration, checkpoint, progress,
+                raw => ParseFacts(raw, numbered, lines, names), numberedLines, ct)
+            : await GenerateLongMeetingAsync(numbered, speakers, lines, names, configuration, checkpoint, progress, ct);
 
         ct.ThrowIfCancellationRequested();
         var originalIds = numberedLines.Select((line, index) => (line.Id, OriginalId: source.Lines[index].Id))
@@ -102,19 +112,19 @@ public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGen
         return new MinutesSpeakerNames(source, confirmedOnly: true).Apply(artifact);
     }
 
-    private async Task<JsonObject> ExtractFactsAsync(string input, TextApiConfiguration configuration,
-        IGenerationCheckpoint checkpoint, IProgress<string>? progress, Func<string, JsonObject> parse, CancellationToken ct)
+    private async Task<JsonObject> ExtractFactsAsync(string system, string input, TextApiConfiguration configuration,
+        IGenerationCheckpoint checkpoint, IProgress<string>? progress, Func<string, JsonObject> parse,
+        IReadOnlyList<MeetingLine> sourceLines, CancellationToken ct)
     {
         // Keep the first receipt. Reopening after a crash replays it and follows the same
         // retry key, so a saved retry is reused and an uncertain one is never sent again.
         var step = "extract-0001";
-        var system = FactSystem;
         progress?.Report(WholeMeetingStage);
         while (true)
         {
             try
             {
-                return await RequestAsync(step, TextUsagePurpose.MeetingWhole, system, input, configuration, checkpoint, parse, ct);
+                return await RequestAsync(step, TextUsagePurpose.MeetingWhole, system, input, configuration, checkpoint, parse, ct, sourceLines);
             }
             catch (GenerationFailureException ex) when (ex.InvalidResponse && !ex.Uncertain
                 && ex.InnerException is TaskClassificationException && step != TaskRetryStep)
@@ -122,7 +132,7 @@ public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGen
                 ct.ThrowIfCancellationRequested();
                 step = TaskRetryStep;
                 const string reminder = "\n上次任务分类有误。请按原话重新核对全部任务。只用 assigned/team 或 requested/unassigned，后者执行人必须为空。保留每一项交付及其证据。";
-                if (FitsRequest(FactSystem + reminder, input, configuration)) system += reminder;
+                if (FitsRequest(system + reminder, input, configuration)) system += reminder;
                 progress?.Report(TaskRetryStage);
             }
             catch (GenerationFailureException ex) when (ex.InvalidResponse && !ex.Uncertain)
@@ -198,6 +208,7 @@ public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGen
         meetings = meetings.Select(PrepareDayMeeting).OfType<DayMeetingInput>().ToArray();
         if (meetings.Count == 0) return new DayDigest([]);
         EnsureConfiguration(configuration);
+        if (client is TextCompletionClient transport) configuration = transport.BindForGeneration(configuration);
         progress?.Report("整理今天的重点");
         var inputs = meetings.Select(DayMeetingNode).ToList();
         // Keep the day request bounded without silently dropping later meetings.
@@ -253,14 +264,45 @@ public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGen
     }
 
     private async Task<T> RequestAsync<T>(string key, TextUsagePurpose purpose, string system, string user, TextApiConfiguration configuration,
-        IGenerationCheckpoint checkpoint, Func<string, T> parse, CancellationToken ct)
+        IGenerationCheckpoint checkpoint, Func<string, T> parse, CancellationToken ct, IReadOnlyList<MeetingLine>? sourceLines = null)
     {
         ct.ThrowIfCancellationRequested();
         if (!FitsRequest(system, user, configuration)) throw new GenerationFailureException("当前模型输入容量无法容纳完整提示词和材料；请提高输入容量，系统不会截断材料。", stepKey: key);
         var fingerprint = RequestFingerprint(system, user, configuration);
         string response;
         var usage = checkpoint.UsageContext is { } context ? context with { StepKey = key } : null;
-        try { response = await checkpoint.GetOrRequestAsync(key, fingerprint, token => client.CompleteAsync(configuration, system, user, purpose, usage, token), ct); }
+        Task<string> SendAsync(CancellationToken token)
+        {
+            if (liveSettings is not null && purpose is TextUsagePurpose.MeetingExtract or TextUsagePurpose.MeetingMerge or TextUsagePurpose.MeetingWhole)
+            {
+                // A queue may outlive its opt-in. Re-check after the limiter as well as before
+                // dispatch. Replaying a saved receipt makes no request and needs no new grant.
+                void CheckPreferences()
+                {
+                    if (purpose != TextUsagePurpose.MeetingWhole && !liveSettings.EnableLongMeetingSplit)
+                        throw new GenerationFailureException("已关闭分段整理，后续请求已停止。已保存前面成功的步骤。");
+                    if (string.IsNullOrWhiteSpace(configuration.MinutesGlossary)) return;
+                    // A newly added project can make an existing hint ambiguous, even when
+                    // its original entry has not changed. Use the entire frozen transcript.
+                    var authorized = sourceLines is null ? null
+                        : MeetingGlossary.ForMeeting(liveSettings.MinutesGlossary, sourceLines, out _);
+                    if (!MeetingGlossary.Permitted(authorized, configuration.MinutesGlossary))
+                        throw new GenerationFailureException("纪要术语已修改，未发送旧术语。请核对设置后重新整理。");
+                }
+                CheckPreferences();
+                if (usage is not null)
+                {
+                    var previous = usage.BeforeSend;
+                    usage = usage with { BeforeSend = async cancellation =>
+                    {
+                        if (previous is not null) await previous(cancellation);
+                        CheckPreferences();
+                    }};
+                }
+            }
+            return client.CompleteAsync(configuration, system, user, purpose, usage, token);
+        }
+        try { response = await checkpoint.GetOrRequestAsync(key, fingerprint, SendAsync, ct); }
         catch (GenerationFailureException ex) when (ex.StepKey is null) { throw new GenerationFailureException(ex.Message, ex.Uncertain, key, ex.InvalidResponse, ex); }
         catch (GenerationFailureException) { throw; }
         catch (ObsoleteMeetingSourceException) { throw; }
@@ -272,10 +314,18 @@ public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGen
         { throw new GenerationFailureException("模型结果未通过结构或证据校验：" + ex.Message, stepKey: key, invalidResponse: true, inner: ex); }
     }
 
-    private string RequestFingerprint(string system, string user, TextApiConfiguration configuration) =>
-        Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(TemplateVersion + "\0" + JsonSerializer.Serialize(configuration, Options) + "\0" + system + "\0" + user)));
+    private string RequestFingerprint(string system, string user, TextApiConfiguration configuration)
+    {
+        // The split flag is permission, not input. The actual mode, segment and scoped
+        // glossary are already in the payload. A different credential must not reuse receipts.
+        var binding = configuration.CredentialBinding is { } id ? id.ToString("N") + "\0" : "";
+        var normalized = configuration with { EnableLongMeetingSplit = false, MinutesGlossary = null };
+        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(TemplateVersion + "\0" + binding
+            + JsonSerializer.Serialize(normalized, Options) + "\0" + system + "\0" + user)));
+    }
 
-    private static JsonObject ParseFacts(string raw, MeetingTranscript source, Dictionary<string, string> lines, MeetingPersonNames? names)
+    private static JsonObject ParseFacts(string raw, MeetingTranscript source, Dictionary<string, string> lines, MeetingPersonNames? names,
+        bool strictReferences = false)
     {
         var fact = ApprovedMinutesTemplate.ReadJsonObject(raw, generated: true);
         if (fact["facts"] is JsonObject wrapped && !fact.ContainsKey("items")) fact = wrapped;
@@ -319,6 +369,7 @@ public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGen
             for (var index = refs.Count - 1; index >= 0; index--)
             {
                 if (ReadString(refs[index]) is { } reference && lines.ContainsKey(reference)) continue;
+                if (strictReferences) throw new FormatException("长会议题引用的原句超出本次输入。");
                 refs.RemoveAt(index);
                 affectedTopics.Add(id);
                 discardedEvidence = true;
@@ -357,6 +408,7 @@ public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGen
                     if (ApprovedMinutesTemplate.S(due, "strength") is not ("firm" or "target" or "unspecified")) throw new FormatException("期限确定程度错误。");
                 }
                 var grounded = TryGroundEvidence(item, lines);
+                if (strictReferences && !grounded) throw new FormatException("长会事项或任务缺少本次输入内可核实的逐字原句。");
                 if (MinutesIdentityText.IsOwnerOnly(Text(item, body)) && (!grounded || !proof.HasExplicitOwnerQuestion(item)))
                 {
                     removedIdentity = true;
@@ -371,9 +423,29 @@ public sealed class MinutesGenerator(ITextCompletionClient client) : IMinutesGen
                     rejectedFacts = true;
                     continue;
                 }
-                if (name == "tasks") proof.NormalizeTask(item);
-                else if (proof.PreserveScopedStatement(item, lines)) scopeGuarded = true;
-                else proof.AttributeDiscussion(item);
+                if (name == "tasks")
+                {
+                    if (proof.ClosedTaskStatement(item) is { } status)
+                    {
+                        items.Add(new JsonObject
+                        {
+                            ["id"] = NextFactId(items, "I"), ["topic_id"] = Text(item, "topic_id"),
+                            ["kind"] = "report", ["text"] = $"关于“{Text(item, "action")}”，后续原话是“{status}”",
+                            ["evidence"] = item["evidence"]!.DeepClone()
+                        });
+                        tasks.Remove(item);
+                    }
+                    else if (!proof.NormalizeTask(item)) continue;
+                }
+                else if (!proof.RestoreDiscussionStatus(item))
+                {
+                    if (proof.PreserveScopedStatement(item, lines)) scopeGuarded = true;
+                    else proof.AttributeDiscussion(item);
+                    continue;
+                }
+                // Do not reintroduce a contradicted decision or obsolete assignment via a heading.
+                affectedTopics.Add(Text(item, "topic_id"));
+                discardedEvidence = true;
             }
         if (legacyNotes is not null)
         {

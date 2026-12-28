@@ -16,7 +16,10 @@ public sealed record ApiUsageReport(ApiUsageSummary Speech, IReadOnlyDictionary<
 public enum ApiRequestOutcome { Response, Rejected, Uncertain, InProgress }
 public sealed record ApiUsageRequest(DateTimeOffset StartedUtc, TimeSpan? Elapsed, TextUsagePurpose? Purpose, string Target,
     string? Model, string? Step, Guid? JobId, int? HttpStatus, ApiRequestOutcome Outcome,
-    long? InputTokens, long? OutputTokens, long? TotalTokens, long? CachedTokens, long? ReasoningTokens);
+    long? InputTokens, long? OutputTokens, long? TotalTokens, long? CachedTokens, long? ReasoningTokens)
+{
+    public Guid? RecordingId { get; init; }
+}
 
 /// <summary>Keeps token accounting and local request context without saving provider credentials or message content.</summary>
 public sealed class ApiUsageStore(AppPaths paths)
@@ -102,13 +105,19 @@ public sealed class ApiUsageStore(AppPaths paths)
             foreach (var attempt in new SqliteRepository(paths).GetAttempts())
             {
                 var tokens = ReadTokens(attempt.UsageJson, textResponse: false);
-                if (attempt.HttpStatus is not (>= 200 and < 300) && !tokens.HasData) continue;
-                speech = new(
-                    Add(speech.InputTokens, tokens.Input), Add(speech.OutputTokens, tokens.Output), Add(speech.TotalTokens, tokens.Total),
-                    speech.Responses + 1, speech.ReportedResponses + (tokens.HasData ? 1 : 0));
+                speech = CountSpeech(speech, attempt.HttpStatus, tokens);
             }
         }
+        return ReadReport(speech);
+    }
 
+    private static ApiUsageSummary CountSpeech(ApiUsageSummary speech, int? status, TokenCounts tokens) =>
+        status is not (>= 200 and < 300) && !tokens.HasData ? speech : new(
+            Add(speech.InputTokens, tokens.Input), Add(speech.OutputTokens, tokens.Output), Add(speech.TotalTokens, tokens.Total),
+            speech.Responses + 1, speech.ReportedResponses + (tokens.HasData ? 1 : 0));
+
+    private ApiUsageReport ReadReport(ApiUsageSummary speech)
+    {
         var textUsage = new Dictionary<TextUsagePurpose, ApiUsageSummary>();
         var documentedTextResponses = 0;
         lock (gate)
@@ -139,8 +148,18 @@ public sealed class ApiUsageStore(AppPaths paths)
         }
     }
 
-    public IReadOnlyList<ApiUsageRequest> GetRequestHistory()
+    // The usage window needs both views. Decode speech payloads once and keep both views on the same request set.
+    public (ApiUsageReport Summary, IReadOnlyList<ApiUsageRequest> History) GetSnapshot()
     {
+        var requests = ReadHistory(includeReport: true, out var summary);
+        return (summary!, requests);
+    }
+
+    public IReadOnlyList<ApiUsageRequest> GetRequestHistory() => ReadHistory(includeReport: false, out _);
+
+    private IReadOnlyList<ApiUsageRequest> ReadHistory(bool includeReport, out ApiUsageReport? summary)
+    {
+        var speech = new ApiUsageSummary(null, null, null, 0, 0);
         var result = new List<ApiUsageRequest>();
         var recordings = new Dictionary<Guid, Recording>();
         if (File.Exists(paths.DatabasePath))
@@ -153,8 +172,10 @@ public sealed class ApiUsageStore(AppPaths paths)
             while (reader.Read())
             {
                 var attempt = JsonSerializer.Deserialize<Attempt>(reader.GetString(0))!;
-                var recording = recordings.GetValueOrDefault(Guid.Parse(reader.GetString(1)));
+                var recordingId = Guid.Parse(reader.GetString(1));
+                var recording = recordings.GetValueOrDefault(recordingId);
                 var tokens = ReadTokens(attempt.UsageJson, textResponse: false);
+                if (includeReport) speech = CountSpeech(speech, attempt.HttpStatus, tokens);
                 var outcome = attempt.State switch
                 {
                     AttemptState.ResponseSaved or AttemptState.Completed => ApiRequestOutcome.Response,
@@ -165,7 +186,7 @@ public sealed class ApiUsageStore(AppPaths paths)
                 var elapsed = attempt.EndedAt is { } end && end >= attempt.StartedAt ? end - attempt.StartedAt : (TimeSpan?)null;
                 result.Add(new(attempt.StartedAt, elapsed, null, recording?.Name ?? "录音", ConfiguredAsrModel(recording),
                     $"第 {reader.GetInt32(2) + 1} 片 · 第 {attempt.Number} 次", null, attempt.HttpStatus, outcome,
-                    tokens.Input, tokens.Output, tokens.Total, tokens.Cached, tokens.Reasoning));
+                    tokens.Input, tokens.Output, tokens.Total, tokens.Cached, tokens.Reasoning) { RecordingId = recordingId });
             }
         }
 
@@ -189,15 +210,23 @@ public sealed class ApiUsageStore(AppPaths paths)
                         long? Number(int column) => reader.IsDBNull(column) ? null : reader.GetInt64(column);
                         var purpose = (TextUsagePurpose)reader.GetInt32(2);
                         var target = String(3);
-                        if (Guid.TryParse(target, out var id)) target = recordings.GetValueOrDefault(id)?.Name;
+                        Guid? recordingId = null;
+                        if (Guid.TryParse(target, out var id))
+                        {
+                            target = recordings.GetValueOrDefault(id)?.Name;
+                            if (id != Guid.Empty && purpose is (TextUsagePurpose.MeetingWhole or TextUsagePurpose.MeetingExtract
+                                or TextUsagePurpose.MeetingMerge or TextUsagePurpose.MeetingBody))
+                                recordingId = id;
+                        }
                         if (purpose == TextUsagePurpose.DayDigest && target is not null) target = target[(target.LastIndexOf('|') + 1)..];
                         result.Add(new(reader.GetDateTimeOffset(0), TimeSpan.FromMilliseconds(reader.GetInt64(1)), purpose, target ?? "—",
                             String(4), String(5), Guid.TryParse(String(6), out var job) ? job : null,
                             reader.IsDBNull(7) ? null : reader.GetInt32(7), (ApiRequestOutcome)reader.GetInt32(8),
-                            Number(9), Number(10), Number(11), Number(12), Number(13)));
+                            Number(9), Number(10), Number(11), Number(12), Number(13)) { RecordingId = recordingId });
                     }
                 }
             }
+            summary = includeReport ? ReadReport(speech) : null;
         }
         return result.OrderByDescending(request => request.StartedUtc).ToArray();
     }
@@ -239,7 +268,17 @@ public sealed class ApiUsageStore(AppPaths paths)
         {
             using var document = JsonDocument.Parse(json);
             var value = document.RootElement;
-            if (textResponse && (value.ValueKind != JsonValueKind.Object || !value.TryGetProperty("usage", out value))) return default;
+            if (value.ValueKind != JsonValueKind.Object) return default;
+            if (!textResponse) return Counts(value);
+            if (value.TryGetProperty("usage", out var direct) && Counts(direct) is { HasData: true } reported)
+                return reported;
+            return value.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object &&
+                error.TryGetProperty("usage", out var rejected) ? Counts(rejected) : default;
+        }
+        catch (JsonException) { return default; }
+
+        static TokenCounts Counts(JsonElement value)
+        {
             if (value.ValueKind != JsonValueKind.Object) return default;
             static long? Read(JsonElement source, string name) => source.TryGetProperty(name, out var token) && token.ValueKind == JsonValueKind.Number
                 && token.TryGetInt32(out var count) && count >= 0 ? count : null;
@@ -252,6 +291,5 @@ public sealed class ApiUsageStore(AppPaths paths)
                 ?? Read(value, "prompt_cache_hit_tokens"),
                 Detail("completion_tokens_details", "reasoning_tokens") ?? Detail("output_tokens_details", "reasoning_tokens"));
         }
-        catch (JsonException) { return default; }
     }
 }

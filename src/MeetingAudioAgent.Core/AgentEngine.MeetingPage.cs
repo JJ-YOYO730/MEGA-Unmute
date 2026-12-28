@@ -19,11 +19,22 @@ public sealed partial class AgentEngine
         try
         {
             var recording = GetTranscriptRecording(recordingId);
+            if (recording.SegmentRecordingIds is { Count: > 0 })
+            {
+                if (recording.MergedPageCandidatesRevoked) return 0;
+                var review = await ReadTranscriptAsync(recording, ct, reviewSpeakers: true).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                if (!store.RevokeMeetingPageSpeakerLabels(recordingId)) return 0;
+                // These hints have never been enrolled or exported, and the originals are independent.
+                Changed(recordingId);
+                return review.Utterances.Count(l => l.MeetingPageSuggestion?.Kind == MeetingPageSuggestionKind.MergedSegment);
+            }
             var (raw, exclusions) = store.ReadTranscriptSpeech(recordingId);
             var chunks = store.GetChunks(recordingId);
             var projection = TranscriptSpeechProjection.Build(recording, chunks, raw);
             var visible = new TranscriptSpeechFilter(exclusions).Visible(projection.Visible);
-            count = GetMeetingPageLabels(recording, chunks, visible, projection.Visible, includeSuggestions: true).Count;
+            count = GetMeetingPageLabels(recording, chunks, visible, projection.Visible, includeSuggestions: true,
+                people: await GetMeetingPersonNamesAsync(ct).ConfigureAwait(false)).Count;
             if (recording.Capture is null) return 0;
             if (voice is IMeetingPageVoiceEnrollment enrollment)
                 await enrollment.RevokeMeetingPageSamplesAsync(recordingId, ct).ConfigureAwait(false);
@@ -49,7 +60,8 @@ public sealed partial class AgentEngine
         {
             if (Volatile.Read(ref meetingPageLearningEnabled) == 0 ||
                 store.FindRecording(recordingId) is not { State: RecordingState.Completed, AudioRetiredAtUtc: null } recording ||
-                recording.Capture is not { MeetingPageSpeakerLabelsRevoked: false } ||
+                recording.Capture is not { MeetingPageSpeakerLabelsRevoked: false, DingTalkSpeakerSamples: { Count: > 1 } } ||
+                recording.SegmentRecordingIds is { Count: > 0 } || (!DingTalkSpeakerLabelsEnabled && !MeetingPageSpeakerLabelsEnabled) ||
                 GetRecordingVisibility(recordingId) != RecordingVisibility.Library) return;
             var chunks = store.GetChunks(recordingId);
             var (raw, exclusions) = store.ReadTranscriptSpeech(recordingId);
@@ -57,7 +69,8 @@ public sealed partial class AgentEngine
             var visible = new TranscriptSpeechFilter(exclusions).Visible(projection.Visible);
             // Re-read the original window evidence even when a voice already names a line.
             // Never use that voice to supply a missing page name.
-            var labels = GetMeetingPageLabels(recording, chunks, visible, projection.Visible, learning: true);
+            var people = await GetMeetingPersonNamesAsync(ct).ConfigureAwait(false);
+            var labels = GetMeetingPageLabels(recording, chunks, visible, projection.Visible, learning: true, people: people);
             var mode = Volatile.Read(ref meetingPageLearningEnabled);
             var byChunk = chunks.Where(chunk => chunk.State == ChunkState.Completed && chunk.Sha256.Length == 64
                 && (chunk.SourceRecordingId is null || chunk.SourceRecordingId == recordingId)).ToDictionary(chunk => chunk.Id);

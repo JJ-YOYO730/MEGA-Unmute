@@ -63,6 +63,8 @@ internal sealed class RecordingsWebPage : IDisposable
     private bool _paused;
     private string _search = "";
     private long _rosterRevision;
+    private long _playbackRequest;
+    private readonly RowUpdates _updates = new();
     private RecordingVisibility _visibility;
     private IReadOnlyList<Guid>? _pendingFocus;
 
@@ -74,6 +76,7 @@ internal sealed class RecordingsWebPage : IDisposable
         _surface = new WebSurface(host, Path.Combine(services.Paths.CacheDirectory, "web-ui"), "recordings.html", HandleAsync);
         _surface.PageReady += (_, _) =>
         {
+            _updates.Reset();
             _surface.Push("search", new { text = _search });
             SetScanActive(_actions.ScanActive());
             if (_pendingFocus is { } ids) Focus(ids);
@@ -144,20 +147,25 @@ internal sealed class RecordingsWebPage : IDisposable
 
     private void Push()
     {
-        try { _surface.Push("recordings", Build()); }
+        try
+        {
+            if (Build() is { } update) _surface.Push("recordings", update);
+        }
         catch (Exception error) when (error is not OutOfMemoryException)
         {
+            _updates.Reset();
             _surface.Log("recordings state failed: " + error);
             _surface.Push("list-error", new { text = "录音列表刷新未完成：" + error.Message, tone = "error" });
         }
     }
 
-    private object Build()
+    private PageUpdate? Build()
     {
         var library = _visibility == RecordingVisibility.Library;
         var filtered = _actions.Excluded(RecordingVisibility.Filtered);
         var recentlyDeleted = _actions.Excluded(RecordingVisibility.RecentlyDeleted);
-        IReadOnlyList<RecordingRow> rows = library ? _vm.Recordings : _actions.Excluded(_visibility);
+        IReadOnlyList<RecordingRow> rows = library ? _vm.Recordings
+            : _visibility == RecordingVisibility.Filtered ? filtered : recentlyDeleted;
         var info = _actions.Info();
         var automatic = _vm.SettingsService.AutomaticState(_vm.Settings, info.Paused, _services.IsReviewOnly);
         var failures = rows.Where(row => row.Meeting?.Status == MinutesJobState.Failed)
@@ -178,7 +186,7 @@ internal sealed class RecordingsWebPage : IDisposable
         var zone = MeetingTime.GetTimeZone(_vm.Settings.MeetingsTimeZoneId);
         var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(DateTimeOffset.Now, zone).DateTime);
         var hasWork = rows.Any(r => Running(r) || r.Model.State == RecordingState.Queued);
-        return new
+        var header = new
         {
             readOnly = _services.IsReviewOnly,
             hasCapture = _services.Capture is not null,
@@ -203,9 +211,68 @@ internal sealed class RecordingsWebPage : IDisposable
                 : new { text = info.QueueText.Replace("\n", " · "), paused = info.Paused, canTogglePause = info.CanTogglePause, warn = info.QueueWarn || info.Paused },
             continuations = library ? info.Continuations : 0,
             importReport = library && info.ImportReport,
-            scanSummary = library && info.ImportReport ? info.ScanSummary.Split('\n')[0] : null,
-            rows = rows.Select(r => Row(r, today)).ToArray()
+            scanSummary = library && info.ImportReport ? info.ScanSummary.Split('\n')[0] : null
         };
+        return _updates.Build(header, _visibility, today, rows);
+    }
+
+    // A new document or collection gets a full snapshot. Later messages only carry changed
+    // rows and, on insert/remove/reorder, the ordered IDs. A missed revision is recoverable.
+    internal sealed record PageUpdate(object Header, long Revision, long? From, List<object> Rows, Guid[]? Order);
+
+    internal sealed class RowUpdates
+    {
+        private readonly Dictionary<Guid, (RecordingRow Source, object Value)> _cache = [];
+        private object? _header;
+        private RecordingVisibility _collection;
+        private DateOnly _today;
+        private Guid[] _order = [];
+        private long _revision;
+
+        public void Reset()
+        {
+            _header = null;
+            _order = [];
+            _cache.Clear();
+        }
+
+        public PageUpdate? Build(object header, RecordingVisibility collection, DateOnly today, IReadOnlyList<RecordingRow> rows)
+        {
+            if (collection != _collection) Reset();
+            var full = _header is null;
+            var reordered = rows.Count != _order.Length;
+            List<object> changes = [];
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var row = rows[i];
+                if (!reordered && _order[i] != row.Id) reordered = true;
+                var known = _cache.TryGetValue(row.Id, out var old);
+                // ViewModel preserves equal rows. Clock estimates and file availability can
+                // still change without a new source object.
+                if (known && today == _today && ReferenceEquals(old.Source, row)
+                    && !(Running(row) && row.EstimatedProgress is not null)
+                    && !(collection == RecordingVisibility.Library && !HasTranscript(row) && row.Model.SnapshotPath is { Length: > 0 }))
+                    continue;
+                var value = Row(row, today, collection);
+                if (!known || !value.Equals(old.Value)) changes.Add(value);
+                _cache[row.Id] = (row, value);
+            }
+            if (reordered)
+            {
+                _order = rows.Select(row => row.Id).ToArray();
+                if (_cache.Count > rows.Count)
+                {
+                    var keep = _order.ToHashSet();
+                    foreach (var id in _cache.Keys) if (!keep.Contains(id)) _cache.Remove(id);
+                }
+            }
+            _today = today;
+            _collection = collection;
+            if (!full && !reordered && changes.Count == 0 && header.Equals(_header)) return null;
+            _header = header;
+            var previous = _revision++;
+            return new(header, _revision, full ? null : previous, changes, !full && reordered ? _order : null);
+        }
     }
 
     private static string CollectionName(RecordingVisibility visibility) => visibility switch
@@ -229,9 +296,12 @@ internal sealed class RecordingsWebPage : IDisposable
             : day.Value.DayNumber >= monday ? "本周" : day.Value.DayNumber >= monday - 7 ? "上周" : "更早";
     }
 
-    private object Row(RecordingRow r, DateOnly today)
+    private static bool HasTranscript(RecordingRow r) => r.Model.TotalChunks > 0 && r.Model.CompletedChunks > 0
+        || r.Model.State is RecordingState.Completed or RecordingState.Partial;
+
+    private static object Row(RecordingRow r, DateOnly today, RecordingVisibility collection)
     {
-        var library = _visibility == RecordingVisibility.Library;
+        var library = collection == RecordingVisibility.Library;
         var running = Running(r);
         double? percent = null;
         if (r.Model.State is RecordingState.Preprocessing or RecordingState.Transcribing or RecordingState.Matching or RecordingState.Partial && r.Model.TotalChunks > 0)
@@ -244,7 +314,7 @@ internal sealed class RecordingsWebPage : IDisposable
             : d.ToString(d.Year == today.Year ? "M月d日" : "yyyy年M月d日", Chinese);
         var error = r.Model.Error ?? r.Meeting?.Error;
         var tone = r.HasProblem ? "warn" : running || r.Model.State == RecordingState.Queued ? "run" : r.IsComplete ? "ok" : "";
-        var hasTranscript = r.Model.TotalChunks > 0 && r.Model.CompletedChunks > 0 || r.Model.State is RecordingState.Completed or RecordingState.Partial;
+        var hasTranscript = HasTranscript(r);
         var mergeBlockReason = !library ? "仅可合并录音库中的录音。"
             : r.Model.SegmentRecordingIds is not null ? "合并会议不能再次作为分段。"
             : r.Model.ContentHash is null ? "请等待录音文件校验完成。"
@@ -294,10 +364,29 @@ internal sealed class RecordingsWebPage : IDisposable
         var row = _vm.Recordings.FirstOrDefault(r => r.Id == id) ?? throw new InvalidOperationException("录音已变化，请刷新后再试。");
         _player.Stop();
         _playingId = id; _playingTitle = row.DisplayTitle; _paused = false; _resumeMs = 0;
-        var tracks = await Task.Run(() => Tracks(row));
-        if (_playingId != id) return;
-        _player.Play(tracks, _services.Engine.DecodePlaybackFileAsync);
+        await LoadTracksAsync(row, resume: false);
         PushPlayer();
+    }
+
+    private async Task LoadTracksAsync(RecordingRow row, bool resume)
+    {
+        var request = ++_playbackRequest;
+        try
+        {
+            var tracks = await Task.Run(() => Tracks(row));
+            // Stop, navigate away, or play A → B → A while tracks load. An ID alone
+            // cannot distinguish the first request from the most recent one.
+            if (request != _playbackRequest || _playingId != row.Id) return;
+            var from = resume && _paused ? _resumeMs : 0;
+            _paused = false;
+            _player.Play(tracks, _services.Engine.DecodePlaybackFileAsync, null, from);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (request != _playbackRequest) return;
+            StopPlayback();
+            throw;
+        }
     }
 
     private IReadOnlyList<TranscriptPlaybackTrack> Tracks(RecordingRow row)
@@ -334,10 +423,7 @@ internal sealed class RecordingsWebPage : IDisposable
                 {
                     // Resume after a pause, or play again from the start once playback has ended.
                     var row = _vm.Recordings.FirstOrDefault(r => r.Id == id) ?? throw new InvalidOperationException("录音已变化。");
-                    var tracks = await Task.Run(() => Tracks(row));
-                    var from = _paused ? _resumeMs : 0;
-                    _paused = false;
-                    _player.Play(tracks, _services.Engine.DecodePlaybackFileAsync, null, from);
+                    await LoadTracksAsync(row, resume: true);
                 }
                 break;
         }
@@ -346,6 +432,7 @@ internal sealed class RecordingsWebPage : IDisposable
 
     private void StopPlayback()
     {
+        _playbackRequest++;
         _playingId = null; _paused = false; _resumeMs = 0;
         _player.Stop();
         PushPlayer();
@@ -382,6 +469,10 @@ internal sealed class RecordingsWebPage : IDisposable
             ? v.EnumerateArray().Select(x => Guid.TryParse(x.GetString(), out var g) ? g : Guid.Empty).Where(g => g != Guid.Empty).ToArray() : [];
         switch (method)
         {
+            case "reload-recordings":
+                _updates.Reset();
+                RequestRefresh(immediate: true);
+                return null;
             case "participants":
                 var meetingId = Id();
                 if (!_host.IsVisible || _visibility != RecordingVisibility.Library ||
@@ -397,8 +488,11 @@ internal sealed class RecordingsWebPage : IDisposable
                 });
             case "open-meeting": await _actions.OpenMeeting(Id()); return null;
             case "open-transcript": await _actions.OpenTranscript(Id()); return null;
-            case "play": await PlayAsync(Id()); return null;
+            case "play":
+                if (_host.IsVisible && _visibility == RecordingVisibility.Library) await PlayAsync(Id());
+                return null;
             case "player":
+                if (args.TryGetProperty("id", out _) && Id() != _playingId) return null;
                 await PlayerAsync(args.TryGetProperty("cmd", out var c) ? c.GetString() ?? "" : "", args.TryGetProperty("ms", out var m) && m.ValueKind == JsonValueKind.Number ? m.GetInt64() : 0);
                 return null;
             case "capture-open": _actions.OpenCapture(); return null;
@@ -424,8 +518,18 @@ internal sealed class RecordingsWebPage : IDisposable
                 return null;
         }
         if (_services.IsReviewOnly) throw new InvalidOperationException("离线预览中不能处理录音。");
-        if (method is "merge" or "retry-failed" or "retry-minutes" or "retry-quota-minutes" or "retranscribe" && (!_host.IsVisible || _visibility != RecordingVisibility.Library))
-            return false;
+        // A message queued just before navigation must not act on a different collection.
+        bool inScope = method switch
+        {
+            "start" or "confirm" or "merge" or "retry-failed" or "retry-minutes" or "retry-quota-minutes" or "retranscribe"
+                => _host.IsVisible && _visibility == RecordingVisibility.Library,
+            "restore-transcribe" => _host.IsVisible && _visibility == RecordingVisibility.Filtered,
+            "restore" => _host.IsVisible && _visibility != RecordingVisibility.Library,
+            "purge" => _host.IsVisible && _visibility == RecordingVisibility.RecentlyDeleted,
+            "delete" => _host.IsVisible && _visibility != RecordingVisibility.RecentlyDeleted,
+            _ => true
+        };
+        if (!inScope) return false;
         switch (method)
         {
             case "start": await _actions.Start(Ids()); break;
@@ -466,6 +570,7 @@ internal sealed class RecordingsWebPage : IDisposable
     {
         _debounce.Stop(); _playerPush.Stop();
         _vm.Refreshed -= OnRefreshed;
+        _playbackRequest++;
         _player.Stop();
         _surface.Dispose();
     }

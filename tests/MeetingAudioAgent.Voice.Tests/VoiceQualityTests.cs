@@ -15,6 +15,50 @@ public class VoiceQualityTests
             : (short)random.Next(-4, 5)).ToArray();
     }
 
+    [Fact]
+    public void Small_turn_allocates_for_its_own_samples_and_does_not_mutate_the_input()
+    {
+        var pcm = Tone(5);
+        var original = pcm.ToArray();
+        var ranges = new TimeRange[] { new(555, 3555) };
+        _ = VoiceQuality.Select(pcm, ranges);
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        var selected = VoiceQuality.Select(pcm, ranges);
+        var bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.InRange(bytes, 1, 600000);
+        Assert.Equal(3 * VoiceQuality.SampleRate, selected.Pcm.Length);
+        Assert.Equal(pcm.AsSpan(555 * 16, 3000 * 16).ToArray(), selected.Pcm);
+        Assert.True(original.AsSpan().SequenceEqual(pcm));
+    }
+
+    [Fact]
+    public void Selection_cap_keeps_source_offsets_and_unmodified_pcm_for_noncontiguous_audio()
+    {
+        var pcm = Tone(70);
+        var selected = VoiceQuality.Select(pcm, [new(40000, 70000), new(111, 35333)]);
+        Assert.Equal(new TimeRange[] { new(111, 35333), new(40000, 64778) }, selected.UsedRanges);
+        Assert.Equal(60 * VoiceQuality.SampleRate, selected.Pcm.Length);
+        Assert.True(selected.Pcm.AsSpan(0, 35222 * 16).SequenceEqual(pcm.AsSpan(111 * 16, 35222 * 16)));
+        Assert.True(selected.Pcm.AsSpan(35222 * 16).SequenceEqual(pcm.AsSpan(40000 * 16, 24778 * 16)));
+    }
+
+    [Fact]
+    public void Pcm_round_trip_keeps_little_endian_signed_values_and_rejects_truncation()
+    {
+        var root = Directory.CreateTempSubdirectory("quality-pcm-");
+        try
+        {
+            var path = Path.Combine(root.FullName, "turn.wav");
+            short[] samples = [short.MinValue, -1, 0, 1, 256, short.MaxValue];
+            VoiceQuality.WriteWave(path, samples);
+            Assert.Equal(new byte[] { 0, 128, 255, 255, 0, 0, 1, 0, 0, 1, 255, 127 }, File.ReadAllBytes(path)[44..]);
+            Assert.Equal(samples, VoiceQuality.ReadWave(path));
+            using (var stream = File.OpenWrite(path)) stream.SetLength(stream.Length - 1);
+            Assert.Throws<VoiceQualityException>(() => VoiceQuality.ReadWave(path));
+        }
+        finally { root.Delete(true); }
+    }
+
     [Fact] public void AudioThatAlreadyPassesIsNeverRescaled()
     {
         var original = Tone(4);

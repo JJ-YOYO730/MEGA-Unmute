@@ -48,6 +48,11 @@ internal sealed class RecordingLibraryActionsCheck(MainWindow window, AppService
         if (services.IsReviewOnly || services.SettingsService.HasApiKey || services.SettingsService.HasTextApiKey
             || original.AutoGenerateMinutes || original.AutoProcessNewRecordings || original.ApiBaseUrl.Length != 0 || original.TextApiBaseUrl.Length != 0)
             throw new InvalidOperationException("录音操作检查需要无密钥、无服务地址和自动处理的合成资料副本。");
+        if (services.FollowUps.ConfiguredSelfPersonId is null)
+        {
+            var self = await services.Voice.CreatePersonAsync("录音库验收本人");
+            await services.FollowUps.SaveSettingsAsync(new() { SelfPersonId = self.Id, DesktopNotificationsEnabled = false });
+        }
         var fixture = await MeetingTitleEvidenceFixture.SeedAsync(services, folder);
         await ShowRecordingsAsync();
         await CheckTitlesAsync(fixture);
@@ -76,6 +81,24 @@ internal sealed class RecordingLibraryActionsCheck(MainWindow window, AppService
         settings.SaveValues();
     }
 
+    private async Task OpenTranscriptToolsAsync(Guid id)
+    {
+        await window.OpenTranscriptAsync(id);
+        var detail = window.Detail;
+        if (detail.ReviewForChecks is { } reader)
+        {
+            try { await UntilAsync(() => detail.PresentedRevisionForChecks > 0, "回听正文"); }
+            catch (InvalidOperationException error)
+            {
+                throw new InvalidOperationException($"回听正文未显示。page={window.Pages.SelectedIndex}, detail={detail.IsVisible}, " +
+                    $"classic={detail.Sentences.IsVisible}, reader={detail.TranscriptWeb.IsVisible}, ready={reader.IsReady}, " +
+                    $"suspended={reader.IsSuspended}, state={await reader.EvalAsync("JSON.stringify([typeof doc,doc?.revision,latestRevision])")}", error);
+            }
+            await reader.EvalAsync("advanced()");
+            await UntilAsync(() => !detail.TranscriptWeb.IsVisible && detail.Sentences.IsVisible, "原文工具");
+        }
+    }
+
     private async Task CheckMicrophoneReviewAsync()
     {
         var id = Guid.NewGuid();
@@ -93,7 +116,7 @@ internal sealed class RecordingLibraryActionsCheck(MainWindow window, AppService
             { MicrophoneSelfScore = .22f };
         store.SaveUtterances([pending, hidden, pending with
             { Id = Guid.NewGuid(), ChunkId = pc.Id, OriginalText = "我已经发了评审邀请。" }]);
-        await window.OpenTranscriptAsync(id);
+        await OpenTranscriptToolsAsync(id);
         var detail = window.Detail;
         Record("retranscribe-unavailable-without-source", detail.RetranscribeButton.IsVisible
             && !detail.RetranscribeButton.IsEnabled && Equals(detail.RetranscribeButton.ToolTip, "原始录音不可用，无法重新转写。"));
@@ -108,12 +131,15 @@ internal sealed class RecordingLibraryActionsCheck(MainWindow window, AppService
         await CaptureDialogAsync(window, Path.Combine(folder, "filter-review.png"));
         Click(detail.RestoreMicrophoneButton);
         await UntilAsync(() => store.GetUtterances(id).Any(line => line.Id == hidden.Id && line.MicrophoneFilterRestored), "恢复隐藏的麦克风发言");
-        await window.OpenTranscriptAsync(id);
+        await UntilAsync(() => detail.Sentences.Items.OfType<UtteranceRow>().Any(row =>
+            row.Model.Id == hidden.Id && row.MicrophoneState == MicrophoneReviewState.Unconfirmed)
+            && !detail.RestoreMicrophoneButton.IsVisible, "恢复后原文工具已刷新");
+        await OpenTranscriptToolsAsync(id);
         if (Equals(detail.ReviewMicrophoneButton.Content, "返回全部转写")) Click(detail.ReviewMicrophoneButton);
         Record("mic-restore-survives-reopening", detail.Sentences.Items.Cast<UtteranceRow>().Any(row => row.Model.Id == hidden.Id));
         var recording = store.GetRecording(id);
         store.SaveRecording(recording with { AudioRetiredAtUtc = DateTimeOffset.UtcNow });
-        await window.OpenTranscriptAsync(id);
+        await OpenTranscriptToolsAsync(id);
         Record("retranscribe-disabled-after-audio-retention", !detail.RetranscribeButton.IsEnabled && detail.RetranscriptionUnavailable.IsVisible
             && detail.RetranscriptionUnavailable.Text.Contains("原始录音已清理"));
     }
@@ -222,10 +248,16 @@ internal sealed class RecordingLibraryActionsCheck(MainWindow window, AppService
         var origin = window.PointToScreen(new System.Windows.Point());
         var end = window.PointToScreen(new System.Windows.Point(window.ActualWidth, window.ActualHeight));
         var center = single.PointToScreen(new System.Windows.Point(single.ActualWidth / 2, single.ActualHeight / 2));
+        static bool Near(System.Windows.Point a, System.Windows.Point b) =>
+            Math.Abs(a.X - b.X) < 3 && Math.Abs(a.Y - b.Y) < 3;
         Record("confirmation-layer-centered", single.Content is System.Windows.Controls.Border { CornerRadius.TopLeft: 12, Effect: System.Windows.Media.Effects.DropShadowEffect }
-            && window.OwnedWindows.OfType<Window>().Any(item => item != single && item.IsVisible && item.ActualWidth == window.ActualWidth
+            && window.OwnedWindows.OfType<Window>().Any(item => item != single && item.IsVisible
+                && Near(item.PointToScreen(new System.Windows.Point()), origin)
+                && Near(item.PointToScreen(new System.Windows.Point(item.ActualWidth, item.ActualHeight)), end)
                 && item.Background is System.Windows.Media.SolidColorBrush { Color.A: > 0 and < 255 })
-            && Math.Abs(center.X - (origin.X + end.X) / 2) < 3 && Math.Abs(center.Y - (origin.Y + end.Y) / 2) < 3);
+            && Math.Abs(center.X - (origin.X + end.X) / 2) < 3 && Math.Abs(center.Y - (origin.Y + end.Y) / 2) < 3,
+            $"dx={center.X - (origin.X + end.X) / 2}, dy={center.Y - (origin.Y + end.Y) / 2}, " +
+            $"from={origin} to={end} mid={center}, owner={window.ActualWidth}x{window.ActualHeight}, layers={string.Join(',', window.OwnedWindows.OfType<Window>().Select(w => w.ActualWidth))}");
         UiTourRunner.CaptureVisibleWindow(window, Path.Combine(folder, "confirm.png"));
         Click(single.ConfirmButton);
         await ExpectJsAsync("single-delete-removes-library-row", $"!state.rows.some(r => r.id === '{importedId}') && state.deletedCount > 0");
@@ -348,7 +380,7 @@ internal sealed class RecordingLibraryActionsCheck(MainWindow window, AppService
         var web = window.MinutesWeb!;
         // Imported audio has no known mic/computer split: the switch is unavailable and says why.
         await UntilAsync(async () => web.IsShown && await web.EvalAsync(
-            "document.querySelector('#mic-enabled')?.disabled === true && $('#mic-status').textContent.includes('没有分开')") == "true", "未分声道时开关不可用");
+            "document.querySelector('#mic-enabled')?.disabled === true && document.querySelector('#mic-status').textContent.includes('声道来源未确认')") == "true", "未分声道时开关不可用");
         Record("filter-disabled-without-separate-lanes", true);
         var layoutStore = new SqliteRepository(services.Paths);
         layoutStore.SaveRecording(layoutStore.GetRecording(id) with { ChannelLayout = CaptureChannelLayout.LeftMicrophoneRightComputer });
@@ -357,7 +389,7 @@ internal sealed class RecordingLibraryActionsCheck(MainWindow window, AppService
         await web.EvalAsync("document.querySelector('#mic-enabled').click()");
         await UntilAsync(() => Task.FromResult(window.ViewModel.Recordings.FirstOrDefault(row => row.Id == id)?.Filter?.Requested == true), "请求已记录");
         Record("web-filter-request-shared-with-transcript", true);
-        await window.OpenTranscriptAsync(id);
+        await OpenTranscriptToolsAsync(id);
         await UntilAsync(() => window.Detail.IsVisible && window.Detail.FilterMicrophone.IsChecked == true, "转写页同步单场开关");
         using var db = SqliteDatabase.Open(services.Paths.DatabasePath, readOnly: true);
         using var cmd = db.CreateCommand();
@@ -418,6 +450,8 @@ internal sealed class RecordingLibraryActionsCheck(MainWindow window, AppService
         RecordingDeletionDialog? current = null;
         await UntilAsync(() => (current = window.OwnedWindows.OfType<RecordingDeletionDialog>().FirstOrDefault(dialog => dialog.IsVisible)) is not null,
             "录音删除确认框");
+        // WPF can report IsVisible before layout and per-monitor placement finish.
+        await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
         return current!;
     }
 

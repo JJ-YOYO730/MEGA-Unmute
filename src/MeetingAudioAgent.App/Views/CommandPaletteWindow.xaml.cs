@@ -16,6 +16,7 @@ internal sealed record CommandPaletteText(string Text, string Query);
 internal sealed record CommandPaletteItem(string Group, string Title, string Description, Func<Task> Execute,
     Guid? MeetingId = null, AppPage? Page = null, string? Key = null)
 {
+    public bool IsActionable { get; init; } = true;
     internal string Query { get; init; } = "";
     internal string? Question { get; init; }
     internal string? Recall { get; init; }
@@ -32,13 +33,14 @@ public partial class CommandPaletteWindow : Window
 
     internal CommandPaletteWindow(Window owner, Func<string, IEnumerable<CommandPaletteItem>> search,
         Func<CommandPaletteItem, Task> execute, Func<string, CancellationToken, Task<FollowUpAnswer?>> ask,
-        Func<FollowUpEvidence, Task> openEvidence, Action openSettings)
+        Func<FollowUpEvidence, Task> openEvidence, Action openSettings, Func<bool>? offerTextSetup = null)
     {
         _search = search;
         _execute = execute;
         _ask = ask;
         _openQuestionEvidence = openEvidence;
         _openQuestionSettings = openSettings;
+        _offerTextSetup = offerTextSetup;
         InitializeComponent();
         Loaded += AnimateEntrance;
         Closed += (_, _) => CancelQuestion();
@@ -95,8 +97,17 @@ public partial class CommandPaletteWindow : Window
     private void Select(int index)
     {
         if (Entries.Count == 0) return;
-        Results.SelectedIndex = (index + Entries.Count) % Entries.Count;
-        Results.ScrollIntoView(Results.SelectedItem);
+        var direction = index < Results.SelectedIndex ? -1 : 1;
+        for (var i = 0; i < Entries.Count; i++, index += direction)
+        {
+            var next = (index + Entries.Count) % Entries.Count;
+            if (next < 0) next += Entries.Count;
+            if (!Entries[next].IsActionable) continue;
+            Results.SelectedIndex = next;
+            Results.ScrollIntoView(Results.SelectedItem);
+            return;
+        }
+        Results.SelectedIndex = -1;
     }
 
     private void Palette_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -165,6 +176,8 @@ public partial class CommandPaletteWindow : Window
 
     private async void Execute(CommandPaletteItem item)
     {
+        // A pending/error row is a live status announcement, never a command.
+        if (!item.IsActionable || !Entries.Any(current => ReferenceEquals(current, item))) return;
         if (item.Recall is { } query)
         {
             Query.Text = query;

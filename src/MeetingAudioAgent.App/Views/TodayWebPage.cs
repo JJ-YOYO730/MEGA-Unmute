@@ -37,6 +37,9 @@ internal sealed class TodayWebPage : IDisposable
     private readonly AppServices _services;
     private readonly TodayWebNavigation _nav;
     private readonly Grid _host;
+    private readonly System.Windows.Window? _owner;
+    private bool _startRequested;
+    private bool Active => !_disposed && _host.IsVisible && _owner?.WindowState != System.Windows.WindowState.Minimized;
     private readonly WebSurface _surface;
     internal Microsoft.Web.WebView2.Core.CoreWebView2Environment? BrowserEnvironment => _surface.BrowserEnvironment;
     private readonly DispatcherTimer _debounce;
@@ -55,6 +58,7 @@ internal sealed class TodayWebPage : IDisposable
     private FollowUpSettings? _followSettings;
     private FollowUpCenter? _center;
     private DateTimeOffset _centerAt;
+    private DateOnly? _reconciledDay;
     private bool _centerStale = true;
     private bool _meetingsChanged;
     private IReadOnlyList<CompanionNowRow> _companionCards = [];
@@ -128,13 +132,30 @@ internal sealed class TodayWebPage : IDisposable
     public event EventHandler? Unavailable;
     internal event Action<DateOnly>? DaySelected;
     internal DateOnly Day => _selection.Day;
-    internal void OpenWeeklyReview(DateOnly week) => _surface.Push("weekly-open", week);
+    private DateOnly? _pendingWeek;
+
+    internal void OpenWeeklyReview(DateOnly week)
+    {
+        // The latest explicit navigation wins, including a Pip action that wakes a
+        // window whose overview has not yet created its browser.
+        _showDailyOverview = false;
+        _pendingWeek = week;
+        OpenPendingWeek();
+    }
+
+    private void OpenPendingWeek()
+    {
+        if (!IsShown || _pendingWeek is not { } week) return;
+        _pendingWeek = null;
+        _surface.Push("weekly-open", week);
+    }
 
     internal void SelectDay(DateOnly day, bool openOverview = false)
     {
         _selection.Select(day, CurrentDay());
         _daySelection++;
         DaySelected?.Invoke(day);
+        if (openOverview) _pendingWeek = null;
         _showDailyOverview |= openOverview;
         RequestRefresh(immediate: true);
     }
@@ -153,6 +174,7 @@ internal sealed class TodayWebPage : IDisposable
     public TodayWebPage(Grid host, AppServices services, TodayWebNavigation nav)
     {
         _host = host; _services = services; _nav = nav;
+        _owner = System.Windows.Window.GetWindow(host);
         _selection = new TodayDaySelection(CurrentDay());
         _readMinutesPath = Path.Combine(services.Paths.DataRoot, "today-read-minutes.json");
         _readMinutes = ReadMinutes(_readMinutesPath);
@@ -161,6 +183,7 @@ internal sealed class TodayWebPage : IDisposable
         {
             ObserveDay();
             _surface.Push("companion-now", _companionCards);
+            OpenPendingWeek();
             RequestRefresh(immediate: true);
         };
         _surface.Failed += (_, _) => Unavailable?.Invoke(this, EventArgs.Empty);
@@ -170,7 +193,8 @@ internal sealed class TodayWebPage : IDisposable
         _minute.Tick += (_, _) => { ObserveDay(); RequestRefresh(); };
         host.IsVisibleChanged += OnVisibilityChanged;
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
-        if (host.IsVisible) _minute.Start();
+        if (_owner is not null) _owner.StateChanged += OnOwnerStateChanged;
+        if (Active) _minute.Start();
         services.Meetings.Changed += OnMeetingsChanged;
         services.Calendar.Changed += OnChanged;
         services.Engine.StateChanged += OnChanged;
@@ -178,18 +202,35 @@ internal sealed class TodayWebPage : IDisposable
     }
 
     public string? FailureReason => _surface.FailureReason;
-    public Task StartAsync() => _surface.StartAsync();
+    public Task StartAsync()
+    {
+        _startRequested = true;
+        // A background launch still monitors and records normally. Only construct the
+        // overview browser when the user can see it. Once created, preserve its state.
+        return Active ? _surface.StartAsync() : Task.CompletedTask;
+    }
     public void Focus() => _surface.Focus();
     internal Task CaptureAsync(string path) => _surface.CaptureAsync(path);
     internal Task<string> EvalAsync(string script) => _surface.EvalAsync(script);
     internal Task PressControlKAsync() => _surface.PressControlKAsync();
-    internal bool IsShown => _host.IsVisible && _surface.IsReady;
+    internal bool IsShown => Active && _surface.IsReady;
 
-    private void OnVisibilityChanged(object sender, System.Windows.DependencyPropertyChangedEventArgs e)
+    private void OnOwnerStateChanged(object? sender, EventArgs e) => UpdateVisibility();
+    private void OnVisibilityChanged(object sender, System.Windows.DependencyPropertyChangedEventArgs e) => UpdateVisibility();
+
+    private void UpdateVisibility()
     {
-        if (!_host.IsVisible) { _minute.Stop(); return; }
+        if (!Active)
+        {
+            _minute.Stop();
+            _debounce.Stop();
+            _dirty = true;
+            return;
+        }
         _minute.Start();
+        if (_startRequested && !_surface.IsReady) _ = _surface.StartAsync();
         if (_surface.IsReady) _surface.Push("companion-now", _companionCards);
+        OpenPendingWeek();
         if (ObserveDay() || _dirty) RequestRefresh(immediate: true);
     }
 
@@ -210,7 +251,7 @@ internal sealed class TodayWebPage : IDisposable
     public void CompanionCardsChanged(IReadOnlyList<CompanionNowRow> cards)
     {
         _companionCards = cards;
-        if (_host.IsVisible && _surface.IsReady) _surface.Push("companion-now", cards);
+        if (IsShown) _surface.Push("companion-now", cards);
     }
 
     private bool ObserveDay()
@@ -225,13 +266,14 @@ internal sealed class TodayWebPage : IDisposable
     public void RequestRefresh(bool immediate = false)
     {
         _dirty = true;
-        if (!_host.IsVisible || !_surface.IsReady) return;
+        if (!IsShown) return;
         if (immediate) { _debounce.Stop(); _ = PushAsync(); }
         else if (!_debounce.IsEnabled) _debounce.Start();
     }
 
     private async Task PushAsync()
     {
+        if (!IsShown) { _dirty = true; return; }
         if (_pushing) { _debounce.Start(); return; }
         _pushing = true;
         var selection = _daySelection;
@@ -239,6 +281,7 @@ internal sealed class TodayWebPage : IDisposable
         {
             _dirty = false;
             var state = await BuildAsync();
+            if (!IsShown) { _dirty = true; return; }
             if (selection != _daySelection) return;
             _surface.Push("today", state);
             if (_showDailyOverview)
@@ -279,9 +322,23 @@ internal sealed class TodayWebPage : IDisposable
             var c = _center;
             try
             {
-                if (c is null || _meetingsChanged || DateTimeOffset.UtcNow - _centerAt > TimeSpan.FromMinutes(1))
-                { c = await services.FollowUps.GetCenterAsync(); _centerAt = DateTimeOffset.UtcNow; _meetingsChanged = false; _centerStale = false; }
-                else if (_centerStale) { c = await services.FollowUps.ReadStoredCenterAsync(); _centerStale = false; }
+                var today = CurrentDay();
+                if (c is null || _meetingsChanged || _reconciledDay != today)
+                {
+                    _meetingsChanged = false;
+                    _centerStale = false;
+                    try { c = await services.FollowUps.GetCenterAsync(); }
+                    catch { _meetingsChanged = true; throw; }
+                    _centerAt = DateTimeOffset.UtcNow;
+                    _reconciledDay = today;
+                }
+                else if (_centerStale || DateTimeOffset.UtcNow - _centerAt > TimeSpan.FromMinutes(1))
+                {
+                    // Advance due times and badges without rebuilding evidence for all meetings.
+                    _centerStale = false;
+                    c = await services.FollowUps.ReadStoredCenterAsync();
+                    _centerAt = DateTimeOffset.UtcNow;
+                }
             }
             catch (Exception error) when (error is InvalidOperationException or IOException) { }
             return (d, r, c);
@@ -299,7 +356,7 @@ internal sealed class TodayWebPage : IDisposable
             && !string.IsNullOrWhiteSpace(services.Settings.TextApiModel) && services.SettingsService.HasTextApiKey;
         var missingService = !services.IsReviewOnly && !hasTextService;
         var canRetry = hasTextService && !services.IsReviewOnly && dashboard.Meetings.Any(m => m.HasMinutes)
-            && (dashboard.Status is MinutesJobState.Failed or MinutesJobState.Uncertain);
+            && dashboard.CanRetryDay;
         var successMs = dashboard.Status == MinutesJobState.Completed && !dashboard.IsUpdatePending
             ? RemainingMilliseconds(dashboard.HighlightsUpdatedAt, now, DigestFeedbackLifetime) : 0;
         var agenda = services.Calendar.IsOverviewEnabled
@@ -318,6 +375,7 @@ internal sealed class TodayWebPage : IDisposable
                 notice = missingService ? null : DayNotice(dashboard),
                 status = dashboard.Status.ToString(),
                 canRetry,
+                requiresReview = dashboard.Review is not null,
                 successMs,
                 highlightsUpdatedAt = dashboard.HighlightsUpdatedAt,
                 legacy = hasTextService ? LegacyMeetings(dashboard) : Array.Empty<Guid>(),
@@ -362,7 +420,7 @@ internal sealed class TodayWebPage : IDisposable
             meetingId = latest!.Id, meetingTitle = latest.Title };
     }
 
-    private static string? DayNotice(DayDashboard d) => d.Status switch
+    private static string? DayNotice(DayDashboard d) => d.Review is not null ? d.DayError : d.Status switch
     {
         MinutesJobState.Queued => "当日重点已加入队列。",
         MinutesJobState.Generating => "正在整理当日重点，可继续查看会议。",
@@ -459,7 +517,7 @@ internal sealed class TodayWebPage : IDisposable
                 action = _services.IsReviewOnly ? null : capacity ? new { label = "调整输入容量", call = "open-settings" } : new { label = "查看", call = "open-meeting" }
             });
         }
-        if (d.Status is not (MinutesJobState.Failed or MinutesJobState.Uncertain) && d.DayError is { Length: > 0 } dayError)
+        if (!d.CanRetryDay && d.DayError is { Length: > 0 } dayError)
             list.Add(new { meetingId = (Guid?)null, text = "当日重点：" + dayError, action = (object?)null });
         return [.. list];
     }
@@ -703,11 +761,11 @@ internal sealed class TodayWebPage : IDisposable
                 if (Text("date") != day.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))
                     throw new InvalidOperationException("当前日期已变化，请在该日期重新操作。");
                 var current = await Task.Run(() => _services.Meetings.GetDayAsync(day));
-                if (current.Status is MinutesJobState.Failed or MinutesJobState.Uncertain)
-                    await _services.Meetings.RetryDayAsync(day);
+                await TodayView.RetryDayFromDashboardAsync(_host, _services.Meetings, current, () => day == Day);
                 RequestRefresh(immediate: true);
                 var updated = await Task.Run(() => _services.Meetings.GetDayAsync(day));
-                return new { status = updated.Status.ToString(), notice = DayNotice(updated), canRetry = updated.Status is MinutesJobState.Failed or MinutesJobState.Uncertain };
+                return new { status = updated.Status.ToString(), notice = DayNotice(updated),
+                    canRetry = updated.CanRetryDay, requiresReview = updated.Review is not null };
             }
             case "reorganize-legacy":
                 RequireWritable();
@@ -844,6 +902,7 @@ internal sealed class TodayWebPage : IDisposable
         batch?.Cancel();
         _debounce.Stop(); _minute.Stop();
         _host.IsVisibleChanged -= OnVisibilityChanged;
+        if (_owner is not null) _owner.StateChanged -= OnOwnerStateChanged;
         _services.Meetings.Changed -= OnMeetingsChanged;
         _services.Calendar.Changed -= OnChanged;
         _services.Engine.StateChanged -= OnChanged;

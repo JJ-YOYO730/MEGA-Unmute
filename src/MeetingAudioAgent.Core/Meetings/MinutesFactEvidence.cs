@@ -12,7 +12,7 @@ internal sealed partial class MinutesFactEvidence(MeetingTranscript source, Meet
     private readonly Dictionary<string, MeetingLine> originals = source.Lines.ToDictionary(line => line.Id, StringComparer.Ordinal);
     private readonly MinutesSpeakerLabels speakers = new(source.Lines, confirmedOnly: true);
 
-    internal void NormalizeTask(JsonObject task)
+    internal bool NormalizeTask(JsonObject task)
     {
         var proofs = Proofs(task);
         foreach (var role in new[] { "owner", "requested_from", "recipient", "condition" })
@@ -57,6 +57,7 @@ internal sealed partial class MinutesFactEvidence(MeetingTranscript source, Meet
             }
         }
         NormalizeDue(ApprovedMinutesTemplate.O(task, "due"), proofs);
+        return ApplyExplicitRevision(task, proofs);
     }
 
     private static bool NormalizeClassification(JsonObject task, (MeetingLine Line, string Quote)[] proofs)
@@ -267,7 +268,13 @@ internal sealed partial class MinutesFactEvidence(MeetingTranscript source, Meet
         if (start < 0) return false;
         foreach (Match hit in Commitment().Matches(proof.Quote))
         {
-            var lead = proof.Line.Text[..(start + hit.Index)];
+            // A retrospective explanation does not accept another speaker's request.
+            // Check the full clause even for a shortened quote. Keep looking for a later
+            // promise in this same turn, e.g. “我跟你解释过了，我来复核”。
+            var offset = start + hit.Index;
+            if (hit.Value is "我跟" or "我和" && CompletedExplanation().IsMatch(proof.Line.Text.AsSpan(offset)))
+                continue;
+            var lead = proof.Line.Text[..offset];
             if (lead.LastIndexOf('“') > lead.LastIndexOf('”') || lead.LastIndexOf('「') > lead.LastIndexOf('」')
                 || lead.LastIndexOf('‘') > lead.LastIndexOf('’')
                 || lead.Count(character => character == '"') % 2 != 0) continue;
@@ -383,6 +390,9 @@ internal sealed partial class MinutesFactEvidence(MeetingTranscript source, Meet
     private static partial Regex CodeLabel();
     [GeneratedRegex(@"(?:我(?:会|来|先|就|负责|去|再|直接|把|发|跟|和|拉|问|确认|接|补|答应|保证|提交|整理|核实|复测|提供)|由我)", RegexOptions.CultureInvariant)]
     private static partial Regex Commitment();
+
+    [GeneratedRegex(@"^我[跟和]\s*(?:你|您|他|她)们?\s*(?:已经|之前|刚才|刚刚|早就|都|也)?\s*(?:讲|说|解释|说明)(?:清楚|明白|完)?(?:过了?|了)[啊呀嘛哈呢吧啦哦]?\s*(?:[，,。！？!?；;：:…\r\n]|$)", RegexOptions.CultureInvariant)]
+    private static partial Regex CompletedExplanation();
     [GeneratedRegex(@"(?:如果|若|一旦)(?<condition>[^，,。！？；;]{2,80})[，,]\s*我(?:会|先|就|来|负责|去)", RegexOptions.CultureInvariant)]
     private static partial Regex IfCommitment();
     [GeneratedRegex(@"(?:针对|就|仅限|只限)(?:这|该|此)(?:个|一项|一类)?(?:功能|场景|开关|弹窗|情况)", RegexOptions.CultureInvariant)]

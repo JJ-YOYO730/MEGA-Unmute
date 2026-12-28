@@ -85,19 +85,49 @@ public sealed class MeetingMinutesRepositoryTests : IDisposable
         Assert.Single(claims, j => j is not null);
     }
 
-    [Fact]
-    public async Task Durable_successful_steps_reuse_responses_after_reopen_and_only_invalid_step_repeats()
+    [Theory]
+    [InlineData("extract-0001", true)]
+    [InlineData("extract-0001-task-retry", false)]
+    [InlineData("day-extract-0002", false)]
+    [InlineData("day-merge-2-0001", true)]
+    [InlineData("long-extract-0002", true)]
+    [InlineData("long-merge-0001", false)]
+    public async Task Rejected_receipt_blocks_recovery_until_manual_retry_and_preserves_successful_steps(string key, bool startup)
     {
-        var store = Open(); var job = store.EnsureJob(Job()); store.TryClaimNextJob(); var calls = 0;
-        Task<string> Request(CancellationToken _) { calls++; return Task.FromResult("saved response"); }
+        var store = Open();
+        var job = store.EnsureJob(Job() with
+        {
+            Kind = key.StartsWith("day-", StringComparison.Ordinal) ? MinutesJobKind.Day : MinutesJobKind.Meeting,
+            State = MinutesJobState.Generating, StageStartedAtUtc = DateTimeOffset.UtcNow.AddHours(-1)
+        });
+        var calls = 0;
+        Task<string> Request(CancellationToken _) => Task.FromResult(++calls == 1 ? "malformed" : "replacement");
         var checkpoint = new DurableGenerationCheckpoint(store, job.Id);
-        Assert.Equal("saved response", await checkpoint.GetOrRequestAsync("first", "fp1", Request));
-        Assert.Equal("saved response", await checkpoint.GetOrRequestAsync("second", "fp2", Request));
-        var reopened = new DurableGenerationCheckpoint(Open(), job.Id);
-        await reopened.GetOrRequestAsync("first", "fp1", Request); Assert.Equal(2, calls);
-        await reopened.InvalidateAsync("second");
-        await reopened.GetOrRequestAsync("second", "fp2", Request); Assert.Equal(3, calls);
-        await reopened.GetOrRequestAsync("first", "fp1", Request); Assert.Equal(3, calls);
+        await checkpoint.GetOrRequestAsync("saved", "first", _ => Task.FromResult("evidence"));
+        await checkpoint.GetOrRequestAsync(key, "second", Request);
+        await checkpoint.InvalidateAsync(key); // Simulate interruption before the job is marked failed.
+        var rejected = store.GetStep(job.Id, key)!;
+        Assert.Equal(CheckpointState.Invalid, rejected.State);
+        Assert.NotNull(rejected.Error);
+
+        var reopened = Open();
+        if (startup) reopened.RecoverInterruptedJobs();
+        Assert.Null(reopened.TryClaimNextJob());
+        var recovered = reopened.GetJob(job.Id)!;
+        Assert.Equal(MinutesJobState.Failed, recovered.State);
+        Assert.Contains("手动重试", recovered.Error);
+        var resumed = new DurableGenerationCheckpoint(reopened, job.Id);
+        Assert.Equal("malformed", await resumed.GetOrRequestAsync(key, "second", Request));
+        await Assert.ThrowsAsync<GenerationFailureException>(() => resumed.GetOrRequestAsync(key, "changed", Request));
+        Assert.Equal(rejected, reopened.GetStep(job.Id, key));
+        Assert.Equal(1, calls);
+
+        reopened.RetryJob(job.Id);
+        Assert.Equal(job.Id, reopened.TryClaimNextJob()!.Id);
+        Assert.Equal("evidence", await resumed.GetOrRequestAsync("saved", "first", Request));
+        Assert.Equal("replacement", await resumed.GetOrRequestAsync(key, "second", Request));
+        Assert.Equal("replacement", await resumed.GetOrRequestAsync(key, "second", Request));
+        Assert.Equal(2, calls);
     }
 
     [Fact]
@@ -125,18 +155,20 @@ public sealed class MeetingMinutesRepositoryTests : IDisposable
         var checkpoint = new DurableGenerationCheckpoint(store, job.Id);
         await checkpoint.GetOrRequestAsync("saved", "one", _ => Task.FromResult("evidence"));
         using var cancel = new CancellationTokenSource();
-        await Assert.ThrowsAsync<TextRequestNotSentException>(() => checkpoint.GetOrRequestAsync("queued", "two", token =>
+        await Assert.ThrowsAsync<TextRequestNotSentException>(() => checkpoint.GetOrRequestAsync("extract-0001", "two", token =>
         {
             cancel.Cancel();
             throw new TextRequestNotSentException(token);
         }, cancel.Token));
-        Assert.Equal(CheckpointState.Invalid, store.GetStep(job.Id, "queued")!.State);
+        var unsent = store.GetStep(job.Id, "extract-0001")!;
+        Assert.Equal(CheckpointState.Invalid, unsent.State);
+        Assert.Null(unsent.Error);
 
         store.RecoverInterruptedJob(job.Id);
         Assert.Equal(MinutesJobState.Queued, store.GetJob(job.Id)!.State);
         Assert.NotNull(store.TryClaimNextJob());
         Assert.Equal("evidence", await checkpoint.GetOrRequestAsync("saved", "one", _ => Task.FromResult("wrong")));
-        Assert.Equal("new response", await checkpoint.GetOrRequestAsync("queued", "two", _ => Task.FromResult("new response")));
+        Assert.Equal("new response", await checkpoint.GetOrRequestAsync("extract-0001", "two", _ => Task.FromResult("new response")));
     }
 
     [Fact]

@@ -46,6 +46,23 @@ public sealed partial class MeetingMinutesCoordinator
         }
     }
 
+    private IReadOnlyList<StoredMeeting> VisibleMeetingHeaders()
+    {
+        var headers = repository.GetMeetingSummaryRows().Select(row => row.Meeting).ToArray();
+        var hidden = HiddenStoredMeetingIds(headers);
+        return headers.Where(item => !hidden.Contains(item.Id)).ToArray();
+    }
+
+    private IReadOnlyList<StoredMeeting> VisibleDayMeetings(DateOnly day, string zone)
+    {
+        // Summaries omit source lines. Fetch full transcripts only for the selected day
+        // and the undated section, preserving all speaker and evidence checks.
+        var ids = VisibleMeetingHeaders()
+            .Where(m => m.StartUtc is null || MeetingTime.GetDay(m.StartUtc, zone) == day)
+            .Select(m => m.Id).ToArray();
+        return repository.GetMeetingsById(ids);
+    }
+
     private IReadOnlyList<StoredMeeting> VisibleStoredMeetings()
     {
         var meetings = repository.GetMeetings();

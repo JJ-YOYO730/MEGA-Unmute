@@ -9,6 +9,10 @@
       <Setter Property="TextWrapping" Value="Wrap"/>
     </Style>
   </UserControl.Resources>
+  <Grid>
+  <Grid x:Name="TranscriptWeb" Visibility="Collapsed">
+    <TextBlock x:Name="ReviewLoading" Text="正在打开转写…" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+  </Grid>
   <ScrollViewer x:Name="DetailScroll" Margin="24" VerticalScrollBarVisibility="Auto"
                 HorizontalScrollBarVisibility="Disabled" PanningMode="VerticalOnly"
                 AutomationProperties.Name="转写详情工作区">
@@ -32,7 +36,10 @@
       <TextBlock x:Name="Title" Text="转写原文" Style="{DynamicResource ViewTitle}"
                  TextWrapping="Wrap" TextTrimming="CharacterEllipsis" LineHeight="28" MaxHeight="56" VerticalAlignment="Center" Margin="0,0,16,0"
                  ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
-      <Button Grid.Column="1" Content="刷新详情" Click="Refresh_Click" Style="{DynamicResource Quiet}"/>
+      <StackPanel Grid.Column="1" Orientation="Horizontal">
+      <Button x:Name="ReturnToTranscript" Content="返回回听" Click="ReturnToTranscript_Click" Visibility="Collapsed" Margin="0,0,8,0"/>
+      <Button Content="刷新详情" Click="Refresh_Click" Style="{DynamicResource Quiet}"/>
+      </StackPanel>
     </Grid>
     <StackPanel Grid.Row="1" Margin="0,0,0,12">
     <WrapPanel VerticalAlignment="Center">
@@ -68,6 +75,9 @@
         <Button x:Name="RestoreMicrophoneButton" Content="恢复选中发言" Click="RestoreMicrophone_Click" Margin="0,0,8,8" Visibility="Collapsed"/>
         <Button x:Name="CompareEchoButton" Content="核对疑似回声…" Click="CompareEcho_Click" Margin="0,0,8,8" Visibility="Collapsed"/>
       </WrapPanel>
+      <Expander x:Name="SpeakerReviewPane" Header="发言人识别情况" Visibility="Collapsed">
+        <TextBlock x:Name="SpeakerReviewNote" Style="{DynamicResource Caption}" TextWrapping="Wrap" Margin="0,4,0,8"/>
+      </Expander>
       <Expander x:Name="SpeakerExclusionsPane" Header="移除与恢复发言" IsEnabled="False">
         <StackPanel Margin="0,8,0,0">
           <WrapPanel>
@@ -276,4 +286,5 @@
     </TextBlock>
   </Grid>
   </ScrollViewer>
+  </Grid>
 </UserControl>

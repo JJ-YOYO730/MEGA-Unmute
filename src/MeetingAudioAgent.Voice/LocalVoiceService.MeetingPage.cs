@@ -47,25 +47,52 @@ public sealed partial class LocalVoiceService
 
     private sealed record Turn(SelectedVoice Audio, float[] Vector, string Hash, string ClipHash);
 
-    private Turn? ReadTurn(VoiceEnrollmentRequest request, CancellationToken ct)
+    private Turn? ReadTurn(VoiceEnrollmentRequest request, CancellationToken ct, out string reason)
     {
         using var stream = new FileStream(request.WavPath, FileMode.Open, FileAccess.Read, FileShare.Read);
         var hash = Convert.ToHexStringLower(SHA256.HashData(stream));
-        if (!hash.Equals(request.ExpectedSourceSha256, StringComparison.OrdinalIgnoreCase) ||
-            repository.SamplesFromSource(hash).Any(sample => sample.Ranges.Any(prior => Overlaps(prior, request.Ranges[0]))))
+        if (!hash.Equals(request.ExpectedSourceSha256, StringComparison.OrdinalIgnoreCase))
+        {
+            reason = "的音频与转写时不一致";
             return null;
+        }
+        if (repository.SamplesFromSource(hash).Any(sample => sample.Ranges.Any(prior => Overlaps(prior, request.Ranges[0]))))
+        {
+            reason = "与已登记的声音样本区间重叠，不能重复使用";
+            return null;
+        }
         var pcm = VoiceQuality.ReadWave(request.WavPath);
         SelectedVoice selected;
         try { selected = VoiceQuality.Select(pcm, request.Ranges, MinimumAutomaticMeetingVoiceMs); }
-        catch (VoiceQualityException) { return null; }
-        if (selected.EffectiveVoiceMs < MinimumAutomaticMeetingVoiceMs ||
-            !selected.UsedRanges.Any(range =>
-                LocalRecordingSpeechDetector.MeasureContinuousSpeech(pcm, range, ct) >= MinimumAutomaticMeetingVoiceMs))
+        catch (VoiceQualityException)
+        {
+            reason = "未通过音频片段检查，请核对时间范围和录音质量";
             return null;
+        }
+        if (selected.EffectiveVoiceMs < MinimumAutomaticMeetingVoiceMs)
+        {
+            reason = Insufficient("有效人声共", selected.EffectiveVoiceMs);
+            return null;
+        }
+        long longest = 0;
+        foreach (var range in selected.UsedRanges)
+        {
+            longest = Math.Max(longest, LocalRecordingSpeechDetector.MeasureContinuousSpeech(pcm, range, ct));
+            if (longest >= MinimumAutomaticMeetingVoiceMs) break;
+        }
+        if (longest < MinimumAutomaticMeetingVoiceMs)
+        {
+            reason = Insufficient("最长连续人声为", longest);
+            return null;
+        }
         ct.ThrowIfCancellationRequested();
+        reason = "";
         var vector = VoiceMatcher.Normalize(extractor!.Extract(selected.Samples));
         return new(selected, vector, hash,
             Convert.ToHexStringLower(SHA256.HashData(MemoryMarshal.AsBytes(selected.Pcm.AsSpan()))));
+
+        static string Insufficient(string metric, long measuredMs) => FormattableString.Invariant(
+            $"的{metric} {measuredMs / 1000d:0.###} 秒，至少需要 {MinimumAutomaticMeetingVoiceMs / 1000d:0.###} 秒");
     }
 
     public Task<bool> EvaluateMeetingPageAsync(MeetingLearningRequest input, CancellationToken ct) =>
@@ -141,8 +168,10 @@ public sealed partial class LocalVoiceService
         bool Overlapping(MeetingLearningProof proof) => input.Started < proof.Ended && input.Ended > proof.Started;
 
         if (!Status(ct).Available) return Report("本地声纹模型不可用");
-        if (ReadTurn(request, ct) is not { } first || ReadTurn(witness, ct) is not { } second)
-            return Report("音频质量、来源或重复区间检查未通过");
+        if (ReadTurn(request, ct, out var reason) is not { } first)
+            return Report("第 1 段（主样本）" + reason);
+        if (ReadTurn(witness, ct, out reason) is not { } second)
+            return Report("第 2 段（核验样本）" + reason);
         var hashes = new[] { first.Hash, second.Hash };
         var clips = new[] { first.ClipHash, second.ClipHash };
         bool Reused(MeetingLearningProof p) => p.SourceHashes.Intersect(hashes).Any() || p.ClipHashes.Intersect(clips).Any();

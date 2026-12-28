@@ -91,7 +91,7 @@ public partial class MainWindow : Window
             RegenerateAfterRetranscription();
         };
         Closing += Window_Closing;
-        Closed += (_, _) => { DismissStatus(); StopFollowUpClock(); StopCompanion(); StopFloatingPip(); };
+        Closed += (_, _) => { Detail.DisposeReview(); DismissStatus(); StopFollowUpClock(); StopCompanion(); StopFloatingPip(); };
         _statusTimer.Tick += (_, _) =>
         {
             if (_busy > 0 || !StatusPanel.IsVisible || FindResource("Motion.Enabled") is not true) { DismissStatus(); return; }
@@ -119,19 +119,30 @@ public partial class MainWindow : Window
 
     internal async Task InitializeAsync(Task? meetingInitialization)
     {
-        var captureReady = false;
+        var libraryReady = false;
+        async Task<bool> InitializeLibraryAsync()
+        {
+            await (meetingInitialization ?? Task.Run(() => _services.Meetings.InitializeAsync()));
+            if (System.Windows.Application.Current is App { IsExiting: true }) return false;
+            StartupTimeline.Mark("meetings-initialized");
+            if (!_services.IsReviewOnly)
+                await Task.Run(() => ViewModel.Engine.InitializeAsync(startScanner: false));
+            StartupTimeline.Mark("engine-initialized");
+            return System.Windows.Application.Current is not App { IsExiting: true };
+        }
+        async Task StartRecorderAsync()
+        {
+            if (_services.IsReviewOnly) return;
+            await InitializeCaptureAsync();
+            StartupTimeline.Mark("capture-initialized");
+        }
         await RunAsync(async () =>
         {
             StartupTimeline.Mark("window-shown");
-            await (meetingInitialization ?? _services.Meetings.InitializeAsync());
-            if (System.Windows.Application.Current is App { IsExiting: true }) return;
-            StartupTimeline.Mark("meetings-initialized");
-            if (!_services.IsReviewOnly)
-            {
-                EngineInitialization = ViewModel.Engine.InitializeAsync(startScanner: false);
-                await EngineInitialization;
-            }
-            StartupTimeline.Mark("engine-initialized");
+            var library = InitializeLibraryAsync();
+            if (_services.CaptureStartup is { } startup) library = startup.BindLibraryAsync(library);
+            EngineInitialization = Task.WhenAll(library, StartRecorderAsync());
+            await EngineInitialization;
             if (System.Windows.Application.Current is App { IsExiting: true }) return;
             ConnectFollowUps();
             await ViewModel.RefreshAsync();
@@ -141,7 +152,7 @@ public partial class MainWindow : Window
             if (System.Windows.Application.Current is App { IsExiting: true }) return;
             SetStatus(_services.IsReviewOnly ? "离线预览已就绪；原始资料保持不变，修订保存到临时副本。" : "准备就绪。导入录音文件夹，或打开已有会议继续阅读。");
             StartFollowUpClock();
-            captureReady = true;
+            libraryReady = true;
         });
         if (System.Windows.Application.Current is App { IsExiting: true }) return;
         Navigate(AppPage.Today);
@@ -157,13 +168,7 @@ public partial class MainWindow : Window
             catch (Exception ex) { SetLocalComponentStatus("本地组件检查未完成", ex.Message, needsAttention: true); }
             StartupTimeline.Mark("components-checked");
         }, DispatcherPriority.Background).Task.Unwrap();
-        if (captureReady && !_services.IsReviewOnly)
-        {
-            await InitializeCaptureAsync();
-            if (System.Windows.Application.Current is App { IsExiting: true }) return;
-            StartupTimeline.Mark("capture-initialized");
-            ViewModel.Engine.StartScanner();
-        }
+        if (libraryReady && !_services.IsReviewOnly) ViewModel.Engine.StartScanner();
     }
     public async Task RunAsync(Func<Task> operation)
     {
@@ -778,6 +783,7 @@ public partial class MainWindow : Window
     public async Task OpenTranscriptAsync(Guid id)
     {
         Detail.ClearParticipantLines();
+        Detail.LeaveMicrophoneReview();
         if (await Detail.LoadAsync(id)) Navigate(AppPage.Transcript);
     }
 
@@ -799,7 +805,6 @@ public partial class MainWindow : Window
         var source = await ViewModel.Engine.GetTranscriptAsync(meetingId);
         if (source.Recording.Id != meetingId || !source.Utterances.Any(u => u.Id == utteranceId && u.RecordingId == meetingId))
             throw new InvalidOperationException("这条原文引用已失效或不属于该会议，请从会议的原始转写查看当前内容。");
-        Detail.LeaveMicrophoneReview();
         await OpenTranscriptAsync(meetingId);
         await System.Windows.Threading.Dispatcher.Yield(DispatcherPriority.Loaded);
         Detail.SelectUtterance(utteranceId);
@@ -901,7 +906,7 @@ public partial class MainWindow : Window
         {
             switch (e.Key)
             {
-                case Key.F: FocusSearch(); break;
+                case Key.F: if (!Detail.ReviewShortcut("search")) FocusSearch(); break;
                 case Key.K: if (!e.IsRepeat) OpenCommandPalette(); break;
                 case Key.D1: await OpenOverviewDateAsync(OverviewToday()); break;
                 case Key.D2: Navigate(AppPage.Recordings); break;
@@ -915,7 +920,7 @@ public partial class MainWindow : Window
                         switch ((AppPage)Pages.SelectedIndex)
                         {
                             case AppPage.Minutes: await Minutes.SaveCurrentAsync(); break;
-                            case AppPage.Transcript: await Detail.SaveEditorAsync(); break;
+                            case AppPage.Transcript: if (!Detail.ReviewShortcut("save")) await Detail.SaveEditorAsync(); break;
                             case AppPage.Settings: await Settings.SaveCurrentAsync(); break;
                             case AppPage.Persons when !App.WebUiEnabled: await Persons.SaveNameAsync(); break;
                             default: SetStatus("当前页面没有需要保存的编辑。"); break;

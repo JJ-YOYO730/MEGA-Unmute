@@ -37,12 +37,16 @@ public sealed record CapturedRecording(
     DateTimeOffset StartedAt, DateTimeOffset EndedAt, TimeSpan Duration, bool Interrupted)
 {
     public IReadOnlyList<DingTalkSpeakerSample>? DingTalkSpeakerSamples { get; init; }
+    [System.Text.Json.Serialization.JsonInclude]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    internal PageSamplingIssue SpeakerPageIssue { get; init; }
     internal CaptureScreening? Screening { get; init; }
 
     internal CapturedAudio ToCapturedAudio() =>
         new(Id, FilePath, ArchiveRoot, Title, StartedAt, EndedAt, Duration, Interrupted)
         {
             DingTalkSpeakerSamples = DingTalkSpeakerSamples,
+            SpeakerPageIssue = SpeakerPageIssue,
             Screening = Screening
         };
 }
@@ -56,7 +60,11 @@ public sealed record CaptureReport(
     bool Automatic, string? Microphone, string? ComputerOutput, string? MicrophoneMuteReason,
     string MeetingMuteStatus, long MicrophoneFrames, long ComputerFrames,
     long MicrophoneSilentFrames, long ComputerSilentFrames, long FramesWritten,
-    IReadOnlyList<CaptureEvent> Events);
+    IReadOnlyList<CaptureEvent> Events)
+{
+    // Live only. Device changes and abnormal intervals persist in Events in the v2 receipt.
+    internal string? HealthWarning { get; init; }
+}
 
 public sealed record CapturePending(
     Guid Id, string Title, DateTimeOffset StartedAt, string LocalPath, string? Message,
@@ -67,7 +75,7 @@ internal enum RecordingLevel { Low, Medium, High }
 public sealed record CaptureStatus
 {
     internal RecordingLevel Level { get; init; }
-    /// <summary>Set once a few seconds into a recording when the microphone seems silent or missing.</summary>
+    /// <summary>Current capture warning, cleared on recovery, intentional mute or stop.</summary>
     public string? HealthWarning { get; init; }
     public bool IsInitialized { get; init; }
     public bool IsMonitoring { get; init; }

@@ -10,6 +10,68 @@ namespace MeetingAudioAgent.Tests;
 
 public sealed partial class DingTalkSpeakerAlignmentTests
 {
+    [Theory]
+    [InlineData("测试甲的屏幕共享")]
+    [InlineData("测试甲的 屏 幕 共 享（我）")]
+    [InlineData("正在讲话：测试乙的屏幕共享; ")]
+    [InlineData("正在共享屏幕")]
+    [InlineData("会议共享")]
+    [InlineData("共享窗口")]
+    [InlineData("Alex’s screen")]
+    [InlineData("SCREEN SHARING: Alex")]
+    [InlineData("Alex is sharing their screen")]
+    [InlineData("Screen-share")]
+    public void WeCom_share_titles_cannot_name_a_turn_or_teach_a_voice(string title)
+    {
+        Assert.True(DingTalkSpeakerAlignment.IsWeComShareText(title));
+        var (r, c, a, b) = WeComTurns(change: s => s.Name is null ? s : s with { Name = title });
+        Assert.Null(DingTalkSpeakerAlignment.Normalize(r.Capture!.DingTalkSpeakerSamples, r.DurationMs!.Value));
+        Assert.Empty(Preview(r, c, a, b));
+        Assert.Empty(DingTalkSpeakerAlignment.AlignDetailed(r, [c], [a, b], learning: true));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("测试甲")]
+    [InlineData("李共享")]
+    [InlineData("Sharon Screen")]
+    [InlineData("Shareen")]
+    public void WeCom_keeps_ordinary_names(string? name) =>
+        Assert.False(DingTalkSpeakerAlignment.IsWeComShareText(name));
+
+    [Fact]
+    public void Sharing_is_an_unavailable_gap_and_cannot_create_a_speaker_transition()
+    {
+        var (r, c, a, b) = WeComTurns(change: s => s.AtMs == 800
+            ? s with { Name = "测试乙的屏幕共享", ReliableName = true, LaneHint = AudioChannel.Computer,
+                NameEvidence = MeetingNameEvidence.OcrWithDirectName }
+            : s);
+        var original = r.Capture!.DingTalkSpeakerSamples!;
+        var normalized = Assert.IsAssignableFrom<IReadOnlyList<DingTalkSpeakerSample>>(
+            DingTalkSpeakerAlignment.Normalize(original, r.DurationMs!.Value));
+        Assert.Equal(original.Count, normalized.Count);
+        Assert.Equal(new DingTalkSpeakerSample(800, false, null), normalized[2]);
+        Assert.Equal(original[3], normalized[3]);
+        Assert.Empty(Preview(r, c, a, b));
+        Assert.Empty(Preview(r with { Capture = r.Capture with { DingTalkSpeakerSamples = normalized } }, c, a, b));
+        Assert.Empty(DingTalkSpeakerAlignment.AlignDetailed(r, [c], [a, b], learning: true));
+        Assert.Equal("测试乙的屏幕共享", original[2].Name);
+    }
+
+    [Theory]
+    [InlineData(MeetingPageProvider.DingTalk)]
+    [InlineData(MeetingPageProvider.Feishu)]
+    public void WeCom_share_filter_does_not_change_other_providers(MeetingPageProvider provider)
+    {
+        var (r, c, a, b) = WeComTurns(change: s => s with
+        {
+            Provider = provider, Name = s.Name is null ? null : "测试甲的屏幕共享"
+        });
+        var normalized = DingTalkSpeakerAlignment.Normalize(r.Capture!.DingTalkSpeakerSamples, r.DurationMs!.Value);
+        Assert.Equal("测试甲的屏幕共享", normalized![3].Name);
+        Assert.Equal("测试甲的屏幕共享", Preview(r, c, a, b)[a.Id].Name);
+    }
+
     // Synthetic names and times only. Two distinct utterances share a visible name.
     private static (Recording Recording, Chunk Chunk, Utterance First, Utterance Later) WeComTurns(
         bool late = false, Func<DingTalkSpeakerSample, DingTalkSpeakerSample>? change = null)

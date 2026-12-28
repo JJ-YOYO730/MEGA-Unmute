@@ -10,12 +10,9 @@ using MeetingAudioAgent.Core.Domain;
 namespace MeetingAudioAgent.App.Capture;
 
 /// <summary>Reads the visible meeting surface belonging to the selected audio session.</summary>
-internal sealed class MeetingPageSpeakerObserver(MeetingPageProvider provider)
+internal sealed partial class MeetingPageSpeakerObserver(MeetingPageProvider provider)
 {
     private static readonly Condition TextField = new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text);
-    private static readonly Condition WeComName = new PropertyCondition(AutomationElement.AutomationIdProperty, "user_name_");
-    private static readonly Condition WeComSpeakingPanel = new PropertyCondition(AutomationElement.ClassNameProperty,
-        "QtView::PureAudioSpeakingMembersTipsExtensionWidget");
     private static readonly Condition FeishuMini = new PropertyCondition(AutomationElement.ClassNameProperty, "MiniDialogContentView");
     private static readonly Condition FeishuStatus = new PropertyCondition(AutomationElement.ClassNameProperty, "VCBaseViewT<views::View>");
     private const string FeishuLabelClass = "VCBaseViewT<views::Label>";
@@ -34,33 +31,44 @@ internal sealed class MeetingPageSpeakerObserver(MeetingPageProvider provider)
         try
         {
             var now = TimeProvider.System.GetTimestamp();
-            if (_audioProcessId != audioProcessId) _seen.Clear();
+            if (_audioProcessId != audioProcessId)
+            {
+                _seen.Clear();
+                _weCom?.Reset();
+            }
             if (_audioProcessId != audioProcessId || TimeProvider.System.GetElapsedTime(_lastResolve, now) >= TimeSpan.FromSeconds(1))
             {
                 _audioProcessId = audioProcessId;
                 _lastResolve = now;
                 _meetingProcesses = FindMeetingProcesses(audioProcessId, provider);
             }
-            if (_meetingProcesses.Length == 0) return default;
+            if (_meetingProcesses.Length == 0) { _weCom?.Reset(); return default; }
             var snapshot = DingTalkWindowSnapshot.Collect(_meetingProcesses, provider);
-            // A visible small window over a visible main window is a layout transition, not speaker evidence.
-            if (snapshot.MeetingProcessCount != 1 || snapshot.HasAmbiguousView) return default;
-            var view = snapshot.Floating ?? snapshot.Main;
-            if (view is not { } target || snapshot.Floating.HasValue && snapshot.Main.HasValue) return default;
-            if (!snapshot.IsVisible(target, Rectangle.Inflate(target.Bounds, -4, -4))) return default;
-            var root = AutomationElement.FromHandle(target.Handle);
-            if (root is null || root.Current.ProcessId != target.ProcessId) return default;
             if (_lastVisible is { } last && TimeProvider.System.GetElapsedTime(last, now) >= TimeSpan.FromSeconds(5))
                 _seen.Clear();
-            _lastVisible = now;
 
-            var result = snapshot.Floating.HasValue
-                ? ReadFloating(root, target)
-                : provider == MeetingPageProvider.WeCom
-                    ? await ReadWeComMainAsync(snapshot, root, target, ct).ConfigureAwait(false)
+            DingTalkWindowReading result;
+            if (provider == MeetingPageProvider.WeCom)
+            {
+                _weCom!.BeginFrame();
+                try { result = await ReadWeComAsync(snapshot, ct).ConfigureAwait(false); }
+                finally { _weCom.EndFrame(); }
+                if (DingTalkSpeakerAlignment.IsWeComShareText(result.Name)) return default;
+            }
+            else
+            {
+                if (snapshot.MeetingProcessCount != 1 || snapshot.HasAmbiguousView) return default;
+                var view = snapshot.Floating ?? snapshot.Main;
+                if (view is not { } target || snapshot.Floating.HasValue && snapshot.Main.HasValue) return default;
+                if (!snapshot.IsVisible(target, Rectangle.Inflate(target.Bounds, -4, -4))) return default;
+                var root = AutomationElement.FromHandle(target.Handle);
+                if (root is null || root.Current.ProcessId != target.ProcessId) return default;
+                result = snapshot.Floating.HasValue ? ReadFloating(root, target)
                     : await ReadFeishuMainAsync(snapshot, root, target, ct).ConfigureAwait(false);
-            if (result.Available && !snapshot.IsStillVisible(target, Rectangle.Inflate(target.Bounds, -4, -4)))
-                return default;
+                if (result.Available && !snapshot.IsStillVisible(target, Rectangle.Inflate(target.Bounds, -4, -4)))
+                    return default;
+            }
+            if (result.Available) _lastVisible = now;
             if (result.ReliableName && result.Name is { } exact && _seen.Count < 256)
             {
                 if (_seen.TryGetValue(exact, out var lane) && lane.HasValue && result.LaneHint.HasValue && lane != result.LaneHint)
@@ -78,33 +86,20 @@ internal sealed class MeetingPageSpeakerObserver(MeetingPageProvider provider)
 
     private DingTalkWindowReading ReadFloating(AutomationElement root, DingTalkWindowView view)
     {
-        AutomationElement container;
-        if (provider == MeetingPageProvider.WeCom)
+        var containers = Visible(root, FeishuMini, view.ProcessId);
+        if (containers is not [var mini]) return default;
+        var container = mini;
+        var rows = Visible(container, FeishuStatus, view.ProcessId);
+        var direct = rows.Select(row => row.Current.Name).Where(MeetingSpeakerLabel.HasSpeakingMarker).Take(2).ToArray();
+        var split = ReadFeishuLabelRow(view, rows);
+        if (direct.Length > 0)
         {
-            if (!string.Equals(root.Current.AutomationId, "FloatSpeakingWnd", StringComparison.OrdinalIgnoreCase)) return default;
-            var fields = Visible(root, WeComName, view.ProcessId);
-            if (fields.Length > 1) return default;
-            if (fields is [var nameField])
-                return WeComField(view, nameField.Current.Name, TimeProvider.System.GetTimestamp());
-            container = root;
+            var single = FloatingStatus(view, direct, TimeProvider.System.GetTimestamp(), trustedFeishuField: true);
+            if (split is { } other && (!other.Available || other.Name != single.Name || other.LaneHint != single.LaneHint))
+                return default;
+            return single;
         }
-        else
-        {
-            var containers = Visible(root, FeishuMini, view.ProcessId);
-            if (containers is not [var mini]) return default;
-            container = mini;
-            var rows = Visible(container, FeishuStatus, view.ProcessId);
-            var direct = rows.Select(row => row.Current.Name).Where(MeetingSpeakerLabel.HasSpeakingMarker).Take(2).ToArray();
-            var split = ReadFeishuLabelRow(view, rows);
-            if (direct.Length > 0)
-            {
-                var single = FloatingStatus(view, direct, TimeProvider.System.GetTimestamp(), trustedFeishuField: true);
-                if (split is { } other && (!other.Available || other.Name != single.Name || other.LaneHint != single.LaneHint))
-                    return default;
-                return single;
-            }
-            if (split.HasValue) return split.Value;
-        }
+        if (split.HasValue) return split.Value;
 
         // A renamed child control may still expose a complete speaking status. Restrict the
         // fallback to the verified mini container and never use it for speaker enrolment.
@@ -160,11 +155,13 @@ internal sealed class MeetingPageSpeakerObserver(MeetingPageProvider provider)
 
     internal static DingTalkWindowReading WeComField(DingTalkWindowView view, string raw, long time)
     {
+        if (DingTalkSpeakerAlignment.IsWeComShareText(raw)) return default;
         if (string.IsNullOrWhiteSpace(raw)) return Empty(view, time);
         var status = MeetingSpeakerLabel.FromControl(raw);
         if (status.ExplicitEmpty) return Empty(view, time);
         var name = status.HasStatus ? status.Name : MeetingSpeakerLabel.CleanTileName(raw, fromOcr: false);
-        return name is null ? default : Reading(view, time, name, reliable: true, status.Self ? AudioChannel.Microphone : null);
+        return name is null ? default : Reading(view, time, name, reliable: true,
+            status.Self || MeetingSpeakerLabel.HasSelfSuffix(raw) ? AudioChannel.Microphone : null);
     }
 
     internal static DingTalkWindowReading FloatingStatus(DingTalkWindowView view, string[] statuses,
@@ -176,26 +173,9 @@ internal sealed class MeetingPageSpeakerObserver(MeetingPageProvider provider)
         return Reading(view, time, name, reliable: true, self ? AudioChannel.Microphone : AudioChannel.Computer);
     }
 
-    private async Task<DingTalkWindowReading> ReadWeComMainAsync(DingTalkWindowSnapshot snapshot,
-        AutomationElement root, DingTalkWindowView view, CancellationToken ct)
+    private async Task<DingTalkWindowReading> ReadWeComOcrAsync(DingTalkWindowSnapshot snapshot,
+        DingTalkWindowView view, CancellationToken ct)
     {
-        if (!string.Equals(root.Current.AutomationId, "WeWorkMeetingWindow", StringComparison.OrdinalIgnoreCase))
-            return default;
-        var panels = Visible(root, WeComSpeakingPanel, view.ProcessId);
-        if (panels.Length > 1) return default;
-        if (panels is [var panel])
-        {
-            var fields = Visible(panel, TextField, view.ProcessId)
-                .Where(element => IsWeComSpeakingField(element.Current.ClassName, element.Current.AutomationId)).Take(2).ToArray();
-            if (fields.Length > 1) return default;
-            if (fields is [var field])
-            {
-                if (!panel.Current.BoundingRectangle.Contains(field.Current.BoundingRectangle)) return default;
-                var text = field.Current.Name;
-                return WeComSpeakingStatus(view, text, TimeProvider.System.GetTimestamp());
-            }
-        }
-
         var usual = WeComStatusArea(view.Bounds);
         var region = WeComStatusArea(view.Bounds, expanded: true);
         if (!snapshot.IsVisible(view, region)) region = usual;
@@ -214,6 +194,7 @@ internal sealed class MeetingPageSpeakerObserver(MeetingPageProvider provider)
     {
         // QFLabel terminates even a single speaker with "; ". An interior separator still
         // denotes a list. Never strip separators from arbitrary labels or OCR text.
+        if (DingTalkSpeakerAlignment.IsWeComShareText(raw)) return default;
         var text = raw.TrimEnd();
         var terminated = text.EndsWith(';') || text.EndsWith('；');
         if (terminated) text = text[..^1].TrimEnd();
@@ -228,6 +209,8 @@ internal sealed class MeetingPageSpeakerObserver(MeetingPageProvider provider)
     internal static DingTalkWindowReading WeComCaption(DingTalkWindowView view, MeetingSpeakerLabel first,
         MeetingSpeakerLabel second, IReadOnlyCollection<string> seen, long time)
     {
+        if (DingTalkSpeakerAlignment.IsWeComShareText(first.Name) || DingTalkSpeakerAlignment.IsWeComShareText(second.Name))
+            return default;
         if (first.ExplicitEmpty && second.ExplicitEmpty) return Empty(view, time);
         if (first.NeedsStatusConfirmation || second.NeedsStatusConfirmation)
         {

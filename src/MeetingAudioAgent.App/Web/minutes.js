@@ -1074,6 +1074,7 @@
     page.setAttribute('aria-busy', 'true');
     try {
       const args = { revision: state.revision, action, allowPartial: $('#minutes-allow-partial').checked };
+      if (['generate', 'regenerate', 'retry'].includes(action)) $('#minutes-allow-partial').checked = false;
       if (action === 'setFilter') args.enabled = button.checked;
       if (index !== undefined) args.index = Number(index);
       if (action === 'previewVersion') args.version = versions.value;

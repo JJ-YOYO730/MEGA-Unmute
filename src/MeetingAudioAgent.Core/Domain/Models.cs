@@ -38,6 +38,11 @@ public sealed record Recording(Guid Id, string Name, string? ContentHash, string
     public IReadOnlyList<Guid>? SegmentRecordingIds { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public Guid? CombinedRecordingId { get; init; }
+    // A merge may include imports without Capture metadata. Revoking hints here must not
+    // change the participant evidence or voice samples of any original recording.
+    [System.Text.Json.Serialization.JsonInclude]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    internal bool MergedPageCandidatesRevoked { get; init; }
     /// <summary>When the raw audio was removed under the retention setting; transcript and minutes stay.</summary>
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public DateTimeOffset? AudioRetiredAtUtc { get; init; }
@@ -55,8 +60,15 @@ public sealed record Chunk(Guid Id, Guid RecordingId, int Index, string ConfigVe
     [System.Text.Json.Serialization.JsonInclude]
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     internal DingTalkLaneSilence? DingTalkLaneSilence { get; init; }
+    // One categorical observation per 100 ms. No audio or identity is retained here.
+    [System.Text.Json.Serialization.JsonInclude]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    internal byte[]? MeetingStereoActivity { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public Guid? SourceRecordingId { get; init; }
+    [System.Text.Json.Serialization.JsonInclude]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    internal MergedChunkOrigin? MergedOrigin { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public DateTimeOffset? NextAttemptAtUtc { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
@@ -82,6 +94,8 @@ public sealed record Utterance(Guid Id, Guid RecordingId, Guid ChunkId, int Inde
     public bool MeetingPageSpeakerReliable { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public MeetingNameConfidence MeetingPageConfidence { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal bool MeetingPageStereoSupported { get; init; }
     // Transient display evidence, never a persisted identity or minutes input.
     [System.Text.Json.Serialization.JsonIgnore]
     internal MeetingPageSuggestion? MeetingPageSuggestion { get; init; }
@@ -204,6 +218,8 @@ public sealed record TranscriptDocument(RecordingSummary Recording, IReadOnlyLis
 {
     [System.Text.Json.Serialization.JsonIgnore]
     public bool HasMeetingPageAttribution { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal SpeakerReviewSummary? SpeakerReview { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     public IReadOnlyDictionary<Guid, MicrophoneReviewState> MicrophoneReview { get; init; } = new Dictionary<Guid, MicrophoneReviewState>();
 

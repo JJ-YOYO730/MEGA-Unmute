@@ -376,6 +376,7 @@ public sealed partial class DingTalkSpeakerAlignmentTests
             var samples = recording.Capture!.DingTalkSpeakerSamples!.Select(s => s with { ReliableName = s.Name != null }).ToArray();
             recording = recording with { Capture = recording.Capture with { DingTalkSpeakerSamples = samples } };
             var person = Guid.NewGuid();
+            voice.Profiles = [new(person, DisplayName, 1, null)];
             a = a with { SuggestedPersonId = person };
             b = b with { SuggestedPersonId = person };
             store.SaveRecording(recording);
@@ -446,7 +447,8 @@ public sealed partial class DingTalkSpeakerAlignmentTests
 
     private class NoVoice : IVoiceService
     {
-        public Task<IReadOnlyList<PersonProfile>> GetPersonsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<PersonProfile>>([]);
+        public IReadOnlyList<PersonProfile> Profiles { get; set; } = [];
+        public Task<IReadOnlyList<PersonProfile>> GetPersonsAsync(CancellationToken ct = default) => Task.FromResult(Profiles);
         public Task<VoiceStatus> GetStatusAsync(CancellationToken ct = default) => throw new NotSupportedException();
         public Task<VoiceMatchResult> MatchAsync(VoiceMatchRequest request, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<PersonProfile> CreatePersonAsync(string name, CancellationToken ct = default) => throw new NotSupportedException();

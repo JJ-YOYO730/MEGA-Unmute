@@ -104,12 +104,112 @@ internal static class TranscriptEditingSmokeChecks
         finally { dialog.Close(); }
         checks.Add("WPF 移除人物并恢复原转写，整场试听从保留时间开始；续录菜单分别播放两段静音 WAV 和正确时长");
 
+        await CheckReverseMultiSelectAsync(window, services, store, second, retained.Id);
+        checks.Add("WPF 逆序多选在人物归属、增句和印章刷新后保留主句、草稿及试听，隐藏主句或编辑错位时不会改写其他句");
+
         Recording Fixture(string part, int duration)
         {
             var source = Path.Combine(directory, $"audition-{part}.wav");
             WavePcm.Write(source, new(16_000, 1, 16, new byte[duration * 32]));
             return store.SaveRecording(new(Guid.NewGuid(), Path.GetFileName(source), Guid.NewGuid().ToString("N"), source,
                 "audio-fixture", RecordingState.Completed, DurationMs: duration));
+        }
+    }
+
+    private static async Task CheckReverseMultiSelectAsync(MainWindow window, AppServices services,
+        SqliteRepository store, Recording recording, Guid personId)
+    {
+        var chunk = new Chunk(Guid.NewGuid(), recording.Id, 0, recording.ConfigVersion, recording.SnapshotPath!,
+            0, 128_000, 16_000, "audio-fixture", ChunkState.Completed);
+        store.SaveChunk(chunk);
+        var a = new Utterance(Guid.NewGuid(), recording.Id, chunk.Id, 0, "前句原文", "前句已有修订", "0", 0, 1500, 0, 1500);
+        var b = new Utterance(Guid.NewGuid(), recording.Id, chunk.Id, 1, "后句原文", null, "1", 2000, 5000, 2000, 5000);
+        store.SaveUtterances([a, b]);
+        await window.ViewModel.RefreshAsync();
+        await window.OpenTranscriptAsync(recording.Id);
+        var detail = window.Detail;
+        const string draft = "后句未提交的修订";
+        detail.SelectUtterance(b.Id);
+        detail.EditedText = draft;
+        detail.Sentences.SelectedItems.Add(detail.Sentences.Items.Cast<UtteranceRow>().Single(row => row.Model.Id == a.Id));
+        RequirePair(draft, "逆序加选");
+
+        var personIndex = window.ViewModel.Persons.Select(person => person.Id).ToList().IndexOf(personId);
+        Require(personIndex >= 0, "合成测试人物未载入。");
+        detail.PersonChoice.SelectedIndex = personIndex + 2;
+        detail.ScopeChoice.SelectedIndex = 0;
+        detail.EnrollVoice.IsChecked = false;
+        detail.Editor.Select(1, 3);
+        await detail.PlayUtteranceAsync();
+        try
+        {
+            var preview = detail.PreviewForChecks;
+            await UntilAsync(() => preview.IsActive && !preview.IsOpening);
+            preview.Pause();
+            var position = preview.PositionMs;
+            await detail.ApplyAssignmentAsync((_, message) =>
+            {
+                Require(message.Contains("2 句", StringComparison.Ordinal), "人物归属未包含选中的两句。");
+                return Task.FromResult(true);
+            });
+            Require(store.GetUtterances(recording.Id).Count(line => line.ManualPersonId == personId) == 2,
+                "多选人物归属没有写入两句。");
+            RequirePair(draft, "人物归属");
+            var before = await services.Engine.GetReviewTranscriptAsync(recording.Id);
+            store.SaveUtterances([new(Guid.NewGuid(), recording.Id, chunk.Id, 2, "新增转写", null, "2", 5500, 7000, 5500, 7000)]);
+            var after = await services.Engine.GetReviewTranscriptAsync(recording.Id);
+            await detail.CheckReversedReadsAsync(before, after, oldIsBackground: false);
+            Require(detail.Sentences.Items.Count == 3, "后台新增转写未显示。");
+            RequirePair(draft, "后台增句");
+            detail.RefreshStampsForCheck();
+            RequirePair(draft, "印章重绘");
+            Require(preview.IsActive && preview.IsPaused && preview.PositionMs == position &&
+                detail.Editor.SelectionStart == 1 && detail.Editor.SelectionLength == 3,
+                "刷新打断了试听或重置了编辑框中的选区。");
+        }
+        finally { detail.StopPlayback(); }
+
+        await detail.SaveEditorAsync();
+        RequireStored(draft);
+        RequirePair(draft, "保存正文");
+        await detail.RestoreOriginalAsync();
+        RequireStored(null);
+        RequirePair(b.OriginalText, "恢复原文");
+
+        detail.EditedText = draft;
+        detail.ShowParticipantLines(recording.Id, "前句", [a.Id]);
+        Require(detail.Sentences.Items.Count == 1 && detail.Sentences.SelectedItems.Count == 0 &&
+            detail.Sentences.SelectedItem is null && detail.EditedText == "" &&
+            !detail.SaveTextButton.IsEnabled && !detail.RestoreTextButton.IsEnabled,
+            "主句隐藏后仍可将原编辑框保存到剩余句子。");
+        await detail.SaveEditorAsync();
+        await detail.RestoreOriginalAsync();
+        RequireStored(null);
+        detail.ClearParticipantLines();
+        detail.SelectUtterance(b.Id);
+        Require(detail.EditedText == draft, "重新选择主句后没有恢复该句草稿。");
+
+        detail.SelectWithoutEditorForCheck(a.Id);
+        Require(detail.Sentences.SelectedItem is UtteranceRow other && other.Model.Id == a.Id &&
+            detail.EditedText == draft, "未能构造列表与编辑框暂时错位的场景。");
+        await detail.SaveEditorAsync();
+        RequireStored(null);
+        await detail.RestoreOriginalAsync();
+        RequireStored(null);
+        detail.SelectUtterance(b.Id);
+        await detail.RestoreOriginalAsync();
+
+        void RequirePair(string text, string step)
+        {
+            Require(detail.Sentences.SelectedItem is UtteranceRow primary && primary.Model.Id == b.Id &&
+                detail.Sentences.SelectedItems.Cast<UtteranceRow>().Select(row => row.Model.Id).ToHashSet().SetEquals([a.Id, b.Id])
+                && detail.EditedText == text, step + "后主选句、多选范围或草稿错位。");
+        }
+        void RequireStored(string? expectedB)
+        {
+            var saved = store.GetUtterances(recording.Id).ToDictionary(line => line.Id);
+            Require(saved[a.Id].EditedText == a.EditedText && saved[b.Id].EditedText == expectedB,
+                "保存或恢复命令写到了另一句转写。");
         }
     }
 

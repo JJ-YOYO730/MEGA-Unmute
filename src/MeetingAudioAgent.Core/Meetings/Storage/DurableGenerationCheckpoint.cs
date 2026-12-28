@@ -17,7 +17,8 @@ internal sealed class DurableGenerationCheckpoint(MeetingMinutesRepository repos
         if (!started)
         {
             // An invalid, exhausted retry is parsed again to show its exact field error.
-            if (step.State is CheckpointState.ResponseSaved or CheckpointState.Invalid && step.Response is { } cached) return cached;
+            if (step.Fingerprint == requestFingerprint && step.State is (CheckpointState.ResponseSaved or CheckpointState.Invalid)
+                && step.Response is { } cached) return cached;
             if (step.State is CheckpointState.Requesting or CheckpointState.Uncertain)
                 throw new GenerationFailureException("该步骤结果不确定，请确认后手动重试", true, stepKey);
             throw new GenerationFailureException(step.Error ?? "该步骤失败，请手动重试", stepKey: stepKey);

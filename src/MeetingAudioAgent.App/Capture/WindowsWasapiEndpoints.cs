@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using NAudio.CoreAudioApi;
+using NAudio.CoreAudioApi.Interfaces;
 using NAudio.Wave;
 
 namespace MeetingAudioAgent.App.Capture;
@@ -21,6 +22,34 @@ internal interface ICaptureEndpoints
     IReadOnlyList<CaptureMicrophone> Microphones();
     string? DefaultId(CaptureChannel channel);
     ICaptureEndpoint Start(CaptureChannel channel, string? id);
+}
+
+// COM only marks the device list dirty. Device enumeration and WASAPI operations
+// stay on the existing monitor and recorder threads respectively.
+internal sealed class WindowsDeviceChanges : IMMNotificationClient, IDisposable
+{
+    private readonly MMDeviceEnumerator _devices = new();
+    private readonly Action _changed;
+
+    internal WindowsDeviceChanges(Action changed)
+    {
+        _changed = changed;
+        try { Marshal.ThrowExceptionForHR(_devices.RegisterEndpointNotificationCallback(this)); }
+        catch { _devices.Dispose(); throw; }
+    }
+
+    public void OnDeviceAdded(string deviceId) => _changed();
+    public void OnDeviceRemoved(string deviceId) => _changed();
+    public void OnDeviceStateChanged(string deviceId, DeviceState state) => _changed();
+    public void OnDefaultDeviceChanged(DataFlow flow, Role role, string deviceId) => _changed();
+    public void OnPropertyValueChanged(string deviceId, PropertyKey key) { }
+
+    public void Dispose()
+    {
+        try { _devices.UnregisterEndpointNotificationCallback(this); }
+        catch (COMException ex) { System.Diagnostics.Debug.WriteLine(ex.Message); }
+        finally { _devices.Dispose(); }
+    }
 }
 
 // Uses the same WASAPI loopback and microphone endpoints as MeetingRecorder. Reading the

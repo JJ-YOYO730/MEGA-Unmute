@@ -190,7 +190,11 @@ public sealed partial class AgentEngine
                     ConfigVersion = configuration.Version,
                     StartSample = checked(source.StartSample + (offsetMs * source.SampleRate + (suggestion is null ? 999 : 0)) / 1000),
                     Error = null,
-                    SourceRecordingId = part.Id
+                    SourceRecordingId = part.Id,
+                    // Save the source clock, never copy participant names. A Ready part may have no saved chunks.
+                    MergedOrigin = part.Capture?.DingTalkSpeakerSamples is { Count: > 1 } or [{ WrongOutputUntilMs: > 0 }]
+                        && part.ContentHash is { } hashOfPart
+                        ? MergedChunkOrigin.From(hashOfPart, source) : null
                 });
                 runningEndMs = Math.Max(runningEndMs, DecodedEndMs(chunks[^1]));
             }

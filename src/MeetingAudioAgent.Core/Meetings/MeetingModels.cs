@@ -6,7 +6,10 @@ public enum MinutesJobState { NotRequested, Queued, Generating, Completed, Faile
 public enum MeetingStartTimeSource { Unknown, Filename, Manual, Capture }
 
 internal sealed record PreviousTextAttempt(bool Uncertain, bool Quota, DateTimeOffset? ResetAt,
-    string Destination, string ReviewKey);
+    string Destination, string ReviewKey)
+{
+    internal bool ChangedCredential { get; init; }
+}
 
 public sealed record MeetingSummary(Guid Id, string Title, string RecordingName,
     DateTimeOffset? StartUtc, DateTimeOffset? EndUtc, long? DurationMs, bool IsComplete,
@@ -31,6 +34,11 @@ public sealed record MeetingSummary(Guid Id, string Title, string RecordingName,
     public bool QuotaFailure => Status == MinutesJobState.Failed && Net.ServiceQuota.IsQuotaNotice(Error);
     [System.Text.Json.Serialization.JsonIgnore]
     public DateTimeOffset? QuotaResetAt => QuotaFailure ? Net.ServiceQuota.MessageResetAt(Error) : null;
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal string? SourceInputVersion { get; init; }
+    // Missing metadata must not prevent older providers from resolving references.
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal bool MayHaveDecisionEvidence { get; init; } = true;
     public string? MinutesPresentationVersion { get; init; }
     public ProcessingEstimate? Progress { get; init; }
     public bool HasHiddenMinutes { get; init; }
@@ -54,6 +62,19 @@ public sealed record MinutesVersion(Guid Id, Guid MeetingId, DateTimeOffset Crea
     public string? SourceSpeakerExclusionVersion { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public TimeSpan? RecordingToMinutesElapsed { get; init; }
+    // Replaying an existing response locally does not grant a new automatic request.
+    [System.Text.Json.Serialization.JsonInclude]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    internal bool RestoredLocally { get; init; }
+    // A pending hourly digest has no frozen input yet. Do not expand that request
+    // with an offline restoration. A later independent request has a different ID.
+    [System.Text.Json.Serialization.JsonInclude]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    internal Guid? RestoredDuringDayRequest { get; init; }
+    // An old title cut at 20 characters can look identical to a complete new title.
+    [System.Text.Json.Serialization.JsonInclude]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    internal bool UseFullTitle { get; init; }
 }
 
 public sealed record MeetingQuestion(string Id, Guid MeetingId, string Text, IReadOnlyList<string> LineIds,
@@ -70,6 +91,8 @@ public sealed record MeetingDetail(MeetingSummary Meeting, MeetingTranscript Sou
     public IReadOnlyDictionary<Guid, MeetingVoiceCandidate>? VoiceCandidates { get; init; }
 }
 
+internal sealed record DayRequestReview(string Destination, string ReviewKey, bool Uncertain);
+
 public sealed record DayDashboard(DateOnly Day, string TimeZoneId, IReadOnlyList<MeetingSummary> Meetings,
     IReadOnlyList<MeetingSummary> UnknownTimeMeetings, IReadOnlyList<DayPoint> Highlights,
     IReadOnlyList<MeetingQuestion> Questions, string Coverage, string? DayError,
@@ -78,6 +101,9 @@ public sealed record DayDashboard(DateOnly Day, string TimeZoneId, IReadOnlyList
     public ProcessingEstimate? Progress { get; init; }
     public DateTimeOffset? HighlightsUpdatedAt { get; init; }
     public bool IsUpdatePending { get; init; }
+    internal DayRequestReview? Review { get; init; }
+    internal string? RetryAttempt { get; init; }
+    internal bool CanRetryDay => Review is not null || Status is MinutesJobState.Failed or MinutesJobState.Uncertain;
 }
 
 /// <summary>A single SQLite read transaction supplies every ASR row in this snapshot.</summary>
@@ -107,6 +133,8 @@ internal sealed record StoredMeeting(Guid Id, string RecordingName, string? User
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? ManualMinutesTitle { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? UnsentAutomaticReview { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyDictionary<Guid, MeetingVoiceCandidate>? VoiceCandidates { get; init; }
 }
 
@@ -123,6 +151,8 @@ internal sealed record MinutesJob(Guid Id, MinutesJobKind Kind, string Target, s
     public DateTimeOffset? StageStartedAtUtc { get; init; }
     [System.Text.Json.Serialization.JsonIgnore]
     internal string AttemptKey => $"{Id:N}:{(StageStartedAtUtc ?? CreatedAtUtc).UtcTicks}";
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? CredentialBinding { get; init; }
     public int? OwnerProcessId { get; init; }
     public long? OwnerProcessStartTicks { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -141,10 +171,16 @@ internal sealed record MinutesVersionBrief(
 {
     public DateTimeOffset? CreatedAtUtc { get; init; }
 
+    public bool HasDecisionEvidence { get; init; }
+
     public static MinutesVersionBrief From(MinutesVersion version) => new(version.Id, version.InputVersion, version.ConfigurationVersion, version.TemplateVersion,
         version.Artifact.Auxiliary.Title, version.Artifact.Auxiliary.Summary, version.IsManualEdit, version.IsPartial,
         version.Artifact.IsProvisional || MinutesPresentation.IsHistoricalFallback(version),
-        version.SourceSpeakerExclusionVersion, version.RecordingToMinutesElapsed) { CreatedAtUtc = version.CreatedAtUtc };
+        version.SourceSpeakerExclusionVersion, version.RecordingToMinutesElapsed)
+    {
+        CreatedAtUtc = version.CreatedAtUtc,
+        HasDecisionEvidence = version.Artifact.Auxiliary.DecisionEvidence is { Count: > 0 }
+    };
 }
 
 internal sealed class ObsoleteMeetingSourceException() : Exception("会议发言排除已修改，请按当前原文重新整理。");

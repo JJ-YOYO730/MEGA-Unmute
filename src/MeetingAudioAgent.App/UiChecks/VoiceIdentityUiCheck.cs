@@ -85,17 +85,30 @@ internal static class VoiceIdentityUiCheck
         await CaptureAsync("me-channel");
 
         window.Detail.SelectUtterance(denyLine);
-        Button? reject = null;
-        await WaitAsync(() =>
+        if (window.Detail.ReviewForChecks is { } transcript && window.Detail.TranscriptWeb.IsVisible)
         {
-            if (sentences.SelectedItem is not UtteranceRow { HasVoiceCandidate: true } row
-                || sentences.ItemContainerGenerator.ContainerFromItem(row) is not DataGridRow container)
-                return Task.FromResult(false);
-            reject = Descendants(container).OfType<Button>().FirstOrDefault(button => button.IsVisible && button.IsEnabled
-                && AutomationProperties.GetAutomationId(button) == "RejectVoiceCandidate");
-            return Task.FromResult(reject is not null);
-        }, "转写行的一键候选否认按钮");
-        reject!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            var target = $"row(lines.findIndex(l => l.uid === '{denyLine:D}'))";
+            var choice = target + "?.querySelector('[data-voice-choice=reject]')";
+            await WaitAsync(async () => await transcript.EvalAsync($"!!{choice}") == "true", "回听页本句候选按钮");
+            await transcript.EvalAsync($"{target}.scrollIntoView({{block:'center'}})");
+            await CaptureAsync("voice-candidate");
+            await transcript.EvalAsync($"{choice}.click()");
+            await WaitAsync(async () => await transcript.EvalAsync($"!!{target} && !{choice}") == "true", "排除后刷新本句候选");
+        }
+        else
+        {
+            Button? reject = null;
+            await WaitAsync(() =>
+            {
+                if (sentences.SelectedItem is not UtteranceRow { HasVoiceCandidate: true } row
+                    || sentences.ItemContainerGenerator.ContainerFromItem(row) is not DataGridRow container)
+                    return Task.FromResult(false);
+                reject = Descendants(container).OfType<Button>().FirstOrDefault(button => button.IsVisible && button.IsEnabled
+                    && AutomationProperties.GetAutomationId(button) == "RejectVoiceCandidate");
+                return Task.FromResult(reject is not null);
+            }, "转写行的一键候选否认按钮");
+            reject!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        }
         await WaitAsync(async () =>
         {
             var line = (await engine.GetTranscriptAsync(recordingId)).Utterances.Single(item => item.Id == denyLine);

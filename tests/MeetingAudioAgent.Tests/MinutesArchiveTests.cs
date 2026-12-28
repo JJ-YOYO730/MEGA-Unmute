@@ -589,6 +589,90 @@ public sealed class MinutesArchiveTests : IDisposable
     }
 
     [Fact]
+    public void Scan_detects_replaced_corrupt_deleted_and_restored_indexes_even_with_identical_metadata()
+    {
+        var version = Version(Guid.NewGuid(), "已保存");
+        var archive = OpenArchive();
+        archive.Save(ArchiveRoot, MeetingDay, "原先标题", version);
+        var scan = archive.OpenScan();
+        Assert.Equal(ArchiveRoot, scan.ExistingLocation(ArchiveRoot, version));
+        var index = Path.Combine(DataRoot, "minutes-archive-index.json");
+        var original = File.ReadAllText(index);
+        var stamp = File.GetLastWriteTimeUtc(index);
+        var replacement = version with { MeetingId = Guid.NewGuid() };
+        var rewritten = original.Replace(version.MeetingId.ToString(), replacement.MeetingId.ToString());
+        Assert.NotEqual(original, rewritten);
+        var length = new FileInfo(index).Length;
+        void ReplaceIndex(string text)
+        {
+            File.WriteAllText(index + ".tmp", text);
+            File.SetLastWriteTimeUtc(index + ".tmp", stamp);
+            File.Move(index + ".tmp", index, overwrite: true);
+            Assert.Equal(length, new FileInfo(index).Length);
+            Assert.Equal(stamp, File.GetLastWriteTimeUtc(index));
+        }
+
+        ReplaceIndex(rewritten);
+        Assert.Null(scan.ExistingLocation(ArchiveRoot, version));
+        Assert.Equal(ArchiveRoot, scan.ExistingLocation(ArchiveRoot, replacement));
+        ReplaceIndex("!" + rewritten[1..]);
+        Assert.Throws<IOException>(() => scan.ExistingLocation(ArchiveRoot, replacement));
+        File.Delete(index);
+        Assert.Null(scan.ExistingLocation(ArchiveRoot, replacement));
+        ReplaceIndex(original);
+        Assert.Equal(ArchiveRoot, scan.ExistingLocation(ArchiveRoot, version));
+        Assert.Null(scan.ExistingLocation(ArchiveRoot, replacement));
+    }
+
+    [Fact]
+    public void Scan_does_not_retain_authority_over_edited_HTML_and_observes_exclusions()
+    {
+        var version = Version(Guid.NewGuid(), "原文");
+        var archive = OpenArchive();
+        archive.Save(ArchiveRoot, MeetingDay, "标题", version);
+        var scan = archive.OpenScan();
+        Assert.Equal(ArchiveRoot, scan.ExistingLocation(ArchiveRoot, version));
+        var file = scan.ResolveTargetPath(ArchiveRoot, version.MeetingId)!;
+        var stamp = File.GetLastWriteTimeUtc(file);
+        var edited = version.Artifact.Html.Replace("原文", "手改");
+        File.WriteAllText(file, edited);
+        File.SetLastWriteTimeUtc(file, stamp);
+        Assert.Null(scan.ExistingLocation(ArchiveRoot, version));
+        Assert.Equal(file, archive.Retire(version.MeetingId, rememberEdits: true));
+        Assert.Null(scan.Find(ArchiveRoot, MeetingDay, "标题", version,
+            presentIfNeeded: () => throw new InvalidOperationException("Hidden archive must stay hidden")));
+        Assert.Null(scan.Inspect(version.MeetingId, ArchiveRoot).FilePath);
+        Assert.Equal(edited, File.ReadAllText(file));
+    }
+
+    [Fact]
+    public void Old_templates_only_present_when_needed_and_recheck_ownership_after_presentation()
+    {
+        var version = Version(Guid.NewGuid(), "原先内容");
+        var archive = OpenArchive();
+        archive.Save(ArchiveRoot, MeetingDay, "原先标题", version);
+        var scan = archive.OpenScan();
+        Assert.Equal(ArchiveRoot, scan.Find(ArchiveRoot, MeetingDay, "原先标题", version,
+            presentIfNeeded: () => throw new InvalidOperationException("Unnecessary presentation")));
+        var other = Version(Guid.NewGuid(), "另一个会议");
+        var calls = 0;
+        var found = scan.Find(ArchiveRoot, MeetingDay, "变更标题", version, presentIfNeeded: () =>
+        {
+            calls++;
+            Assert.False(Monitor.IsEntered(MeetingArchiveFolders.Gate));
+            archive.Save(ArchiveRoot, MeetingDay, "变更标题", other);
+            return version;
+        });
+        Assert.Equal(1, calls);
+        Assert.Equal(ArchiveRoot, found);
+        var first = scan.Inspect(version.MeetingId, ArchiveRoot);
+        var second = scan.Inspect(other.MeetingId, ArchiveRoot);
+        Assert.NotEqual(first.DirectoryPath, second.DirectoryPath);
+        Assert.Equal(version.Artifact.Html, File.ReadAllText(first.FilePath!));
+        Assert.Equal(other.Artifact.Html, File.ReadAllText(second.FilePath!));
+    }
+
+    [Fact]
     public void Startup_can_reuse_only_an_indexed_and_unchanged_archive_for_the_same_version()
     {
         var id = Guid.NewGuid();

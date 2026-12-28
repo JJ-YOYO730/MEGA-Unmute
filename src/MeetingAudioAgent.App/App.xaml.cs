@@ -82,6 +82,12 @@ public partial class App : System.Windows.Application
                     Shutdown(2); return;
                 }
             }
+#if UI_TESTS
+            var transcriptReview = actions && e.Args.Contains("--transcript-review-only");
+            if (transcriptReview && (!WebUiEnabled || !NoTray || timing || tour || e.Args.Contains("--settings-connection-only")
+                || !TranscriptReviewActionsCheck.Prepare(paths.DataRoot, e.Args[actionsIndex + 1])))
+            { Shutdown(2); return; }
+#endif
             if (actions && !File.Exists(Path.Combine(paths.DataRoot, ".unmute-test-copy")))
             { Shutdown(2); return; }
             if (reviewOnly) paths = ReviewSession.Capture(paths);
@@ -112,15 +118,35 @@ public partial class App : System.Windows.Application
                 enableCalendarScheduling: !reviewOnly && !offlineDiagnostics && !timing);
             _services = services;
             StartupTimeline.Mark("services-created");
+            if (services.CanWarmUpCapture(diagnostics: offlineDiagnostics || timing)) services.CaptureStartup?.WarmUp();
             // Prepare the meeting database while WPF builds the shell. Engine recovery and page
             // data loading still wait for the meeting coordinator to finish.
             _meetingInitialization = Task.Run(() => services.Meetings.InitializeAsync());
             var window = new MainWindow(services, NoTray);
             MainWindow = window;
+#if UI_TESTS
+            if (connections is not null || actions && e.Args.Contains("--ui-background"))
+            {
+                window.ShowActivated = false;
+                window.ShowInTaskbar = false;
+            }
+            if (actions && e.Args.Contains("--perf-only") && e.Args.Contains("--perf-minimized"))
+                window.WindowState = System.Windows.WindowState.Minimized;
+            if (transcriptReview || actions && e.Args.Contains("--ui-background") && connections is null
+                && !e.Args.Contains("--library-only") && !e.Args.Contains("--perf-only"))
+            {
+                window.ShowActivated = false;
+                window.ShowInTaskbar = false;
+                window.WindowStartupLocation = WindowStartupLocation.Manual;
+                window.Top = SystemParameters.VirtualScreenTop;
+                window.Left = SystemParameters.VirtualScreenLeft - 2400;
+            }
+#endif
             window.Show();
             await window.InitializeAsync(_meetingInitialization);
             if (IsExiting) return;
             StartupTimeline.Mark("startup-to-ready");
+            _ = StartupTimeline.WriteIfEnabledAsync(paths.CacheDirectory);
             Volatile.Write(ref voiceWorkReady, 1);
             services.Calendar.StartInteractive();
             if (!reviewOnly && !actions && !tour) window.EnableCompanion();
@@ -159,9 +185,20 @@ public partial class App : System.Windows.Application
             if (actions)
             {
                 var folder = e.Args[actionsIndex + 1];
+                if (transcriptReview)
+                {
+                    await ExitApplicationAsync(await TranscriptReviewActionsCheck.RunAsync(window, services, folder) ? 0 : 1);
+                    return;
+                }
                 if (connections is not null)
                 {
                     await ExitApplicationAsync(await connections.RunAsync(window, folder) ? 0 : 1);
+                    return;
+                }
+                if (e.Args.Contains("--perf-only"))
+                {
+                    await ExitApplicationAsync(await WorkspacePerformanceCheck.RunAsync(window, services, folder, companionClock!, fixtureGenerator,
+                        e.Args.Contains("--perf-minimized")) ? 0 : 1);
                     return;
                 }
                 if (e.Args.Contains("--window-only"))
@@ -171,6 +208,8 @@ public partial class App : System.Windows.Application
                 }
                 if (e.Args.Contains("--capture-ui-only"))
                 {
+                    if (e.Args.Contains("--ui-background") && (await services.Meetings.GetMeetingSummariesAsync()).Count == 0)
+                        await CompanionActionsCheck.PrepareCaptureFollowUpAsync(window, services, folder, companionClock!, fixtureGenerator);
                     await ExitApplicationAsync(await CaptureUiActionsCheck.RunAsync(window, services, folder) ? 0 : 1);
                     return;
                 }
@@ -247,6 +286,7 @@ public partial class App : System.Windows.Application
         }
         catch (Exception ex)
         {
+            _ = _services?.CaptureStartup?.Abort();
             if (actions || timing || tour)
             {
                 var index = actions ? actionsIndex : timing ? timingIndex : tourIndex;
@@ -269,8 +309,9 @@ public partial class App : System.Windows.Application
     protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
     {
         IsExiting = true;
+        var closing = _services?.CaptureStartup?.Abort() ?? Task.CompletedTask;
         PrepareSessionExit(() => { if (MainWindow is MainWindow main) main.PrepareForExit(); },
-            () => _services?.Capture?.StopAsync() ?? Task.CompletedTask, TimeSpan.FromSeconds(4));
+            () => closing, TimeSpan.FromSeconds(4));
         base.OnSessionEnding(e);
         e.Cancel = false;
     }
@@ -295,11 +336,18 @@ public partial class App : System.Windows.Application
     public async Task ExitApplicationAsync(int exitCode = 0)
     {
         if (IsExiting) return; IsExiting = true;
+        // Normal UI exits reach here only after CanExit succeeds. Stop recording before
+        // dismissing the tray or waiting for work unrelated to capture.
+        var closing = _services?.CaptureStartup?.Abort() ?? Task.CompletedTask;
         try
         {
-            if (MainWindow is MainWindow main)
+            var main = MainWindow as MainWindow;
+            try { main?.PrepareForExit(); }
+            catch (Exception error) { AppLog.Write("Exit.Prepare", error); }
+            try { await closing; }
+            catch (Exception error) { AppLog.Write("Exit.Capture", error); }
+            if (main is not null)
             {
-                main.PrepareForExit();
                 await main.WaitForFollowUpRemindersAsync();
                 await main.WaitForCompanionAsync();
                 try { await main.EngineInitialization; }

@@ -17,6 +17,9 @@ internal sealed record CaptureJournalEntry(
 {
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<DingTalkSpeakerSample>? DingTalkSpeakerSamples { get; init; }
+    [System.Text.Json.Serialization.JsonInclude]
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    internal PageSamplingIssue SpeakerPageIssue { get; init; }
 
     // TargetPath remains the writer's base path for live observers and pre-upgrade journals.
     // DestinationPath reserves a meeting name, but no meeting directory exists until the check passes.
@@ -24,6 +27,11 @@ internal sealed record CaptureJournalEntry(
     public string? DestinationPath { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public CaptureScreening? Screening { get; init; }
+
+    // Separate from Report: older readers interpret Report.Duration as the final
+    // recording length during recovery. They safely ignore this optional checkpoint.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CaptureReport? ProgressReport { get; init; }
 
     internal string FinalPath
     {
@@ -96,6 +104,13 @@ internal sealed class CaptureArchive(string stateDirectory)
         }
     }
 
+    internal void Checkpoint(CaptureJournalEntry entry, CaptureReport report)
+    {
+        if (entry.State != CaptureFileState.Recording || report.Id != entry.Id || report.EndedAt is not null)
+            throw new InvalidOperationException("仅能暂存正在录制的本场录音报告。");
+        Save(entry with { ProgressReport = report });
+    }
+
     internal CaptureJournalEntry NeedsReview(CaptureJournalEntry entry, string reason, CaptureReport? report)
     {
         entry = entry with { State = CaptureFileState.NeedsReview, Reason = reason, Report = report };
@@ -127,7 +142,7 @@ internal sealed class CaptureArchive(string stateDirectory)
 
     internal CaptureJournalEntry Seal(CaptureJournalEntry entry, CaptureReport report, bool interrupted)
     {
-        entry = entry with { State = CaptureFileState.ReadyToRegister, Report = report, Interrupted = interrupted, Reason = null };
+        entry = entry with { State = CaptureFileState.ReadyToRegister, Report = report, ProgressReport = null, Interrupted = interrupted, Reason = null };
         Save(entry);
         return entry;
     }
@@ -205,6 +220,7 @@ internal sealed class CaptureArchive(string stateDirectory)
             entry.StartedAt, endedAt, entry.Report.Duration, entry.Interrupted)
         {
             DingTalkSpeakerSamples = entry.DingTalkSpeakerSamples,
+            SpeakerPageIssue = entry.SpeakerPageIssue,
             Screening = entry.Screening
         };
     }
@@ -249,8 +265,16 @@ internal sealed class CaptureArchive(string stateDirectory)
         File.Move(workPath, entry.RepairedPath, overwrite: true);
 
         var recoveredDuration = TimeSpan.FromSeconds((double)frames / CaptureTimeline.SampleRate);
-        var duration = entry.Report is { Duration: var known } && known > TimeSpan.Zero && known <= recoveredDuration ? known : recoveredDuration;
-        var report = entry.Report is { } existing ? existing with { EndedAt = entry.StartedAt + duration, Duration = duration } :
+        // A crash checkpoint describes the last observed channel changes. Its duration
+        // is not a stop time and must not truncate audio flushed after that checkpoint.
+        var duration = entry.Report is { EndedAt: not null, Duration: var known } && known > TimeSpan.Zero &&
+            known <= recoveredDuration ? known : recoveredDuration;
+        var report = (entry.Report ?? entry.ProgressReport) is { } existing ? existing with
+        {
+            EndedAt = entry.StartedAt + duration, Duration = duration,
+            Events = existing.EndedAt.HasValue ? existing.Events : (existing.Events ?? []).Where(item => item.At <= duration)
+                .Append(new CaptureEvent(duration, $"已按完整音频帧恢复，设备和补零统计仅截至中断前最后一次记录（{existing.Duration.TotalSeconds:0.0} 秒）。")).ToArray()
+        } :
             new CaptureReport(entry.Id, entry.Title, entry.StartedAt,
                 entry.StartedAt + duration, duration, entry.Automatic, null, null, null, "未保留状态",
                 0, 0, 0, 0, frames, [new(TimeSpan.Zero, "根据暂存 MP3 的完整帧估算时长")]);
@@ -290,7 +314,8 @@ internal sealed class CaptureArchive(string stateDirectory)
         try { hasAudio = new FileInfo(path).Length > 0; }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { hasAudio = false; }
         return new(entry.Id, entry.Title, entry.StartedAt, path,
-            entry.Reason ?? (ready ? "录音已保存，等待加入录音列表。" : null), ready, final || hasAudio);
+            entry.Reason ?? (ready ? "录音已保存，等待加入录音列表。" :
+                hasAudio ? "上次录音未正常结束，可恢复已写入的完整音频。" : null), ready, final || hasAudio);
     }
 
     private void Save(CaptureJournalEntry entry)

@@ -493,8 +493,8 @@ public partial class TodayView : System.Windows.Controls.UserControl
     {
         var missingService = _services is { IsReviewOnly: false } services && (string.IsNullOrWhiteSpace(services.Settings.TextApiBaseUrl)
             || string.IsNullOrWhiteSpace(services.Settings.TextApiModel) || !services.SettingsService.HasTextApiKey);
-        var failed = dashboard.Status is MinutesJobState.Failed or MinutesJobState.Uncertain;
-        var status = dashboard.Status switch
+        var failed = dashboard.CanRetryDay;
+        var status = dashboard.Review is not null ? "当日重点待核对" : dashboard.Status switch
         {
             MinutesJobState.Queued => "当日重点已排队",
             MinutesJobState.Generating => "正在整理当日重点",
@@ -507,6 +507,7 @@ public partial class TodayView : System.Windows.Controls.UserControl
             && dashboard.Meetings.Any(meeting => meeting.HasMinutes) ? Visibility.Visible : Visibility.Collapsed;
         UiFeedback.Show(DayNotice, status, failed ? StatusTone.Warning : StatusTone.Info, announce: false);
         DayNotice.ToolTip = failed ? dashboard.DayError : null;
+        RetryDay.Content = dashboard.Review is not null ? "核对后重新整理" : "重试当日重点";
         RetryDay.ToolTip = DayNotice.ToolTip;
     }
 
@@ -517,11 +518,32 @@ public partial class TodayView : System.Windows.Controls.UserControl
     private async void Refresh_Click(object sender, RoutedEventArgs e) => await _run(RefreshAsync);
     private async void RetryDay_Click(object sender, RoutedEventArgs e) => await _run(async () =>
     {
-        if (_services is null || _services.IsReviewOnly || _dashboard?.Status is not (MinutesJobState.Failed or MinutesJobState.Uncertain)) return;
-        if (_dashboard?.Status == MinutesJobState.Uncertain && !await DangerConfirmationDialog.ConfirmAsync(this, "重试当日重点",
-            "前一次当日重点可能已被服务处理。再次发送可能产生重复费用，是否继续？", "重试", danger: false)) return;
-        await _services.Meetings.RetryDayAsync(_day); await RefreshAsync();
+        if (_services is null || _services.IsReviewOnly || _dashboard?.CanRetryDay != true) return;
+        var day = _day;
+        var current = await _services.Meetings.GetDayAsync(day);
+        await RetryDayFromDashboardAsync(this, _services.Meetings, current, () => day == _day);
+        await RefreshAsync();
     });
+
+    internal static async Task RetryDayFromDashboardAsync(DependencyObject owner, MeetingMinutesCoordinator meetings,
+        DayDashboard current, Func<bool> stillSelected)
+    {
+        if (!current.CanRetryDay || !stillSelected()) return;
+        if (current.Review is { } review)
+        {
+            var details = (review.Uncertain ? "前一次请求可能已被处理，请先核对用量。\n" : "")
+                + $"请核对设置中的当前账号和文字服务 {review.Destination}。\n"
+                + $"将发送 {current.Day:yyyy-MM-dd} 的有效会议纪要，独立整理当日重点，可能再次产生费用。不会发送音频。";
+            if (!await DangerConfirmationDialog.ConfirmAsync(owner, "核对文字服务", details, "重新整理", danger: false)
+                || !stillSelected()) return;
+            await meetings.QueueReviewedDayAsync(current.Day, review.ReviewKey);
+            return;
+        }
+        if (current.Status == MinutesJobState.Uncertain && !await DangerConfirmationDialog.ConfirmAsync(owner, "重试当日重点",
+            "前一次当日重点可能已被服务处理。再次发送可能产生重复费用，是否继续？", "重试", danger: false)) return;
+        if (stillSelected()) await meetings.RetryDisplayedDayAsync(current);
+    }
+
     private void ShowAllActions_Click(object sender, RoutedEventArgs e) { _showAllActions = !_showAllActions; if (_dashboard is not null) Render(_dashboard); }
     private void Import_Click(object sender, RoutedEventArgs e) { if (_services?.IsReviewOnly != true) _import?.Invoke(); }
     private void Settings_Click(object sender, RoutedEventArgs e) => _settings();

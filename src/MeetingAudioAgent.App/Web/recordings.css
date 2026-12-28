@@ -35,6 +35,10 @@
 .list { border-bottom: 1px solid var(--sep); }
 .rec { display: grid; grid-template-columns: 20px minmax(0,1fr) auto; gap: 12px; align-items: center; min-height: 72px; padding: 12px 8px;
   border-top: 1px solid var(--sep); position: relative; outline: none; scroll-margin-block: 48px 80px; }
+/* Keep native keyboard navigation and listbox semantics while skipping off-screen layout.
+   Intrinsic content sizes exclude row padding and border. */
+#list.large-list .rec { content-visibility: auto; contain-intrinsic-block-size: auto 52px; }
+body.compact #list.large-list .rec { contain-intrinsic-block-size: auto 45px; }
 .rec:first-child { border-top: 0; }
 .rec:hover { background: var(--fill-2); }
 .rec:focus-visible { box-shadow: inset 0 0 0 2px var(--accent); }

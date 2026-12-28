@@ -43,6 +43,28 @@ public sealed class TextCompletionClient : ITextCompletionClient, IDisposable
         TextUsagePurpose purpose, TextUsageContext? context, CancellationToken ct) =>
         SendAsync(configuration, systemPrompt, userPrompt, null, false, purpose, context, ct);
 
+    internal const string CredentialChanged = "原任务的文字服务密钥已改变，或旧任务无法核对原账号。已停止发送。请恢复原密钥后重试，或核对当前服务后从头整理。";
+    internal TextApiConfiguration BindForGeneration(TextApiConfiguration configuration)
+    {
+        var current = TextServiceHistory.SavedBinding(credentials, configuration.BaseUrl, create: configuration.CredentialBinding is null);
+        if (current is null || configuration.CredentialBinding is { } expected && expected != current)
+            throw new GenerationFailureException(CredentialChanged);
+        return configuration with { CredentialBinding = current };
+    }
+
+    // Meeting questions do not have a queued job. Capture the same opaque account
+    // identity before local evidence lookup, not when the network slot opens.
+    internal TextApiConfiguration? BindForQuestion(TextApiConfiguration configuration)
+    {
+        if (TextServiceHistory.SavedScope(credentials, configuration.BaseUrl) is not { } scope
+            || !TextServiceHistory.For(credentials).TryCapture(scope, out var binding)
+            || configuration.CredentialBinding is { } expected && expected != binding) return null;
+        return configuration with { CredentialBinding = binding };
+    }
+
+    private static GenerationFailureException Blocked(string message, Exception? error = null) =>
+        new(message, inner: error) { BlockedBeforeSend = true };
+
     internal TextWorkloadSample StartWorkload() => limiter.StartWorkload();
     internal void CompleteWorkload(string group, int extractionCount, TimeSpan elapsed, TextWorkloadSample start) =>
         limiter.CompleteWorkload(group, extractionCount, elapsed, start);
@@ -82,12 +104,41 @@ public sealed class TextCompletionClient : ITextCompletionClient, IDisposable
         if (!string.IsNullOrEmpty(reasoning)) body["reasoning_effort"] = reasoning;
         var payload = body.ToJsonString();
         var retries = Math.Clamp(configuration.RateLimitRetries, 0, 5);
+        var history = TextServiceHistory.For(credentials);
+        if (ct.IsCancellationRequested) throw new TextRequestNotSentException(ct);
+        // Direct questions and explicit probes have no durable job. Pin their account
+        // before they enter the limiter, then re-read it when a slot actually opens.
+        string? originalScope = configuration.CredentialBinding is null
+            ? TextServiceHistory.Scope(endpoint, ReadApiKey(configuration.BaseUrl, endpoint, unsavedKey, isTest)) : null;
         for (var attempt = 0; ; attempt++)
         {
             using var lease = await limiter.AcquireAsync(ct);
             var key = ReadApiKey(configuration.BaseUrl, endpoint, unsavedKey, isTest);
+            var scope = TextServiceHistory.Scope(endpoint, key);
+            originalScope ??= scope;
+            if (originalScope != scope)
+                throw Blocked(attempt == 0
+                    ? "排队期间文字服务密钥已改变，未发送请求。请核对当前服务后重试。"
+                    : "文字服务密钥已改变，已停止本次限流重试，请检查设置后手动重试。");
+            void CheckAccount()
+            {
+                if (!history.TryReadForSend(scope, out var binding, out var paused))
+                    throw Blocked(TextServiceHistory.BindingStorageError);
+                if (configuration.CredentialBinding is { } expected && binding != expected)
+                    throw Blocked(CredentialChanged);
+                if (!isTest && paused is not null) throw Blocked(paused.Description);
+            }
+            CheckAccount();
             var modelForUsage = usageStore is null ? null : Sanitize(model, key);
-            if (context?.BeforeSend is { } beforeSend) await beforeSend(ct);
+            if (context?.BeforeSend is { } beforeSend)
+            {
+                await beforeSend(ct);
+                // A visibility or preference guard may await user work. Never dispatch a
+                // now-stale credential after the guard, even on the first attempt.
+                if (ReadApiKey(configuration.BaseUrl, endpoint, unsavedKey, isTest) != key)
+                    throw Blocked(CredentialChanged);
+                CheckAccount();
+            }
             using var request = new HttpRequestMessage(HttpMethod.Post, endpoint);
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
             request.Content = new StringContent(payload, Encoding.UTF8, "application/json");
@@ -127,19 +178,27 @@ public sealed class TextCompletionClient : ITextCompletionClient, IDisposable
                     Record(status, ApiRequestOutcome.Uncertain);
                     throw new GenerationFailureException("文字服务响应未完整接收，请确认后手动重试", uncertain: true, inner: ex);
                 }
-                var uncertain = status >= 500 || response.StatusCode == HttpStatusCode.RequestTimeout;
+                // A rejection carrying usage may already have been billed. Never replay it.
+                var rejection = !response.IsSuccessStatusCode && status is >= 400 and < 500
+                    ? ClassifyRejection(response.StatusCode, received) : default;
+                var uncertain = status >= 500 || response.StatusCode == HttpStatusCode.RequestTimeout || rejection.HasUsage;
+                if (rejection.Throttle == TextThrottle.QuotaExhausted)
+                {
+                    var pause = new TextServicePause(DateTimeOffset.UtcNow, status, rejection.PaymentRequired,
+                        Net.ServiceQuota.ResetHint(received, response.Headers.RetryAfter));
+                    history.Pause(scope, pause);
+                    Record(status, uncertain ? ApiRequestOutcome.Uncertain : ApiRequestOutcome.Rejected, received);
+                    throw new GenerationFailureException(pause.Description
+                        + (history.SessionOnly ? "暂停状态未能写入磁盘，仅本次运行有效。" : "")
+                        + (uncertain ? "本次请求已回传用量，请先核对账单。" : ""), uncertain: uncertain);
+                }
                 Record(status, response.IsSuccessStatusCode ? ApiRequestOutcome.Response : uncertain ? ApiRequestOutcome.Uncertain : ApiRequestOutcome.Rejected, received);
                 if (!response.IsSuccessStatusCode)
                 {
                     var reason = ProviderReason(received, key);
-                    if (response.StatusCode == HttpStatusCode.TooManyRequests)
+                    if (response.StatusCode == HttpStatusCode.TooManyRequests && !uncertain)
                     {
-                        var throttle = ClassifyThrottle(received);
-                        limiter.OnThrottle(throttle);
-                        if (throttle == TextThrottle.QuotaExhausted)
-                            throw new GenerationFailureException("文字服务额度已用尽（HTTP 429）"
-                                + Net.ServiceQuota.ResetHint(received, response.Headers.RetryAfter)
-                                + "。额度恢复后请手动重试失败的整理任务。" + reason);
+                        limiter.OnThrottle(rejection.Throttle);
                         if (attempt < retries)
                         {
                             var delay = response.Headers.RetryAfter?.Delta
@@ -172,6 +231,7 @@ public sealed class TextCompletionClient : ITextCompletionClient, IDisposable
                     if (string.IsNullOrWhiteSpace(answer)) throw new InvalidDataException("模型没有返回有效文字");
                     if (Sanitize(answer, key) != answer) throw new InvalidDataException("响应含有敏感凭证，已拒绝保存");
                     if (finish is not "stop") ApprovedMinutesTemplate.ReadJsonObject(answer, generated: true);
+                    history.Observe(scope, ApiModelCatalog.IsSafeId(model, key) ? model : null, isTest, startedUtc);
                     return answer;
                 }
                 catch (Exception ex) when (ex is FormatException or JsonException or KeyNotFoundException or InvalidOperationException or InvalidDataException)
@@ -180,22 +240,45 @@ public sealed class TextCompletionClient : ITextCompletionClient, IDisposable
         }
     }
 
-    private static TextThrottle ClassifyThrottle(string response)
+    private static (TextThrottle Throttle, bool PaymentRequired, bool HasUsage) ClassifyRejection(HttpStatusCode status, string response)
     {
+        var payment = status == HttpStatusCode.PaymentRequired;
         try
         {
             using var document = JsonDocument.Parse(response);
             var root = document.RootElement;
-            if (root.ValueKind != JsonValueKind.Object) return TextThrottle.Frequency;
-            if (Net.ServiceQuota.IsExhausted(root)) return TextThrottle.QuotaExhausted;
-            var container = root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object ? error : root;
-            if (!container.TryGetProperty("code", out var code) || code.ValueKind != JsonValueKind.String) return TextThrottle.Frequency;
-            var value = code.GetString()!;
-            if (value.Contains("Concurrent", StringComparison.OrdinalIgnoreCase) || value.Contains("Concurrency", StringComparison.OrdinalIgnoreCase))
-                return TextThrottle.Concurrency;
+            if (root.ValueKind == JsonValueKind.Object)
+            {
+                var container = root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object ? error : root;
+                string Field(string name) => container.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+                    ? value.GetString()! : "";
+                static bool BillingCode(string code) => code.Replace("_", "").Replace(".", "").ToLowerInvariant() is
+                    "arrearage" or "accountoverdue" or "accountarrearage" or "accountinarrears" or "insufficientbalance"
+                    or "paymentrequired" or "overduebalance" or "insufficientcredits" or "balanceinsufficient";
+                static bool ShortWindow(string code)
+                {
+                    var value = code.Replace("_", "").Replace(" ", "").ToLowerInvariant();
+                    return value.Contains("perminute") || value.Contains("persecond") || value.Contains("每分钟") || value.Contains("每秒");
+                }
+                static bool HasUsage(JsonElement value) => value.TryGetProperty("usage", out var usage) && usage.ValueKind != JsonValueKind.Null;
+                var code = Field("code");
+                var type = Field("type");
+                var hasUsage = HasUsage(root) || HasUsage(container);
+                payment |= BillingCode(code) || BillingCode(type);
+                // Some providers prefix even a requests-per-minute code with "QuotaExceeded".
+                static bool QuotaCode(string value) => value.Replace("_", "").Replace("-", "")
+                    .Contains("QuotaExceeded", StringComparison.OrdinalIgnoreCase);
+                var shortWindow = (QuotaCode(code) || QuotaCode(type)) &&
+                    (ShortWindow(code) || ShortWindow(type) || ShortWindow(Field("message")));
+                if (payment || !shortWindow && Net.ServiceQuota.IsExhausted(root))
+                    return (TextThrottle.QuotaExhausted, payment, hasUsage);
+                var concurrent = code.Contains("Concurrent", StringComparison.OrdinalIgnoreCase) ||
+                    code.Contains("Concurrency", StringComparison.OrdinalIgnoreCase);
+                return (concurrent ? TextThrottle.Concurrency : TextThrottle.Frequency, false, hasUsage);
+            }
         }
         catch (JsonException) { }
-        return TextThrottle.Frequency;
+        return (payment ? TextThrottle.QuotaExhausted : TextThrottle.Frequency, payment, false);
     }
 
     private string ReadApiKey(string baseUrl, Uri endpoint, string? unsavedKey, bool isTest)
@@ -204,13 +287,13 @@ public sealed class TextCompletionClient : ITextCompletionClient, IDisposable
         try
         {
             if (!isTest && TextApiEndpoint.Resolve(settings.TextApiBaseUrl) != endpoint)
-                throw new GenerationFailureException("文字整理服务地址已改变，请重新排队后再试");
+                throw Blocked("文字整理服务地址已改变，请重新排队后再试");
             key = string.IsNullOrWhiteSpace(unsavedKey) ? credentials.LoadTextApiKey(baseUrl) : unsavedKey.Trim();
         }
         catch (GenerationFailureException) { throw; }
         catch (Exception ex) when (ex is System.Security.Cryptography.CryptographicException or IOException or InvalidOperationException)
-        { throw new GenerationFailureException("无法读取当前文字服务的密钥，请在设置中重新保存 API Key", inner: ex); }
-        if (string.IsNullOrWhiteSpace(key)) throw new GenerationFailureException("尚未设置文字整理 API Key");
+        { throw Blocked("无法读取当前文字服务的密钥，请在设置中重新保存 API Key", ex); }
+        if (string.IsNullOrWhiteSpace(key)) throw Blocked("尚未设置文字整理 API Key");
         return SettingsService.ValidateTextApiKey(key);
     }
 
@@ -233,7 +316,7 @@ public sealed class TextCompletionClient : ITextCompletionClient, IDisposable
         try
         {
             using var doc = JsonDocument.Parse(response);
-            if (doc.RootElement.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
+            if (doc.RootElement.ValueKind == JsonValueKind.Object && doc.RootElement.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
                 && error.TryGetProperty("message", out var message) && message.ValueKind == JsonValueKind.String)
             {
                 var safe = Sanitize(message.GetString() ?? "", key);

@@ -31,6 +31,11 @@ public sealed class AppServices : IAsyncDisposable
     internal CalendarIntegration Calendar { get; }
     public RecordingCaptureController? Capture { get; }
     public bool IsReviewOnly { get; }
+    // Capturing to a journal can start immediately. Registering a finished file must
+    // wait for library migrations and recovery, including after an interrupted session.
+    internal Task<bool> CaptureRegistrationReady => Capture?.RegistrationReady ?? Task.FromResult(true);
+    internal CaptureStartup? CaptureStartup { get; }
+    private readonly bool _canWarmCapture;
     private readonly IAsrClient _asr;
     internal IAsrClient Asr => _asr;
     public AppServices(AppPaths paths, AppSettings? settings = null, IAsrClient? asr = null, IVoiceService? voice = null,
@@ -71,6 +76,20 @@ public sealed class AppServices : IAsyncDisposable
         if (enableCapture && !reviewOnly)
         {
             var preferences = new CapturePreferences(paths, Settings);
+            // Import and device discovery run concurrently. The first projection must already
+            // respect the persisted attribution switches, even when device discovery is slow.
+            try
+            {
+                var saved = preferences.Load();
+                ApplySpeakerOptions(saved);
+                // Leave first run, missing settings and legacy migration on the original window path.
+                _canWarmCapture = (!allowLegacyCaptureMigration || saved.LegacySettingsMigrated)
+                    && File.Exists(Path.Combine(paths.DataRoot, "capture-settings.json"));
+            }
+            catch (Exception error) when (MainWindow.IsCaptureInitializationError(error))
+            {
+                // The recorder reports the configuration error in the existing status panel.
+            }
             Capture = new RecordingCaptureController(
                 () =>
                 {
@@ -83,12 +102,21 @@ public sealed class AppServices : IAsyncDisposable
                     preferences.Save(options);
                     ApplySpeakerOptions(options);
                 },
-                async (recording, ct) => Engine.GetRecordingVisibility(
-                    await Engine.RegisterCapturedRecordingAsync(recording.ToCapturedAudio(), ct)) == RecordingVisibility.Library,
+                async (recording, ct) =>
+                {
+                    if (!await CaptureRegistrationReady.WaitAsync(ct).ConfigureAwait(false))
+                        throw new InvalidOperationException("资料库尚未就绪，已保留录音，等待下次启动。");
+                    var id = await Engine.RegisterCapturedRecordingAsync(recording.ToCapturedAudio(), ct).ConfigureAwait(false);
+                    return Engine.GetRecordingVisibility(id) == RecordingVisibility.Library;
+                },
                 Path.Combine(paths.DataRoot, "capture"), allowLegacyCaptureMigration)
                 { ArchiveLocation = () => Settings.OutputDirectory, ScreenCapture = Engine.ScreenCaptureAsync };
+            CaptureStartup = new(Capture, StartupTimeline.Mark);
         }
     }
+
+    internal bool CanWarmUpCapture(bool diagnostics) => !diagnostics && !IsReviewOnly && _canWarmCapture;
+
     private void ApplySpeakerOptions(RecordingCaptureOptions options)
     {
         Engine.SetDingTalkSpeakerLabelsEnabled(options.MeetingPageSpeakerLabelsEnabled);
@@ -99,11 +127,12 @@ public sealed class AppServices : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        var closing = CaptureStartup?.DrainAsync() ?? Task.CompletedTask;
         Calendar.Dispose();
         try
         {
             try { await Engine.StopScansAsync(); }
-            finally { if (Capture is not null) await Capture.DisposeAsync(); }
+            finally { await closing; }
         }
         finally
         {

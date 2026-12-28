@@ -406,6 +406,77 @@ public sealed partial class MeetingMinutesCoordinatorTests
         Assert.False(summary.CanUndoTitleBackfill);
     }
 
+    [Theory]
+    [InlineData("星环系统上线确认")]
+    [InlineData("晨光设备联调进度复核和版本发布计划评审会")] // exactly 20 characters
+    [InlineData("7142 控制器接口评审 FRAME 校验方案及测试记录")]
+    [InlineData("版次更新后控制器接口校验及联调工具 API7250Beta 设计文档")]
+    [InlineData("产品👩‍💻设计交互验收复盘与版本发布安排及现场记录")]
+    public void Generated_titles_keep_whole_words_and_are_not_expanded_to_a_longer_topic(string title)
+    {
+        var source = MeetingMinutesRepositoryTests.Source(Guid.NewGuid());
+        var artifact = GeneratedTitleArtifact(source, title, title + "的会议细节");
+        Assert.Equal(title, JsonNode.Parse(artifact.DataJson)!["title"]!.GetValue<string>());
+        Assert.Equal(title, artifact.Auxiliary.Title);
+        Assert.Equal(title, MeetingTitles.ExtractTitle(artifact, "飞书会议", "飞书会议.wav", legacy: false));
+    }
+
+    [Fact]
+    public void Invalid_generated_titles_fall_back_to_a_complete_topic_instead_of_a_fragment()
+    {
+        const string topic = "7142 控制器接口评审 FRAME 校验方案及测试记录";
+        var source = MeetingMinutesRepositoryTests.Source(Guid.NewGuid());
+        foreach (var title in new[] { "会议纪要", new string('甲', 241) })
+            Assert.Equal(topic, GeneratedTitleArtifact(source, title, topic).Auxiliary.Title);
+    }
+
+    [Fact]
+    public async Task Switching_between_saved_versions_preserves_the_original_and_the_new_full_title()
+    {
+        const string oldTitle = "7142 控制器接口评审 FRAME 校";
+        const string newTitle = "7142 控制器接口评审 FRAME 校验方案及测试记录";
+        await using var h = new Host();
+        var id = h.Seed(RecordingState.Completed, name: "企业微信-会议.wav");
+        await h.Start(backfillTitles: false);
+        var oldVersion = await StoreLegacyMinutes(h, id, oldTitle);
+        await h.Restart();
+        Assert.Equal(oldTitle, (await h.Minutes.GetMeetingAsync(id)).Meeting.Title);
+        h.Generator.CreateArtifact = source => GeneratedTitleArtifact(source, newTitle, newTitle + "的细节");
+        await h.Minutes.QueueMeetingAsync(id, force: true);
+        await Until(async () => (await h.Minutes.GetMeetingAsync(id)).CurrentVersion?.Id != oldVersion.Id);
+        var generated = await h.Minutes.GetMeetingAsync(id);
+        Assert.Equal(newTitle, generated.Meeting.Title);
+
+        await h.Restart();
+        await h.Minutes.UseMinutesVersionAsync(id, oldVersion.Id);
+        var legacy = await h.Minutes.GetMeetingAsync(id);
+        Assert.Equal(oldTitle, legacy.Meeting.Title);
+        Assert.Equal(oldTitle, legacy.CurrentVersion!.Artifact.Auxiliary.Title);
+        await h.Minutes.UseMinutesVersionAsync(id, generated.CurrentVersion!.Id);
+        Assert.Equal(newTitle, (await h.Minutes.GetMeetingAsync(id)).Meeting.Title);
+        Assert.Equal(1, h.Generator.MeetingRequests);
+        Assert.Equal(0, h.Asr.Requests);
+    }
+
+    private static MinutesArtifact GeneratedTitleArtifact(MeetingTranscript source, string title, string topic)
+    {
+        var facts = new JsonObject
+        {
+            ["title"] = title,
+            ["topics"] = new JsonArray(new JsonObject
+            {
+                ["id"] = "P1", ["title"] = topic, ["refs"] = new JsonArray(source.Lines[0].Id)
+            }),
+            ["items"] = new JsonArray(new JsonObject
+            {
+                ["topic_id"] = "P1", ["kind"] = "report", ["text"] = "确认测试安排", ["evidence"] = new JsonArray()
+            }),
+            ["tasks"] = new JsonArray()
+        };
+        var data = MinutesPresentation.BuildLocal(source, new MinutesSpeakerLabels(source.Lines, confirmedOnly: true), facts);
+        return ApprovedMinutesTemplate.Rebuild(data.ToJsonString(), source, new MeetingAuxiliary("", "", [], []));
+    }
+
     [Fact]
     public void Backfill_uses_at_most_twenty_complete_text_elements()
     {
@@ -1194,6 +1265,36 @@ public sealed partial class MeetingMinutesCoordinatorTests
         Assert.Equal(Path.Combine(folder, "会议纪要.html"), detail.Meeting.ArchiveTargetPath);
         await h.Engine.RefreshExportsAsync(id);
         Assert.Equal(folder, Path.GetDirectoryName(TranscriptFile(h)));
+    }
+
+    [Fact]
+    public async Task Archive_restart_rechecks_every_batch_without_rewriting_manual_edits_or_reissuing_generation()
+    {
+        await using var h = new Host();
+        var ids = Enumerable.Range(0, 10)
+            .Select(i => h.Seed(RecordingState.Completed, name: $"20261126_10{i:00}00_会议{i}.wav")).ToArray();
+        await h.Start(archiveMinutes: true, backfillTitles: false);
+        foreach (var id in ids)
+        {
+            await h.Minutes.QueueMeetingAsync(id);
+            await Until(async () => (await h.Minutes.GetMeetingAsync(id)).Meeting.ArchiveTargetPath is not null);
+        }
+        var paths = (await h.Minutes.GetMeetingSummariesAsync()).ToDictionary(m => m.Id, m => m.ArchiveTargetPath!);
+        Assert.Equal(ids.Length, paths.Values.Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        await h.Minutes.DisposeAsync();
+        var edited = paths[ids.Max()];
+        File.AppendAllText(edited, "人工备注");
+        var bytes = paths.ToDictionary(pair => pair.Key, pair => File.ReadAllBytes(pair.Value));
+
+        h.Generator.TemplateVersion = MinutesGenerator.SpeakerCodeTemplateVersion;
+        await h.Start(archiveMinutes: true, backfillTitles: false);
+        await Until(async () => (await h.Minutes.GetMeetingSummariesAsync()).Count(m => m.ArchiveTargetPath is not null) == ids.Length);
+        foreach (var row in await h.Minutes.GetMeetingSummariesAsync())
+        {
+            Assert.Equal(paths[row.Id], row.ArchiveTargetPath);
+            Assert.Equal(bytes[row.Id], File.ReadAllBytes(paths[row.Id]));
+        }
+        Assert.Equal(ids.Length, h.Generator.MeetingRequests);
     }
 
     [Fact]

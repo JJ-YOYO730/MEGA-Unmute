@@ -50,7 +50,7 @@ internal sealed partial class MinutesArchive(string dataRoot)
         var root = ArchiveRoot(outputDirectory);
         lock (Gate)
         {
-            var entry = FindEntry(ReadIndex(), root, version.MeetingId);
+            var entry = ReadEntry(root, version.MeetingId);
             if (entry is null || entry.Retired.Length != 0 || entry.Current.Before != default
                 || entry.Current.Digests.Html != ArchiveContent.For(version).Digests.Html) return null;
             return ReadDigests(root, entry.Current.Location).Html == entry.Current.Digests.Html ? root : null;
@@ -75,27 +75,31 @@ internal sealed partial class MinutesArchive(string dataRoot)
     }
 
     internal string? Find(string outputDirectory, DateOnly? meetingDay, string title, MinutesVersion version,
-        string? legacyDirectory = null, TimeOnly? startTime = null, long? durationMs = null, MinutesArtifact? savedArtifact = null)
+        string? legacyDirectory = null, TimeOnly? startTime = null, long? durationMs = null, MinutesArtifact? savedArtifact = null,
+        Func<MinutesVersion>? presentIfNeeded = null)
     {
         if (version.IsPartial)
             return null;
 
         var root = ArchiveRoot(outputDirectory);
         var requested = RequestedLocation(meetingDay, startTime, title);
+        if (presentIfNeeded is not null)
+        {
+            // The stable old-template branch only inspects the existing location. Defer the
+            // frozen transcript and speaker map until required, and keep SQLite outside Gate.
+            lock (Gate)
+                if (TryReuseTracked(root, requested, ReadEntry(root, version.MeetingId), out var existing))
+                    return existing;
+            version = presentIfNeeded();
+        }
         lock (Gate)
         {
+            // Re-read after presentation. A migration must always use a fresh writable index.
             var entries = ReadIndex();
             var previous = FindEntry(entries, root, version.MeetingId);
-            if (previous?.Hidden == true) return null;
+            if (TryReuseTracked(root, requested, previous, out var existing)) return existing;
             if (previous is not null)
             {
-                if (!Directory.Exists(root) || !IsPlainPath(root)) return null;
-                if (SameLocation(previous.Current.Location, requested)
-                    && previous.Current.Before == default && previous.Retired.Length == 0
-                    && File.Exists(HtmlPath(root, previous.Current.Location))
-                    && IsPlainPath(HtmlPath(root, previous.Current.Location)))
-                    return root;
-
                 foreach (var source in previous.Retired.Prepend(previous.Current))
                     if (ReadOwnedHtml(root, source) is { } bytes)
                         return StoreHtml(entries, root, version.MeetingId, requested, previous, bytes);
@@ -124,6 +128,19 @@ internal sealed partial class MinutesArchive(string dataRoot)
                 ? StoreHtml(entries, root, version.MeetingId, requested, new(root, version.MeetingId, match, target, []), owned)
                 : null;
         }
+    }
+
+    private static bool TryReuseTracked(string root, ArchiveLocation requested, ArchiveEntry? previous, out string? result)
+    {
+        result = null;
+        if (previous is null) return false;
+        if (previous.Hidden || !Directory.Exists(root) || !IsPlainPath(root)) return true;
+        if (!SameLocation(previous.Current.Location, requested) || previous.Current.Before != default
+            || previous.Retired.Length != 0) return false;
+        var html = HtmlPath(root, previous.Current.Location);
+        if (!File.Exists(html) || !IsPlainPath(html)) return false;
+        result = root;
+        return true;
     }
 
     private string StoreHtml(List<ArchiveEntry> entries, string root, Guid id, ArchiveLocation requested,
@@ -201,7 +218,7 @@ internal sealed partial class MinutesArchive(string dataRoot)
         string? html = null;
         lock (Gate)
         {
-            if (FindEntry(ReadIndex(), Path.GetFullPath(directory), meetingId) is { Hidden: false } entry)
+            if (ReadEntry(Path.GetFullPath(directory), meetingId) is { Hidden: false } entry)
                 html = HtmlPath(entry.Root, entry.Current.Location);
         }
         if (html is null)
@@ -371,12 +388,29 @@ internal sealed partial class MinutesArchive(string dataRoot)
     private static ArchiveEntry? FindEntry(List<ArchiveEntry> entries, string root, Guid meetingId) =>
         entries.Find(entry => entry.Current.Location.FileName is not null && entry.MeetingId == meetingId && FileNames.Equals(entry.Root, root));
 
-    private List<ArchiveEntry> ReadIndex()
+    private FileStream? OpenIndex()
     {
         try
         {
             if (!IsPlainPath(indexPath)) throw new IOException("会议纪要归档索引路径已被链接占用。");
-            var entries = JsonSerializer.Deserialize<List<ArchiveEntry>>(File.ReadAllText(indexPath));
+            return File.OpenRead(indexPath);
+        }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+    }
+
+    private List<ArchiveEntry> ReadIndex()
+    {
+        using var stream = OpenIndex();
+        return stream is null ? [] : ParseIndex(stream);
+    }
+
+    private static List<ArchiveEntry> ParseIndex(Stream stream)
+    {
+        try
+        {
+            using var reader = new StreamReader(stream);
+            var entries = JsonSerializer.Deserialize<List<ArchiveEntry>>(reader.ReadToEnd());
             if (entries is null || entries.Any(entry => entry is null || entry.MeetingId == Guid.Empty || string.IsNullOrWhiteSpace(entry.Root)
                 || !Path.IsPathFullyQualified(entry.Root) || !FileNames.Equals(Path.GetFullPath(entry.Root), entry.Root)
                 || entry.Requested is null || entry.Current is null
@@ -386,8 +420,6 @@ internal sealed partial class MinutesArchive(string dataRoot)
                 throw new IOException("会议纪要归档索引内容无效。");
             return entries;
         }
-        catch (FileNotFoundException) { return []; }
-        catch (DirectoryNotFoundException) { return []; }
         catch (JsonException error) { throw new IOException("会议纪要归档索引内容无效。", error); }
     }
 

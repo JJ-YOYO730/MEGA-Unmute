@@ -325,7 +325,7 @@ public static class SmokeTestRunner
             {
                 await CaptureFreshSetupAsync(directory, fake);
                 if (fake.RequestCount != 2) throw new InvalidOperationException("全新用户设置检查意外增加了转写请求。");
-                checks.Add("全新用户配置默认今日主页；基础设置保留，组件与人物模型就绪，高级项折叠，自动上传默认关闭");
+                checks.Add("全新配置打开今日页，音频和人物模型就绪，两项自动处理沿用默认值，无密钥时等待配置且没有提交请求");
             }
             await TranscriptEditingSmokeChecks.VerifyAsync(window, services, directory, checks);
             await WriteSuccessAsync();
@@ -531,11 +531,22 @@ public static class SmokeTestRunner
             preview.Show();
             await preview.InitializeAsync();
             await preview.ComponentCheck.WaitAsync(TimeSpan.FromSeconds(30));
-            if (preview.Pages.SelectedIndex != (int)AppPage.Today || services.Settings.InputDirectories.Count != 0 || services.Settings.AutoProcessNewRecordings || services.Settings.AutoGenerateMinutes ||
+            // Since 0.31.21.10 both automatic switches start on. A fresh installation
+            // has no saved credential or input directory and must not send a request.
+            var state = AutomaticProcessing.Describe(services.Settings, services.SettingsService.HasApiKey,
+                services.SettingsService.HasTextApiKey, services.Engine.IsPaused);
+            if (!services.Settings.AutoProcessNewRecordings || !services.Settings.AutoGenerateMinutes ||
+                !services.Settings.ArchiveImportedAudio || services.SettingsService.HasApiKey ||
+                services.SettingsService.HasTextApiKey || state.Label != "等待配置" || !state.NeedsSetup)
+                throw new InvalidOperationException("全新配置的自动处理、凭据或等待配置状态不符合预期。");
+            if (preview.Pages.SelectedIndex != (int)AppPage.Today || services.Settings.InputDirectories.Count != 0 ||
                 services.Settings.FfmpegPath is not null || services.Settings.ModelPath is not null ||
-                services.SettingsService.HasApiKey || preview.Settings.AdvancedSettings.IsExpanded ||
-                !preview.Settings.ComponentStatus.Text.Contains("音频处理已就绪") || !preview.Settings.ComponentStatus.Text.Contains("人物识别已就绪"))
-                throw new InvalidOperationException("全新用户的基础设置、随附组件或默认上传状态不符合预期。");
+                preview.Settings.AdvancedSettings.IsExpanded || services.Settings.EnableLongMeetingSplit ||
+                !string.IsNullOrWhiteSpace(services.Settings.MinutesGlossary) || !string.IsNullOrWhiteSpace(services.Settings.TextBackupModel))
+                throw new InvalidOperationException("全新配置的首页、目录、备用模型或高级设置不符合预期。");
+            if (!preview.Settings.ComponentStatus.Text.Contains("音频处理已就绪") ||
+                !preview.Settings.ComponentStatus.Text.Contains("人物识别已就绪"))
+                throw new InvalidOperationException("全新配置未发现随附音频组件或人物模型。");
             foreach (var (width, height) in new[] { (1320, 880), (1050, 700) })
             {
                 preview.Width = width; preview.Height = height; preview.SelectPage(3);

@@ -6,9 +6,43 @@ namespace MeetingAudioAgent.App.Views;
 
 public partial class RecordingDetailView
 {
-    private (Guid RecordingId, string Label, HashSet<Guid> LineIds)? _participantFilter;
+    private (Guid RecordingId, string Label, HashSet<Guid> LineIds, SpeakerReviewKind? Kind)? _participantFilter;
 
-    internal Guid? ShowParticipantLines(Guid recordingId, string label, IReadOnlyList<Guid> ids)
+    private static string SpeakerGroupName(SpeakerReviewKind kind) => kind switch
+    {
+        SpeakerReviewKind.Manual => "人工确认",
+        SpeakerReviewKind.Voice => "声纹匹配",
+        SpeakerReviewKind.Inherited => "同组继承",
+        SpeakerReviewKind.Page => "页面标注",
+        SpeakerReviewKind.Candidate => "候选待核对",
+        SpeakerReviewKind.Conflict => "识别依据冲突",
+        _ => "未确定姓名"
+    };
+
+    private static object? SpeakerReport(TranscriptDocument doc)
+    {
+        if (doc.SpeakerReview is not { } report) return null;
+        var counts = doc.Utterances.CountBy(report.Kind).ToDictionary();
+        SpeakerReviewKind[] order = [SpeakerReviewKind.Conflict, SpeakerReviewKind.Candidate, SpeakerReviewKind.Unknown,
+            SpeakerReviewKind.Manual, SpeakerReviewKind.Voice, SpeakerReviewKind.Inherited, SpeakerReviewKind.Page];
+        return new
+        {
+            report.Evidence, report.Detail,
+            groups = order.Where(counts.ContainsKey).Select(kind =>
+                new { key = kind.ToString(), label = SpeakerGroupName(kind), count = counts[kind] }).ToArray()
+        };
+    }
+
+    private void FilterSpeakerReview(TranscriptDocument doc, string? key)
+    {
+        if (doc.SpeakerReview is not { } report || !Enum.TryParse<SpeakerReviewKind>(key, out var kind) || !Enum.IsDefined(kind))
+            throw new InvalidOperationException("请重新打开识别情况。");
+        var ids = doc.Utterances.Where(l => report.Kind(l) == kind).Select(l => l.Id).ToArray();
+        if (ShowParticipantLines(doc.Recording.Id, SpeakerGroupName(kind), ids, kind) == null)
+            throw new InvalidOperationException("当前分类已无可核对的发言。");
+    }
+
+    internal Guid? ShowParticipantLines(Guid recordingId, string label, IReadOnlyList<Guid> ids, SpeakerReviewKind? kind = null)
     {
         if (_document is not { } document || document.Recording.Id != recordingId || ids.Count == 0) return null;
 
@@ -20,7 +54,8 @@ public partial class RecordingDetailView
             LeaveMicrophoneReview();
             UpdateSpeechOptions(document);
         }
-        _participantFilter = (recordingId, label, requested);
+        _participantFilter = (recordingId, label, requested, kind);
+        PushReviewFilter();
         RefreshNames();
         return first.Id;
     }
@@ -50,6 +85,12 @@ public partial class RecordingDetailView
             return rows;
         }
 
+        // A confirmation or undo can move the sentence to a different group during review.
+        if (filter.Kind is { } kind && document.SpeakerReview is { } report)
+        {
+            filter.LineIds = document.Utterances.Where(l => report.Kind(l) == kind).Select(l => l.Id).ToHashSet();
+            _participantFilter = filter;
+        }
         var matches = rows.Where(row => filter.LineIds.Contains(row.Model.Id)).ToList();
         ParticipantFilterLabel.Text = $"{filter.Label} · {matches.Count} 句";
         ParticipantFilterBanner.Visibility = Visibility.Visible;

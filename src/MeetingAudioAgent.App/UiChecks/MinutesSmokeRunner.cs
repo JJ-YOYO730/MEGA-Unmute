@@ -106,8 +106,7 @@ internal static class MinutesSmokeRunner
             Require(asr.Calls == 2, "重试纪要重新调用了ASR");
             var archive = (await WaitAsync(services, recording.Id, d => d.Meeting.ArchiveDirectory is not null)).Meeting.ArchiveDirectory!;
             const string archiveWeek = "2026-11-16至2026-11-22";
-            const string archiveStem = "2026-11-17 09-30 接口方案评审";
-            var archivedHtml = Path.Combine(archive, archiveWeek, archiveStem, "2026-11-17_接口方案评审_会议纪要.html");
+            var archivedHtml = Path.Combine(archive, archiveWeek, "2026-11-17 星期二", "09-30 接口方案评审", "会议纪要.html");
             Require(archive == Path.GetFullPath(settings.OutputDirectory)
                 && File.Exists(archivedHtml) && await File.ReadAllTextAsync(archivedHtml) == complete.CurrentVersion!.Artifact.Html
                 && !File.Exists(Path.ChangeExtension(archivedHtml, ".txt")),

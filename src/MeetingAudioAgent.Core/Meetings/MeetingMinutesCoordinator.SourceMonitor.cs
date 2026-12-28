@@ -56,13 +56,28 @@ public sealed partial class MeetingMinutesCoordinator
                         changed |= ProcessPendingDayDigests(lifetime.Token);
                         if (archiveMinutes)
                         {
-                            var excluded = engine.ExcludedMeetingIds();
-                            IEnumerable<StoredMeeting> candidates = scanned ? VisibleStoredMeetings() : archives
-                                .Where(entry => entry.Value.Error is not null)
-                                .Where(entry => !excluded.Contains(entry.Key))
-                                .Select(entry => repository.GetMeeting(entry.Key)).OfType<StoredMeeting>();
-                            foreach (var meeting in candidates)
-                                changed |= ReconcileArchive(meeting, backgroundScan: true, startup: previous is null && !settingsChanged);
+                            // Check archive metadata first. Loading every unrelated transcript here
+                            // would cancel out the benefit of a one-recording source update.
+                            var retry = archives.Where(entry => entry.Value.Error is not null).Select(entry => entry.Key).ToArray();
+                            if (scanned)
+                                retry = VisibleMeetingHeaders().Where(meeting => meeting.CurrentVersionId.HasValue
+                                    && (!archives.TryGetValue(meeting.Id, out var state) || state.Error is not null
+                                        || state.Key != ArchiveKeyFor(meeting))).Select(meeting => meeting.Id).ToArray();
+                            else if (retry.Length > 0)
+                                retry = retry.Except(engine.ExcludedMeetingIds()).ToArray();
+                            if (retry.Length > 0)
+                            {
+                                // Keep the repository's ORDER BY id across batches. A startup pass
+                                // must not retain every archived transcript at the same time.
+                                var scan = minutesArchive.OpenScan();
+                                foreach (var batch in retry.Order().Chunk(8))
+                                {
+                                    lifetime.Token.ThrowIfCancellationRequested();
+                                    foreach (var meeting in repository.GetMeetingsById(batch))
+                                        changed |= ReconcileArchive(meeting, backgroundScan: true,
+                                            startup: previous is null && !settingsChanged, scan: scan);
+                                }
+                            }
                         }
                         // Keep the pre-read version so that a commit during this scan triggers the next one.
                         previous = current;

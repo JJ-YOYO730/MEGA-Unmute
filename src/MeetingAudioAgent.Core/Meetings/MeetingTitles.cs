@@ -8,7 +8,8 @@ namespace MeetingAudioAgent.Core.Meetings;
 
 public static partial class MeetingTitles
 {
-    private const int MaxLength = 20;
+    private const int LegacyMaxLength = 20;
+    private const int MaxGeneratedLength = 240;
 
     internal static string Original(StoredMeeting meeting) =>
         string.IsNullOrWhiteSpace(meeting.Capture?.Title) ? Path.GetFileNameWithoutExtension(meeting.RecordingName) : meeting.Capture.Title.Trim();
@@ -67,46 +68,48 @@ public static partial class MeetingTitles
             || MinutesPresentation.IsHistoricalFallback(version))
             return null;
 
-        var proposed = ExtractTitle(version.Artifact, original, meeting.RecordingName);
+        var proposed = ExtractTitle(version.Artifact, original, meeting.RecordingName, legacy: !version.UseFullTitle);
         if (proposed is null && meeting.TitleBackfill is { } previous
             && previous.SourceSpeakerExclusionVersion == version.SourceSpeakerExclusionVersion)
             proposed = previous.SuggestedTitle;
         return new(original, proposed, version.Id, SourceSpeakerExclusionVersion: version.SourceSpeakerExclusionVersion);
     }
 
-    internal static string? ExtractTitle(MinutesArtifact artifact, string original, string recordingName)
+    internal static string? ExtractTitle(MinutesArtifact artifact, string original, string recordingName, bool legacy = true)
     {
         JsonObject? data = null;
         try { data = JsonNode.Parse(artifact.DataJson) as JsonObject; }
         catch (JsonException) { /* A legacy artifact may only have its saved plain-text representation. */ }
 
-        if (UsableTitle(Untruncated(artifact.Auxiliary.Title, data), original, recordingName) is { } saved) return saved;
-        if (data is not null && TitleFromData(data, original, recordingName) is { } title) return title;
+        if (UsableTitle(artifact.Auxiliary.Title, original, recordingName, legacy, data) is { } saved) return saved;
+        if (data is not null && TitleFromData(data, original, recordingName, legacy) is { } title) return title;
 
         using var reader = new StringReader(artifact.PlainText ?? "");
         for (var index = 0; index < 6 && reader.ReadLine() is { } line; index++)
         {
             var match = PlainTextHeading().Match(line);
-            if (match.Success && UsableTitle(match.Groups["title"].Value, original, recordingName) is { } heading) return heading;
+            if (match.Success && UsableTitle(match.Groups["title"].Value, original, recordingName, legacy) is { } heading) return heading;
         }
         return null;
     }
 
-    internal static string? TitleFromData(JsonObject data, string original, string recordingName)
+    internal static string? TitleFromData(JsonObject data, string original, string recordingName, bool legacy = false)
     {
-        if (UsableTitle(Untruncated(Text(data), data), original, recordingName) is { } title) return title;
+        if (UsableTitle(Text(data), original, recordingName, legacy, data) is { } title) return title;
 
         foreach (var group in new[] { "topics", "chapters" })
         {
             if (data[group] is not JsonArray headings) continue;
             foreach (var heading in headings.OfType<JsonObject>())
-                if (UsableTitle(Text(heading), original, recordingName) is { } topic) return topic;
+                if (UsableTitle(Text(heading), original, recordingName, legacy) is { } topic) return topic;
         }
         return null;
     }
 
-    private static string? UsableTitle(string? value, string original, string recordingName)
+    private static string? UsableTitle(string? value, string original, string recordingName, bool legacy,
+        JsonObject? data = null)
     {
+        if (legacy) value = Untruncated(value, data);
         if (string.IsNullOrWhiteSpace(value)) return null;
         var text = MinutesIdentityText.Clean(Whitespace().Replace(value, " ").Trim());
         text = text.Trim(' ', '。', '.', '！', '!', '？', '?', '，', ',', '；', ';', '：', ':');
@@ -117,7 +120,10 @@ public static partial class MeetingTitles
 
         var boundaries = StringInfo.ParseCombiningCharacters(text);
         if (boundaries.Length < 2) return null;
-        return boundaries.Length <= MaxLength ? text : Shorten(text, boundaries[MaxLength]);
+        // For new minutes, fall back to a complete topic if the model returned a paragraph.
+        // The archive already limits folder names independently of the displayed title.
+        if (!legacy) return boundaries.Length <= MaxGeneratedLength ? text : null;
+        return boundaries.Length <= LegacyMaxLength ? text : Shorten(text, boundaries[LegacyMaxLength]);
     }
 
     /// <summary>Cuts a long title without splitting a Latin word or number and without ending on a joining word.</summary>
@@ -144,7 +150,7 @@ public static partial class MeetingTitles
     }
 
     /// <summary>
-    /// Earlier versions stored a title cut at <see cref="MaxLength"/> characters. When that title is the start of a
+    /// Earlier versions stored a title cut at <see cref="LegacyMaxLength"/> characters. When that title is the start of a
     /// longer section heading, use the heading so it can be shortened at a sensible place.
     /// </summary>
     private static string? Untruncated(string? title, JsonObject? data)

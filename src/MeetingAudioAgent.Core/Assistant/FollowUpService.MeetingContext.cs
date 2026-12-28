@@ -123,17 +123,64 @@ public sealed partial class FollowUpService
         return latest is null ? [] : FollowUpEvidenceAnalysis.DecisionChanges(latest, earlier);
     }
 
-    public Task<FollowUpAnswer> AskAsync(string question, Guid? meetingId = null, string? project = null, CancellationToken ct = default) =>
-        Task.Run(() => AskCoreAsync(question, meetingId, project, ct), ct);
+    public async Task<FollowUpAnswer> AskAsync(string question, Guid? meetingId = null, string? project = null, CancellationToken ct = default) =>
+        (await StableAnswerAsync(question, meetingId, project, ct).ConfigureAwait(false)).Answer;
 
-    private async Task<FollowUpAnswer> AskCoreAsync(string question, Guid? meetingId, string? project, CancellationToken ct)
+    private Dictionary<Guid, string> LiveSourceRevisions() => lookupStore is not null && File.Exists(lookupStore.Paths.DatabasePath)
+        ? lookupStore.ReadSourceRevisions() : new();
+
+    private async Task<Dictionary<Guid, string>?> PrepareSourcesAsync(CancellationToken ct) =>
+        prepareEvidence is null ? LiveSourceRevisions() : await prepareEvidence(ct).ConfigureAwait(false);
+
+    private static readonly FollowUpAnswer UpdatingAnswer = new("会议正在更新，请稍后重新查询。", []);
+    private readonly Func<Dictionary<Guid, string>>? readMeetingRowVersions;
+    private readonly record struct QuestionVersion(string? Recording, string? Transcript, Guid? Minutes,
+        string? Presentation, string? Project);
+    private sealed record CheckedAnswer(FollowUpAnswer Answer, Func<bool> StillCurrent,
+        IReadOnlyDictionary<Guid, QuestionVersion>? Versions = null);
+
+    private Task<CheckedAnswer> StableAnswerAsync(string question, Guid? meetingId, string? project, CancellationToken ct,
+        bool forText = false) =>
+        Task.Run(async () =>
+        {
+            question = RequiredText(question, "请填写要查询的会议问题。", 1000);
+            // Exclusion edits by other writers can precede the next change notification.
+            // Compare the committed recording stamps before admitting a cache hit, at
+            // the end of the read and again before using evidence outside this process.
+            for (var retry = 0; retry < 2; retry++)
+            {
+                var before = await PrepareSourcesAsync(ct).ConfigureAwait(false);
+                if (before is null) continue;
+                var revision = Volatile.Read(ref sourceCacheRevision);
+                var rows = forText ? readMeetingRowVersions?.Invoke() : null;
+                var summaries = await getSummaries(ct).ConfigureAwait(false);
+                var projects = repository.Read(db => db.Projects(), EmptyProjects);
+                var answer = await AskCoreAsync(question, meetingId, project, before, summaries, projects, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                var ids = answer.Findings.SelectMany(f => f.Evidence).Select(e => e.MeetingId).Distinct().ToArray();
+                // A persisted title or project can change before a cache notification.
+                // Keep the live visibility and notification check last, just before sending.
+                bool Current() => (!forText || SameRevisions(projects, repository.Read(db => db.Projects(), EmptyProjects))
+                        && (rows is null || SameRevisions(rows, readMeetingRowVersions!())))
+                    && IsEvidenceCurrent(before, revision, ids);
+                if (!Current()) continue;
+                if (!forText) return new CheckedAnswer(answer, Current);
+                var relevant = ids.ToHashSet();
+                var versions = summaries.Where(summary => relevant.Contains(summary.Id)).ToDictionary(summary => summary.Id,
+                    summary => new QuestionVersion(before.GetValueOrDefault(summary.Id), summary.SourceInputVersion,
+                        summary.CurrentVersionId, summary.MinutesPresentationVersion, projects.GetValueOrDefault(summary.Id)));
+                return new CheckedAnswer(answer, Current, versions);
+            }
+            return new CheckedAnswer(UpdatingAnswer, () => false);
+        }, ct);
+
+    private async Task<FollowUpAnswer> AskCoreAsync(string question, Guid? meetingId, string? project, Dictionary<Guid, string> stamps,
+        IReadOnlyList<MeetingSummary> summaries, IReadOnlyDictionary<Guid, string> projects, CancellationToken ct)
     {
-        question = RequiredText(question, "请填写要查询的会议问题。", 1000);
-        var summaries = await getSummaries(ct).ConfigureAwait(false);
-        var projects = repository.Read(db => db.Projects(), EmptyProjects);
         var selected = meetingId is { } id ? summaries.FirstOrDefault(meeting => meeting.Id == id) : null;
         if (meetingId is not null && selected is null) return new("所选会议当前不可用。", []);
-        var previous = Regex.IsMatch(question, "上次|上一场|上一次|前一次|上回");
+        var timeline = WantsTimeline(question);
+        var previous = !timeline && Regex.IsMatch(question, "上次|上一场|上一次|前一次|上回");
         var reason = Regex.IsMatch(question, "为什么|为何|什么原因|依据|理由");
         var decision = reason || Regex.IsMatch(question, "怎么定|这么定|如何定|定了什么|决定|结论|方案|共识");
         project = string.IsNullOrWhiteSpace(project) ? null : project.Trim();
@@ -163,14 +210,36 @@ public sealed partial class FollowUpService
         }
         else if (selected is not null) scope = scope.Where(meeting => meeting.Id == selected.Id);
 
-        var sources = await LoadMeetingsAsync(scope.ToArray(), ct).ConfigureAwait(false);
+        var scoped = scope.OrderByDescending(item => item.StartUtc).ToArray();
+        if (scoped.Length == 0) return new("所选范围未找到可查询的会议。", []);
+        if (WantsOpenPromises(question)) return await OpenPromisesAsync(question, project, scoped, ct).ConfigureAwait(false);
+        var query = LookupTerms(question, project, timeline);
+        var matcher = new LookupMatcher(query);
+        if (!decision && !timeline && matcher.Length != 0)
+            return await FindQuotesAsync(scoped, matcher, false, stamps, ct).ConfigureAwait(false);
+        if (timeline && matcher.Length != 0 && scoped.Length > 6 && lookupStore is not null
+            && readImportedRevisions is not null && File.Exists(lookupStore.Paths.DatabasePath))
+        {
+            // A decision can use a term absent from its quotes. Only prune meetings
+            // with neither a usable decision nor an original/edited transcript hit.
+            var candidates = scoped.Where(m => !m.MayHaveDecisionEvidence).Select(m => m.Id);
+            var bounds = lookupStore.ReadLookupBounds(candidates, readImportedRevisions(),
+                matcher.Score, matcher.Maximum, ct);
+            scoped = scoped.Where(m => !bounds.TryGetValue(m.Id, out var score) || score > 0).ToArray();
+            if (scoped.Length == 0) return DecisionTimeline([], matcher, project, ct);
+        }
+        var sources = await LoadMeetingsAsync(scoped, ct, stamps).ConfigureAwait(false);
         if (sources.Count == 0) return new("所选范围未找到可查询的会议。", []);
-        var query = LookupTerms(question, project);
+        if (timeline) return DecisionTimeline(sources, matcher, project, ct);
         if (decision)
         {
-            var possible = sources.SelectMany(FollowUpEvidenceAnalysis.Decisions).ToArray();
-            var matches = possible.Select(point => (Point: point, Score: Relevance(point.Text + string.Join("", point.Evidence.Select(evidence => evidence.OriginalText)), query)))
-                .Where(match => query.Length == 0 || match.Score > 0).Select(match => match.Point).ToArray();
+            var possible = sources.SelectMany(source => FollowUpEvidenceAnalysis.Decisions(source)
+                .Select(point => (Point: point, Revisions: source.DecisionCorrections(point))));
+            var matches = possible.Where(item => query.Length == 0 || matcher.Score(item.Point.Text
+                    + string.Join("", item.Point.Evidence.Select(e => e.OriginalText))) > 0
+                    || item.Revisions.Length > 0 && matcher.Score(item.Revisions) > 0)
+                .Select(item => item.Revisions.Length == 0 ? item.Point
+                    : item.Point with { Text = "待核对 · 修订稿  " + item.Revisions, MatchedCorrection = true }).ToArray();
             if (reason)
             {
                 var explained = matches.Where(point => point.Evidence.Any(evidence => FollowUpEvidenceAnalysis.IsReason(evidence.OriginalText))).Take(5).ToArray();
@@ -181,57 +250,59 @@ public sealed partial class FollowUpService
         }
 
         if (query.Length == 0) return new(reason ? "所选范围没有可核对的决策依据。" : "请补充要查找的议题或关键词。", []);
-        var found = sources.SelectMany(source => source.Source.Lines.Select(line => (Source: source, Line: line,
-                Score: Relevance(source.Original(line), query))))
-            .Where(item => item.Score > 0 && (!reason || FollowUpEvidenceAnalysis.IsReason(item.Source.Original(item.Line))))
-            .OrderByDescending(item => item.Score).ThenByDescending(item => item.Source.Source.StartUtc)
-            .Take(6).Select(item => new FollowUpInsight(item.Source.Original(item.Line), [item.Source.Cite(item.Line, context: true)])).ToArray();
-        return found.Length == 0 ? new("所选范围没有找到支持这道问题的原文。", []) : new("找到相关原话，附有出处和相邻发言。", found);
+        return await FindQuotesAsync(scoped, matcher, reason, stamps, ct).ConfigureAwait(false);
     }
 
-    private static string LookupTerms(string question, string? project)
+    private static string LookupTerms(string question, string? project, bool timeline)
     {
         var content = project is null ? question : question.Replace(project, "", StringComparison.OrdinalIgnoreCase);
+        if (timeline) content = TimelinePrompt().Replace(content, "");
         content = Regex.Replace(content,
             "请问|帮我查一下|帮我看下|这次|上次|上一场|上一次|前一次|上回|我们|为什么|什么原因|是怎么|这么定|这样定|如何定|怎么定的?|依据是|理由是|为何|谁负责|谁来|定了什么|说了什么|提到过|提到了|怎么样|是什么|什么|有没有|已不已经|这个|会议|纪要|结论|决定|的?(?:吗|呢|么)$", "");
         return FollowUpEvidenceAnalysis.Normalize(content).Trim('的', '是', '要');
     }
 
-    private static int Relevance(string text, string query)
+    private long sourceCacheRevision;
+    /// <summary>Forget loaded meetings when minutes, transcripts or people change.</summary>
+    internal void ClearSourceCache()
     {
-        if (query.Length < 2) return 0;
-        var source = FollowUpEvidenceAnalysis.Normalize(text);
-        if (source.Contains(query, StringComparison.Ordinal)) return query.Length * 4;
-        var terms = Enumerable.Range(0, query.Length - 1).Select(index => query.Substring(index, 2)).Distinct(StringComparer.Ordinal).ToArray();
-        var hits = terms.Count(term => source.Contains(term, StringComparison.Ordinal));
-        return hits >= Math.Max(2, (terms.Length + 2) / 3) ? hits : 0;
+        lock (sourceCacheGate)
+        {
+            Interlocked.Increment(ref sourceCacheRevision);
+            Volatile.Write(ref lastVisible, null);
+            sourceCache.Clear();
+            recentSources.Clear();
+            cachedWeight = 0;
+        }
     }
 
-    private readonly Dictionary<Guid, (string Key, FollowUpMeetingEvidence Evidence)> sourceCache = [];
-    private readonly object sourceCacheGate = new();
-
-    /// <summary>Forget loaded meetings; called whenever minutes, transcripts or people change.</summary>
-    internal void ClearSourceCache() { lock (sourceCacheGate) sourceCache.Clear(); }
-
     private static string SourceKey(MeetingSummary summary) => string.Join("|", summary.CurrentVersionId, summary.CandidateVersionId,
-        summary.Status, summary.IsComplete, summary.IsProvisionalMinutes, summary.DurationMs, summary.StartUtc?.UtcTicks, summary.Title);
+        summary.Status, summary.IsComplete, summary.IsProvisionalMinutes, summary.DurationMs, summary.StartUtc?.UtcTicks, summary.SourceInputVersion, summary.MinutesPresentationVersion, summary.Title);
 
-    internal async Task<IReadOnlyList<FollowUpMeetingEvidence>> LoadMeetingsAsync(IReadOnlyList<MeetingSummary> summaries, CancellationToken ct)
+    internal async Task<IReadOnlyList<FollowUpMeetingEvidence>> LoadMeetingsAsync(IReadOnlyList<MeetingSummary> summaries, CancellationToken ct,
+        Dictionary<Guid, string>? stamps = null)
     {
+        if (summaries.Count == 0) return [];
+        stamps ??= await PrepareSourcesAsync(ct).ConfigureAwait(false)
+            ?? await PrepareSourcesAsync(ct).ConfigureAwait(false)
+            ?? throw new InvalidOperationException(UpdatingAnswer.Answer);
         var removed = deletedMeetings();
+        var revision = Volatile.Read(ref sourceCacheRevision);
         var data = new List<FollowUpMeetingEvidence>(summaries.Count);
         foreach (var summary in summaries)
         {
             ct.ThrowIfCancellationRequested();
             if (removed.Contains(summary.Id)) continue;
-            var key = SourceKey(summary);
-            lock (sourceCacheGate)
-                if (sourceCache.TryGetValue(summary.Id, out var cached) && cached.Key == key) { data.Add(cached.Evidence); continue; }
+            var key = string.Concat(stamps.GetValueOrDefault(summary.Id), "|", SourceKey(summary));
+            if (CachedEvidence(summary.Id, key) is { } cached) { data.Add(cached); continue; }
             MeetingDetail detail;
             try { detail = await getMeeting(summary.Id, ct).ConfigureAwait(false); }
             catch (KeyNotFoundException) { continue; }
             var evidence = new FollowUpMeetingEvidence(detail, getOriginals(summary.Id));
-            lock (sourceCacheGate) sourceCache[summary.Id] = (key, evidence);
+            // A batch analysis can touch the entire archive. Keep the interactive working
+            // set instead of evicting it one meeting at a time for a single bulk read.
+            if (summaries.Count <= CacheMeetingLimit && SourceKey(detail.Meeting) == SourceKey(summary))
+                CacheEvidence(summary.Id, key, evidence, revision);
             data.Add(evidence);
         }
         return data;

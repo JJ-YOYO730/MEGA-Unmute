@@ -11,6 +11,52 @@ using MeetingAudioAgent.Core.Meetings;
 
 namespace MeetingAudioAgent.App.ViewModels;
 
+// Share only a pending read. A notification that arrives during a read may refer to
+// a newer commit and must wait for the following snapshot, even after a failed read.
+internal sealed class RecordingRefreshQueue(Func<Task> read)
+{
+    private readonly object _gate = new();
+    private TaskCompletionSource? _pending;
+    private bool _running;
+
+    public Task RequestAsync()
+    {
+        TaskCompletionSource batch;
+        lock (_gate)
+        {
+            if (_pending is not null) return _pending.Task;
+            batch = _pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (_running) return batch.Task;
+            _running = true;
+        }
+        _ = DrainAsync();
+        return batch.Task;
+    }
+
+    private async Task DrainAsync()
+    {
+        while (true)
+        {
+            await Task.Yield();
+            TaskCompletionSource batch;
+            lock (_gate)
+            {
+                batch = _pending!;
+                _pending = null;
+            }
+            try { await read(); batch.SetResult(); }
+            catch (OperationCanceledException ex) { batch.SetCanceled(ex.CancellationToken); }
+            catch (Exception ex) { batch.SetException(ex); }
+            lock (_gate)
+            {
+                if (_pending is not null) continue;
+                _running = false;
+                return;
+            }
+        }
+    }
+}
+
 public sealed class MainViewModel : INotifyPropertyChanged
 {
     public AgentEngine Engine { get; }
@@ -27,14 +73,14 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public event EventHandler<string>? Message;
     private readonly Dispatcher _dispatcher;
     private readonly MeetingMinutesCoordinator? _meetings;
-    private readonly SemaphoreSlim _refreshGate = new(1, 1);
-    private bool _refreshQueued;
-    private bool _refreshRequested;
+    private readonly RecordingRefreshQueue _refreshQueue;
+    private Task? _observedRefresh;
     private Dictionary<Guid, MicrophoneFilter> _filters = [];
     public MainViewModel(AgentEngine engine, IVoiceService voice, AppSettings settings, SettingsService settingsService, AppPaths paths, Dispatcher dispatcher, MeetingMinutesCoordinator? meetings = null, bool reviewOnly = false)
     {
         Engine = engine; Voice = voice; Settings = settings; SettingsService = settingsService; Paths = paths; _dispatcher = dispatcher; _meetings = meetings;
         IsReviewOnly = reviewOnly;
+        _refreshQueue = new(RefreshCoreAsync);
         Engine.StateChanged += Engine_StateChanged;
         if (_meetings is not null) _meetings.Changed += (_, _) => QueueRefresh();
     }
@@ -47,59 +93,53 @@ public sealed class MainViewModel : INotifyPropertyChanged
         _dispatcher.BeginInvoke(async () =>
         {
             if (!string.IsNullOrWhiteSpace(message)) Message?.Invoke(this, message);
-            _refreshRequested = true;
-            if (_refreshQueued) return;
-            _refreshQueued = true;
-            try
-            {
-                do { _refreshRequested = false; await RefreshAsync(); }
-                while (_refreshRequested);
-            }
+            var refresh = RefreshAsync();
+            if (ReferenceEquals(_observedRefresh, refresh)) return;
+            _observedRefresh = refresh;
+            try { await refresh; }
             catch (Exception ex) { Message?.Invoke(this, "刷新任务状态失败：" + ex.Message); }
-            finally { _refreshQueued = false; }
+            finally { if (ReferenceEquals(_observedRefresh, refresh)) _observedRefresh = null; }
         });
     }
-    public async Task RefreshAsync()
+    public Task RefreshAsync() => _refreshQueue.RequestAsync();
+
+    private async Task RefreshCoreAsync()
     {
-        await _refreshGate.WaitAsync();
-        try
+        var (rows, persons) = await Task.Run(async () =>
         {
-            var (rows, persons) = await Task.Run(async () =>
+            var recordings = await Engine.GetRecordingsAsync();
+            _filters = await MicrophoneFilter.ReadAsync(Engine, Paths, recordings, IsReviewOnly, _filters);
+            var profiles = await Voice.GetPersonsAsync();
+            var zoneId = Settings.MeetingsTimeZoneId;
+            var zone = MeetingTime.GetTimeZone(zoneId);
+            var meetings = new Dictionary<Guid, MeetingSummary>();
+            if (_meetings is not null)
             {
-                var recordings = await Engine.GetRecordingsAsync();
-                _filters = await MicrophoneFilter.ReadAsync(Engine, Paths, recordings, IsReviewOnly, _filters);
-                var profiles = await Voice.GetPersonsAsync();
-                var zoneId = Settings.MeetingsTimeZoneId;
-                var zone = MeetingTime.GetTimeZone(zoneId);
-                var meetings = new Dictionary<Guid, MeetingSummary>();
-                if (_meetings is not null)
-                {
-                    try { meetings = (await _meetings.GetMeetingSummariesAsync()).ToDictionary(meeting => meeting.Id,
-                        meeting => Presentation.MeetingDisplayTitles.Show(meeting, zone, Paths)); }
-                    catch (InvalidOperationException) { /* Test startup may refresh before the coordinator is initialized. */ }
-                }
-                var nextRows = recordings.Select(recording =>
-                {
-                    var meeting = meetings.GetValueOrDefault(recording.Id);
-                    var start = meeting is null ? MeetingTime.FilenameStartUtc(recording.Name, zoneId) : meeting.StartUtc;
-                    var time = start ?? recording.SourceModifiedUtc;
-                    return new RecordingRow(recording, meeting) { Filter = _filters.GetValueOrDefault(recording.Id),
-                        LocalRecordingTime = time is { } utc ? TimeZoneInfo.ConvertTime(utc, zone) : null };
-                }).OrderByDescending(row => row.LocalRecordingTime).ThenBy(row => row.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(row => row.Id).ToArray();
-                return (nextRows, profiles);
-            });
-            await _dispatcher.InvokeAsync(() =>
+                try { meetings = (await _meetings.GetMeetingSummariesAsync()).ToDictionary(meeting => meeting.Id,
+                    meeting => Presentation.MeetingDisplayTitles.Show(meeting, zone, Paths)); }
+                catch (InvalidOperationException) { /* Test startup may refresh before the coordinator is initialized. */ }
+            }
+            var nextRows = recordings.Select(recording =>
             {
-                RefreshStarting?.Invoke(this, EventArgs.Empty);
-                // Keep unchanged items alive so a background update does not reset scrolling or keyboard focus.
-                Synchronize(Recordings, rows, x => x.Id);
-                Synchronize(Persons, persons, x => x.Id);
-                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Recordings)));
-                Refreshed?.Invoke(this, EventArgs.Empty);
-            });
-        }
-        finally { _refreshGate.Release(); }
+                var meeting = meetings.GetValueOrDefault(recording.Id);
+                var start = meeting is null ? MeetingTime.FilenameStartUtc(recording.Name, zoneId) : meeting.StartUtc;
+                var time = start ?? recording.SourceModifiedUtc;
+                return new RecordingRow(recording, meeting) { Filter = _filters.GetValueOrDefault(recording.Id),
+                    LocalRecordingTime = time is { } utc ? TimeZoneInfo.ConvertTime(utc, zone) : null };
+            }).OrderByDescending(row => row.LocalRecordingTime).ThenBy(row => row.Name, StringComparer.CurrentCultureIgnoreCase).ThenBy(row => row.Id).ToArray();
+            return (nextRows, profiles);
+        });
+        await _dispatcher.InvokeAsync(() =>
+        {
+            RefreshStarting?.Invoke(this, EventArgs.Empty);
+            // Keep unchanged items alive so a background update does not reset scrolling or keyboard focus.
+            Synchronize(Recordings, rows, x => x.Id);
+            Synchronize(Persons, persons, x => x.Id);
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Recordings)));
+            Refreshed?.Invoke(this, EventArgs.Empty);
+        });
     }
+
     private static void Synchronize<T, TKey>(ObservableCollection<T> target, IReadOnlyList<T> source, Func<T, TKey> key) where TKey : notnull
     {
         var keys = source.Select(key).ToHashSet();
@@ -267,6 +307,10 @@ public sealed record UtteranceRow(Utterance Model, string PersonName, string? Cl
             {
                 var basis = candidate.Kind switch
                 {
+                    MeetingPageSuggestionKind.MergedSegment => "原分段的页面姓名、声道和发言时间已对齐。合并后仅供试听核对，不进入纪要。",
+                    MeetingPageSuggestionKind.StereoGroup => "同一段录音中，该发言组有多次姓名和声道证据。本句只根据分组提示，请试听核对。",
+                    MeetingPageSuggestionKind.StereoVoice => "电脑端声音占主导，页面姓名与声纹候选一致。请试听核对。",
+                    MeetingPageSuggestionKind.Stereo => "电脑端声音占主导，页面多次出现该姓名，仍需核对发言人。",
                     MeetingPageSuggestionKind.RecoveredStart => "句首短暂缺少画面，恢复后先读到空白，再读到发言人姓名。",
                     MeetingPageSuggestionKind.Continuous => "这句话中多次读到同一姓名，与同声道、同组发言的直接标注一致。",
                     _ => "这句话中多次读到同一姓名，但同组的依据来自句首画面恢复后的提示，请试听核对。"
@@ -281,6 +325,8 @@ public sealed record UtteranceRow(Utterance Model, string PersonName, string? Cl
                         "从会议控件直接读到姓名，发言时间和声道吻合。建档还需通过音质和已有档案检查。",
                     MeetingNameConfidence.High =>
                         "不同发言片段的姓名得到交叉验证。建档还需两段声音通过本机比对及音质检查。",
+                    MeetingNameConfidence.Medium when Model.MeetingPageStereoSupported =>
+                        "电脑端声音占主导，同一发言组在不同时间显示相同姓名。只标注本场，不自动学习声纹。",
                     MeetingNameConfidence.Medium =>
                         "两次图像识别读到了相同姓名，但缺少独立佐证。仅标注本场。",
                     _ => "姓名依据不足或存在冲突。仅标注本场，建议核对。"

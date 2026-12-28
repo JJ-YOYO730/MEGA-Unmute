@@ -16,6 +16,7 @@ public sealed partial class FollowUpService
     private readonly Func<CancellationToken, Task<IReadOnlyList<MeetingSummary>>> getSummaries;
     private readonly Func<Guid, CancellationToken, Task<MeetingDetail>> getMeeting;
     private readonly Func<Guid, IReadOnlyDictionary<Guid, string>> getOriginals;
+    private readonly Func<CancellationToken, Task<Dictionary<Guid, string>?>>? prepareEvidence;
     private readonly Func<IReadOnlySet<Guid>> deletedMeetings = () => new HashSet<Guid>();
     private readonly SemaphoreSlim reconcile = new(1, 1);
 
@@ -26,11 +27,11 @@ public sealed partial class FollowUpService
     {
         meetings.ReadSelfPersonId = () => ConfiguredSelfPersonId;
         deletedMeetings = meetings.DeletedMeetingIds;
-        meetings.Changed += (_, _) =>
-        {
-            ClearSourceCache();
-            Volatile.Write(ref lastVisible, null);
-        };
+        lookupStore = new(paths);
+        readImportedRevisions = meetings.ImportedSourceRevisions;
+        readMeetingRowVersions = meetings.MeetingRowVersions;
+        prepareEvidence = meetings.PrepareEvidenceAsync;
+        meetings.Changed += (_, _) => ClearSourceCache();
     }
 
     internal IReadOnlySet<Guid> DeletedMeetingIds() => deletedMeetings();
@@ -69,7 +70,12 @@ public sealed partial class FollowUpService
         }
     }
 
-    private IReadOnlyDictionary<Guid, HashSet<string>>? lastVisible;
+    private sealed record VisibleSnapshot(long Revision, IReadOnlyDictionary<Guid, HashSet<string>> Lines);
+    private VisibleSnapshot? lastVisible;
+    private VisibleSnapshot? CurrentVisibility =>
+        Volatile.Read(ref lastVisible) is { } snapshot && snapshot.Revision == Volatile.Read(ref sourceCacheRevision)
+            ? snapshot : null;
+    internal bool HasStoredCenterSnapshot => CurrentVisibility is not null;
 
     /// <summary>
     /// Re-read stored follow-ups without re-analysing meetings (milliseconds instead of seconds). Use after the
@@ -77,9 +83,11 @@ public sealed partial class FollowUpService
     /// </summary>
     public async Task<FollowUpCenter> ReadStoredCenterAsync(CancellationToken ct = default)
     {
-        if (Volatile.Read(ref lastVisible) is not { } visible) return await GetCenterAsync(ct).ConfigureAwait(false);
+        if (CurrentVisibility is not { } snapshot) return await GetCenterAsync(ct).ConfigureAwait(false);
         var people = await voice.GetPersonsAsync(ct).ConfigureAwait(false);
-        return ReadCenter(people, visible);
+        var result = ReadCenter(people, snapshot.Lines);
+        ct.ThrowIfCancellationRequested();
+        return ReferenceEquals(snapshot, CurrentVisibility) ? result : await GetCenterAsync(ct).ConfigureAwait(false);
     }
 
     private async Task<FollowUpCenter> RefreshCenterAsync(CancellationToken ct)
@@ -92,6 +100,11 @@ public sealed partial class FollowUpService
         await reconcile.WaitAsync(ct).ConfigureAwait(false);
         try
         {
+            var stamps = await PrepareSourcesAsync(ct).ConfigureAwait(false)
+                ?? await PrepareSourcesAsync(ct).ConfigureAwait(false);
+            if (stamps is null) return ReadCenter(people);
+            var revision = Volatile.Read(ref sourceCacheRevision);
+            bool Current() => revision == Volatile.Read(ref sourceCacheRevision);
             var summaries = await getSummaries(ct).ConfigureAwait(false);
             var storedTasks = repository.Read(db => db.Tasks(self.Id), () => []);
             var activeTasks = storedTasks.Where(task => task.State == FollowUpTaskState.Open).ToArray();
@@ -103,10 +116,27 @@ public sealed partial class FollowUpService
             var earliest = summaries.Where(summary => oldMeetingIds.Contains(summary.Id)).Min(summary => summary.StartUtc);
             var relevant = summaries.Where(summary => citedMeetingIds.Contains(summary.Id) || !reviewOnly && (summary.HasMinutes
                 || earliest is { } since && summary.IsComplete && summary.StartUtc > since)).ToArray();
-            var sources = await LoadMeetingsAsync(relevant, ct).ConfigureAwait(false);
+            var sources = await LoadMeetingsAsync(relevant, ct, stamps).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (!Current()) return ReadCenter(people);
             var visible = VisibleLines(sources);
-            Volatile.Write(ref lastVisible, visible);
-            if (reviewOnly) return ReadCenter(people, visible);
+            FollowUpCenter Publish()
+            {
+                var center = ReadCenter(people, visible);
+                // A change can arrive while another meeting is still loading. Never
+                // undo that invalidation by republishing the previous visibility set.
+                lock (sourceCacheGate)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (Current() && center.Settings.SelfPersonId == self.Id)
+                    {
+                        Volatile.Write(ref lastVisible, new VisibleSnapshot(revision, visible));
+                        return center;
+                    }
+                }
+                return ReadCenter(people);
+            }
+            if (reviewOnly) return Publish();
             var now = UtcNow;
             var names = new MeetingPersonNames(MeetingPersonNames.Roster(people, self.Id));
             var proposedTasks = sources.SelectMany(source => FollowUpEvidenceAnalysis.Suggest(source, self, people, settings, now, names))
@@ -117,14 +147,16 @@ public sealed partial class FollowUpService
                 .DistinctBy(update => update.Id).ToArray();
             var removed = deletedMeetings();
 
-            repository.Write(db =>
+            ct.ThrowIfCancellationRequested();
+            var saved = repository.Write(db =>
             {
-                if ((db.Settings() ?? defaults) != settings || !db.Projects().OrderBy(pair => pair.Key).SequenceEqual(projects.OrderBy(pair => pair.Key)))
+                if (!Current() || (db.Settings() ?? defaults) != settings
+                    || !db.Projects().OrderBy(pair => pair.Key).SequenceEqual(projects.OrderBy(pair => pair.Key)))
                     return false;
                 ReconcileSuggestions(db, self.Id, proposedTasks, proposedUpdates, visible, removed);
                 return true;
             });
-            return ReadCenter(people, visible);
+            return saved ? Publish() : ReadCenter(people);
         }
         finally { reconcile.Release(); }
     }
@@ -140,6 +172,7 @@ public sealed partial class FollowUpService
         if (settings.SelfPersonId is { } id && !(await voice.GetPersonsAsync(ct).ConfigureAwait(false)).Any(person => person.Id == id))
             throw new ArgumentException("选择的人员档案已不可用，请重新选择。");
         Write(ct, db => db.SaveSettings(settings with { TimeZoneId = zoneId }));
+        ClearSourceCache();
     }
 
     public async Task AcceptTaskAsync(string taskId, FollowUpDirection direction, DateTimeOffset? dueUtc, CancellationToken ct = default)
@@ -489,8 +522,7 @@ public sealed partial class FollowUpService
     private static Func<Guid, IReadOnlyDictionary<Guid, string>> ReadOriginals(AppPaths paths)
     {
         var transcripts = new SqliteRepository(paths);
-        return id => File.Exists(paths.DatabasePath) ? transcripts.GetUtterances(id)
-            .Where(line => !string.IsNullOrWhiteSpace(line.OriginalText)).ToDictionary(line => line.Id, line => line.OriginalText)
+        return id => File.Exists(paths.DatabasePath) ? transcripts.ReadOriginalTexts(id)
             : new Dictionary<Guid, string>();
     }
 }

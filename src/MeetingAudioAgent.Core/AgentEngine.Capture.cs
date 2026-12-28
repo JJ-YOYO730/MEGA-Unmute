@@ -41,12 +41,15 @@ public sealed partial class AgentEngine
             }, ct).ConfigureAwait(false);
             var configuration = CurrentConfiguration();
             var queue = CanAutoTranscribe && !capture.Interrupted;
+            var samples = DingTalkSpeakerAlignment.Normalize(capture.DingTalkSpeakerSamples,
+                (long)capture.Duration.TotalMilliseconds);
             var metadata = new CaptureMetadata(root,
                 string.IsNullOrWhiteSpace(capture.Title) ? Path.GetFileNameWithoutExtension(file) : capture.Title.Trim(),
                 capture.StartedAt, capture.EndedAt, capture.Interrupted)
             {
-                DingTalkSpeakerSamples = DingTalkSpeakerAlignment.Normalize(capture.DingTalkSpeakerSamples,
-                    (long)capture.Duration.TotalMilliseconds)
+                DingTalkSpeakerSamples = samples,
+                SpeakerPageIssue = samples is not null ? default :
+                    capture.DingTalkSpeakerSamples is { Count: > 0 } ? PageSamplingIssue.Filtered : capture.SpeakerPageIssue
             };
             var recording = new Recording(capture.Id, Path.GetFileName(file), snapshot.Sha256, snapshot.SnapshotPath,
                 configuration.Version, queue ? RecordingState.Queued : RecordingState.Ready,

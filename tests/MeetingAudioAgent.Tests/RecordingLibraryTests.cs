@@ -358,6 +358,198 @@ public sealed class RecordingLibraryTests
             await Task.Delay(50, timeout.Token);
     }
 
+    [Fact]
+    public async Task Scan_index_omits_page_samples_but_resave_and_imported_duplicates_keep_the_complete_capture()
+    {
+        await using var fixture = new Fixture();
+        var (id, path) = await fixture.ImportAsync(61);
+        var original = WithPageHistory(fixture, id);
+        var index = fixture.Store.ReadIntakeIndex();
+        Assert.Null(index.Recordings[id].Capture!.DingTalkSpeakerSamples);
+        Assert.True(index.ProjectedRevisions.ContainsKey(id));
+        Assert.Equal(original.Capture! with { DingTalkSpeakerSamples = null }, index.Recordings[id].Capture);
+
+        var result = await fixture.Engine.ScanImportedDirectoryAsync(fixture.Settings.InputDirectories[0]);
+        Assert.Empty(result.Errors);
+        Assert.Equal(1, result.Ready);
+        var saved = fixture.Store.GetRecording(id);
+        Assert.True(saved.RecordingFilterChecked);
+        Assert.False(saved.AutoEligible);
+        Assert.Equal(original.Name, saved.Name);
+        Assert.Equal(original.Capture.DingTalkSpeakerSamples, saved.Capture!.DingTalkSpeakerSamples);
+        Assert.True(saved.Capture.MeetingPageSpeakerLabelsRevoked);
+
+        var folder = Directory.CreateDirectory(Path.Combine(Path.GetDirectoryName(fixture.DataRoot)!, "copies")).FullName;
+        File.Copy(path, Path.Combine(folder, "copy.wav"));
+        var duplicates = await fixture.Engine.ScanImportedDirectoryAsync(folder);
+        Assert.Equal(1, duplicates.Duplicates);
+        Assert.Equal(id, Assert.Single(duplicates.ImportMatches).ExistingRecordingId);
+        Assert.Equal(2, fixture.Store.GetSources(id).Count);
+        Assert.Equal(original.Capture.DingTalkSpeakerSamples, Assert.Single(fixture.Store.GetRecordings()).Capture!.DingTalkSpeakerSamples);
+        Assert.Equal(0, fixture.Asr.Calls);
+    }
+
+    [Theory]
+    [InlineData("page")]
+    [InlineData("confirmation")]
+    [InlineData("exclude")]
+    public async Task Scan_rejects_concurrent_page_only_edits_confirmation_and_exclusion(string edit)
+    {
+        await using var fixture = new Fixture();
+        var (id, _) = await fixture.ImportAsync(61);
+        var original = WithPageHistory(fixture, id);
+        var source = Assert.Single(fixture.Store.GetSources(id));
+        var other = new SqliteRepository(fixture.Store.Paths);
+        var updatedPage = new DingTalkSpeakerSample(700, false, null) { WrongOutputUntilMs = 1700 };
+        var changed = false;
+        fixture.Speech.Delay = (_, _) =>
+        {
+            if (edit == "page")
+                other.SaveRecording(original with { Capture = original.Capture! with { DingTalkSpeakerSamples = [updatedPage] } });
+            else if (edit == "confirmation")
+                other.SaveConfirmation(source);
+            else
+                other.SaveRecordingExclusions([RecordingExclusion.Filtered(id, fixture.Clock.Now, "excluded elsewhere")]);
+            changed = true;
+            return Task.CompletedTask;
+        };
+
+        var result = await fixture.Engine.ScanImportedDirectoryAsync(fixture.Settings.InputDirectories[0]);
+        Assert.True(changed);
+        Assert.Contains(result.Errors, error => error.Contains("再次扫描"));
+        var saved = fixture.Store.GetRecording(id);
+        Assert.False(saved.RecordingFilterChecked);
+        Assert.True(saved.AutoEligible);
+        if (edit == "page") Assert.Equal(updatedPage, Assert.Single(saved.Capture!.DingTalkSpeakerSamples!));
+        else Assert.Equal(original.Capture!.DingTalkSpeakerSamples, saved.Capture!.DingTalkSpeakerSamples);
+        Assert.Equal(edit == "exclude", fixture.Store.GetRecordingExclusion(id) is not null);
+        Assert.Equal(edit == "confirmation", fixture.Store.IsConfirmed(source));
+        Assert.Equal(0, fixture.Asr.Calls);
+    }
+
+    [Fact]
+    public async Task Empty_scopes_still_probe_legacy_snapshots_and_reconnecting_reloads_sources_without_a_database_write()
+    {
+        await using var fixture = new Fixture();
+        var (id, path) = await fixture.ImportAsync(61);
+        var original = WithPageHistory(fixture, id);
+        fixture.Store.SaveRecording(original with { DurationMs = null });
+        fixture.Settings.InputDirectories.Clear();
+        var legacy = fixture.Store.ReadIntakeIndex(includeSources: false);
+        Assert.Empty(legacy.SourcesByPath);
+        Assert.Null(legacy.Recordings[id].Capture!.DingTalkSpeakerSamples);
+        Assert.Empty((await fixture.Engine.ScanAsync()).Files);
+        var measured = fixture.Store.GetRecording(id);
+        Assert.Equal(61_000, measured.DurationMs);
+        Assert.Equal(original.Capture!.DingTalkSpeakerSamples, measured.Capture!.DingTalkSpeakerSamples);
+        Assert.Empty(fixture.Store.ReadIntakeIndex(includeSources: false).Recordings);
+        Assert.Empty((await fixture.Engine.ScanAsync()).Files);
+        fixture.Settings.InputDirectories.Add(Path.GetDirectoryName(path)!);
+        var rediscovered = await fixture.Engine.ScanAsync();
+        Assert.Equal(1, rediscovered.Ready);
+        Assert.Equal(id, Assert.Single(fixture.Store.GetRecordings()).Id);
+        Assert.Single(fixture.Store.GetSources(id));
+        Assert.Equal(0, fixture.Asr.Calls);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Scan_keeps_excluded_sources_and_insertion_order_and_falls_back_to_full_unversioned_capture(bool missing)
+    {
+        await using var fixture = new Fixture();
+        var first = new Recording(Guid.Parse("ffffffff-0000-0000-0000-000000000000"), "first", null, null, "one", RecordingState.Ready);
+        var second = first with { Id = Guid.Parse("11111111-0000-0000-0000-000000000000"), Name = "second" };
+        fixture.Store.SaveRecording(first);
+        var original = WithPageHistory(fixture, first.Id);
+        var path = Path.Combine(fixture.Settings.InputDirectories[0], "first.wav");
+        var source = new SourceVersion(Guid.NewGuid(), path, 1000, fixture.Clock.Now, "fixture");
+        // Store sources in reverse order: matching has always preferred the earliest recording.
+        fixture.Store.SaveRecording(second, source);
+        fixture.Store.SaveRecording(original, source with { Id = Guid.NewGuid() });
+        fixture.Store.SaveRecordingExclusions([RecordingExclusion.Filtered(second.Id, fixture.Clock.Now, "filtered")]);
+        using (var connection = SqliteDatabase.Open(fixture.Store.Paths.DatabasePath))
+        using (var cmd = connection.CreateCommand())
+        {
+            cmd.CommandText = missing ? "DELETE FROM recording_source_revisions WHERE recording_id=$id"
+                : "UPDATE recording_source_revisions SET revision='' WHERE recording_id=$id";
+            cmd.Parameters.AddWithValue("$id", first.Id.ToString());
+            Assert.Equal(1, cmd.ExecuteNonQuery());
+        }
+
+        var index = fixture.Store.ReadIntakeIndex();
+        Assert.Equal(new[] { first.Id, second.Id }, index.SourcesByPath[path.ToUpperInvariant()].Select(item => item.RecordingId));
+        Assert.False(index.ProjectedRevisions.ContainsKey(first.Id));
+        Assert.Equal(original.Capture!.DingTalkSpeakerSamples, index.Recordings[first.Id].Capture!.DingTalkSpeakerSamples);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Scanned_saves_observe_a_second_connection_edit_committed_while_waiting_for_the_write_lock(bool durationOnly)
+    {
+        await using var fixture = new Fixture();
+        var (id, _) = await fixture.ImportAsync(61);
+        var original = WithPageHistory(fixture, id);
+        fixture.Store.SaveRecording(original with { DurationMs = null });
+        var index = fixture.Store.ReadIntakeIndex();
+        var projected = index.Recordings[id];
+        var source = Assert.Single(fixture.Store.GetSources(id));
+        var excluded = fixture.Store.GetRecordingExclusions();
+
+        // A WAL reader can see the old row while the editor holds the write lock. The scanner
+        // must acquire its write transaction before checking the row it is about to persist.
+        using var editor = SqliteDatabase.Open(fixture.Store.Paths.DatabasePath);
+        using var edit = editor.BeginTransaction(deferred: false);
+        using var change = editor.CreateCommand();
+        change.Transaction = edit;
+        change.CommandText = "UPDATE recordings SET payload=json_set(payload,'$.Capture.Title','标题已修订') WHERE id=$id";
+        change.Parameters.AddWithValue("$id", id.ToString());
+        Assert.Equal(1, change.ExecuteNonQuery());
+
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var scan = Task.Run(() =>
+        {
+            entered.SetResult();
+            return durationOnly
+                ? fixture.Store.TrySaveScannedDuration(projected, 61_000)
+                : fixture.Store.TrySaveScannedRecording(projected with { AutoEligible = false }, source,
+                    [(projected, source)], index.ProjectedRevisions, excluded, null, false, true, null, null, null, out _);
+        });
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(300);
+        edit.Commit();
+
+        // A duration-only update can merge into the newly read capture. A projected scan
+        // based on the prior revision must defer to the next pass.
+        var committed = await scan.WaitAsync(TimeSpan.FromSeconds(10));
+        var final = fixture.Store.GetRecording(id);
+        Assert.Equal("标题已修订", final.Capture!.Title);
+        Assert.Equal(original.Capture!.DingTalkSpeakerSamples, final.Capture.DingTalkSpeakerSamples);
+        Assert.True(final.AutoEligible);
+        Assert.Equal(durationOnly, committed);
+        Assert.Equal(durationOnly ? 61_000L : (long?)null, final.DurationMs);
+    }
+
+    private static Recording WithPageHistory(Fixture fixture, Guid id)
+    {
+        var row = fixture.Store.GetRecording(id);
+        return fixture.Store.SaveRecording(row with
+        {
+            AutoEligible = true, RecordingFilterChecked = false,
+            Capture = new CaptureMetadata(fixture.Settings.OutputDirectory, "保留自定义标题", fixture.Clock.Now,
+                fixture.Clock.Now.AddMinutes(1), false)
+            {
+                MeetingPageSpeakerLabelsRevoked = true,
+                DingTalkSpeakerSamples =
+                [
+                    new(100, true, "本地姓名") { Provider = MeetingPageProvider.Feishu, ReliableName = true },
+                    new(300, false, null) { Provider = MeetingPageProvider.WeCom, WrongOutputUntilMs = 1500 }
+                ]
+            }
+        });
+    }
+
     private sealed class ScanProgressRecorder(List<ScanProgress> progress) : IProgress<ScanProgress>
     {
         public void Report(ScanProgress value) => progress.Add(value);

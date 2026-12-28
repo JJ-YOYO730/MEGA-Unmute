@@ -43,7 +43,11 @@ public partial class SettingsView : System.Windows.Controls.UserControl
         AddHandler(ToggleButton.UncheckedEvent, new RoutedEventHandler((_, _) => MarkChanged()));
         ApiBaseUrl.TextChanged += (_, _) => ModelListInputChanged(speech: true);
         Workspace.TextChanged += (_, _) => ModelListInputChanged(speech: true);
-        TextApiBaseUrl.TextChanged += (_, _) => ModelListInputChanged(speech: false);
+        TextApiBaseUrl.TextChanged += (_, _) =>
+        {
+            if (!_loading && _vm is not null) TextBackupModel.Clear();
+            ModelListInputChanged(speech: false);
+        };
         ApiKey.PasswordChanged += (_, _) => { ModelListInputChanged(speech: true); MarkChanged(); };
         TextApiKey.PasswordChanged += (_, _) => { _draftTextRevision++; ModelListInputChanged(speech: false); MarkChanged(); };
         Unloaded += (_, _) => { ResetModelList(speech: true); ResetModelList(speech: false); };
@@ -72,7 +76,39 @@ public partial class SettingsView : System.Windows.Controls.UserControl
         SaveSettings.IsEnabled = ManageHotwords.IsEnabled = canEdit;
         CancelSettings.IsEnabled = canEdit && HasUnsavedChanges;
         UpdateModelListActions(canEdit);
+        UseTextBackup.IsEnabled = canEdit && CanUseTextBackup();
+        var pauseReason = TextPauseReason;
+        TextPausePanel.Visibility = pauseReason is null ? Visibility.Collapsed : Visibility.Visible;
+        TextPauseStatus.Text = pauseReason is null ? "" : $"{pauseReason}。恢复后可发起新请求，失败项需手动重试。";
+        ResumeTextRequests.IsEnabled = canEdit && pauseReason is not null;
         UpdateCompanionActionAvailability();
+    }
+    private static bool ValidBackupId(string value) => value.Length is > 0 and <= 512
+        && !value.Any(c => char.IsControl(c) || char.IsWhiteSpace(c));
+
+    private bool CanUseTextBackup() => !string.IsNullOrWhiteSpace(TextApiBaseUrl.Text)
+        && ValidBackupId(TextBackupModel.Text.Trim()) && ValidBackupId(TextApiModel.Text.Trim())
+        && !string.Equals(TextApiModel.Text.Trim(), TextBackupModel.Text.Trim(), StringComparison.Ordinal);
+
+    private void UseTextBackup_Click(object sender, RoutedEventArgs e) => SwapTextBackup();
+
+    private void SwapTextBackup()
+    {
+        if (!SaveSettings.IsEnabled || !CanUseTextBackup()) return;
+        var backup = TextBackupModel.Text.Trim();
+        var primary = TextApiModel.Text.Trim();
+        _loading = true;
+        try
+        {
+            TextApiModel.SelectedIndex = -1;
+            TextApiModel.Text = backup;
+            TextBackupModel.Text = primary;
+            _connectionDetails.Remove(false);
+        }
+        finally { _loading = false; }
+        ClearValidation();
+        MarkChanged();
+        UiFeedback.Show(Notice, "已交换主、备用模型。保存后用于新任务，未发送请求。", StatusTone.Info);
     }
     public void SetComponentAvailability(string message)
     {
@@ -106,6 +142,9 @@ public partial class SettingsView : System.Windows.Controls.UserControl
         KeepOnlySelf.IsChecked = s.KeepOnlySelfOnMicrophone;
         TextApiBaseUrl.Text = s.TextApiBaseUrl; TextApiModel.Text = s.TextApiModel; TextApiKey.Clear(); AutoGenerateMinutes.IsChecked = s.AutoGenerateMinutes;
         MeetingsTimeZone.Text = s.MeetingsTimeZoneId; TextTimeout.Text = s.TextRequestTimeoutSeconds.ToString(); TextRetries.Text = s.TextMaxRateLimitRetries.ToString();
+        EnableLongMeetingSplit.IsChecked = s.EnableLongMeetingSplit;
+        MinutesGlossary.Text = s.MinutesGlossary ?? "";
+        TextBackupModel.Text = s.TextBackupModel ?? "";
         TextInputLimit.Text = s.TextInputCharacterLimit.ToString(); TextOutputLimit.Text = s.TextOutputTokenLimit.ToString(); TextUseMaxCompletion.IsChecked = s.TextUseMaxCompletionTokens;
         TextReasoningEffort.Text = s.TextReasoningEffort; TextConcurrency.Text = s.TextConcurrency.ToString(CultureInfo.CurrentCulture);
         Concurrency.Text = s.AsrInFlightLimit.ToString(); TimeoutSeconds.Text = s.RequestTimeoutSeconds.ToString(); RateRetries.Text = s.MaxRateLimitRetries.ToString();
@@ -134,7 +173,7 @@ public partial class SettingsView : System.Windows.Controls.UserControl
     private void OpenUsage_Click(object sender, RoutedEventArgs e) => ShowUsage(0);
     private void ShowUsage(int filter)
     {
-        var usage = new ApiUsageWindow(_services.Usage, filter) { Owner = Window.GetWindow(this) };
+        var usage = new ApiUsageWindow(_services.Usage, filter, pricingDirectory: _services.IsReviewOnly ? null : _vm.Paths.DataRoot) { Owner = Window.GetWindow(this) };
         usage.ShowDialog();
     }
     private static int IntValue(string text, int min, int max, string label) => int.TryParse(text, out var value) && value >= min && value <= max ? value : throw new InvalidOperationException($"{label}须在 {min}–{max} 之间。");
@@ -158,10 +197,10 @@ public partial class SettingsView : System.Windows.Controls.UserControl
         ClearValidation(); _invalidField = error.Field; error.Field.SetResourceReference(BorderBrushProperty, "Brush.Danger.Foreground");
         var message = error.Field == InputDirectories ? InputError : error.Field == OutputDirectory ? OutputError
             : error.Field == ApiBaseUrl || error.Field == ApiKey ? ApiError : error.Field == AsrModel ? SpeechModelError
-            : error.Field == TextApiBaseUrl || error.Field == TextApiKey ? TextApiError : error.Field == TextApiModel ? TextModelError : null;
+            : error.Field == TextApiBaseUrl || error.Field == TextApiKey ? TextApiError : error.Field == TextApiModel || error.Field == TextBackupModel ? TextModelError : null;
         if (message is not null) { message.Text = error.Message; message.Visibility = Visibility.Visible; }
-        if (message is null && error.Field != TextConcurrency) AdvancedSettings.IsExpanded = true;
-        if (error.Field == TextApiBaseUrl || error.Field == TextApiModel || error.Field == TextApiKey || error.Field == TextConcurrency) TextSettings.IsExpanded = true;
+        if (message is null && error.Field != TextConcurrency && error.Field != MinutesGlossary) AdvancedSettings.IsExpanded = true;
+        if (error.Field == TextApiBaseUrl || error.Field == TextApiModel || error.Field == TextBackupModel || error.Field == TextApiKey || error.Field == TextConcurrency || error.Field == MinutesGlossary) TextSettings.IsExpanded = true;
         UiFeedback.Show(Notice, "请检查设置：" + error.Message, StatusTone.Error);
         Dispatcher.BeginInvoke(() => { error.Field.BringIntoView(); error.Field.Focus(); }, DispatcherPriority.Loaded);
     }
@@ -199,6 +238,11 @@ public partial class SettingsView : System.Windows.Controls.UserControl
         if (AutoProcess.IsChecked == true && api.Length > 0 && !_vm.SettingsService.HasApiKey && voiceKey.Length == 0)
             throw new FieldValidationException(ApiKey, "启用自动转写前，请填写 API Key。");
         var textApi = TextApiBaseUrl.Text.Trim(); var textModel = TextApiModel.Text.Trim();
+        var backupModel = TextBackupModel.Text.Trim();
+        if (backupModel.Length > 0 && (!ValidBackupId(backupModel) || textApi.Length == 0 || textModel.Length == 0))
+            throw new FieldValidationException(TextBackupModel, "备用模型需要服务地址和主模型。请填写最多 512 个字符、不含空格的模型 ID。");
+        if (backupModel.Length > 0 && backupModel == textModel)
+            throw new FieldValidationException(TextBackupModel, "备用模型和主模型相同。请选择其他模型或留空。");
         var textKey = TextApiKey.Password;
         if (textApi.Length > 0) _ = FieldValue(TextApiBaseUrl, () => TextApiEndpoint.Resolve(textApi));
         if (textApi.Length == 0 && (textKey.Length > 0 || AutoGenerateMinutes.IsChecked == true && _vm.SettingsService.HasTextApiKey))
@@ -211,6 +255,9 @@ public partial class SettingsView : System.Windows.Controls.UserControl
             throw new FieldValidationException(TextApiKey, "开启自动整理前，请填写会议纪要的 API Key。");
         if (textKey.Length > 0) textKey = FieldValue(TextApiKey, () => SettingsService.ValidateTextApiKey(textKey));
         var textTimeout = IntField(TextTimeout, 10, 3600, "文本请求超时秒数"); var textRetries = IntField(TextRetries, 0, 5, "文本限流重试次数");
+        var glossary = MinutesGlossary.Text.ReplaceLineEndings("\n").Trim();
+        if (MeetingGlossary.Validate(glossary) is { } glossaryError)
+            throw new FieldValidationException(MinutesGlossary, glossaryError);
         var textConcurrency = IntField(TextConcurrency, AppSettings.MinTextConcurrency, AppSettings.MaxTextConcurrency, "文字整理初始并发");
         var textInput = IntField(TextInputLimit, 2000, 1000000, "文本输入字符上限"); var textOutput = IntField(TextOutputLimit, 256, 131072, "文本输出Token上限");
         var textReasoning = TextReasoningEffort.Text.Trim();
@@ -235,6 +282,9 @@ public partial class SettingsView : System.Windows.Controls.UserControl
             s.TextApiBaseUrl = textApi; s.TextApiModel = textModel; s.AutoGenerateMinutes = AutoGenerateMinutes.IsChecked == true; s.MeetingsTimeZoneId = string.IsNullOrEmpty(zone) ? "Asia/Shanghai" : zone;
             s.TextRequestTimeoutSeconds = textTimeout; s.TextMaxRateLimitRetries = textRetries; s.TextInputCharacterLimit = textInput; s.TextOutputTokenLimit = textOutput; s.TextUseMaxCompletionTokens = TextUseMaxCompletion.IsChecked == true;
             s.TextReasoningEffort = textReasoning; s.TextConcurrency = textConcurrency;
+            s.EnableLongMeetingSplit = EnableLongMeetingSplit.IsChecked == true;
+            s.MinutesGlossary = glossary.Length == 0 ? null : glossary;
+            s.TextBackupModel = backupModel.Length == 0 ? null : backupModel;
         }
         var next = _vm.SettingsService.Load();
         ApplyForm(next);
@@ -257,7 +307,9 @@ public partial class SettingsView : System.Windows.Controls.UserControl
     {
         LoadValues();
         if (_savedCompanion is { } companion) ApplyCompanionForm(companion);
-        RefreshCompanionPreferences(discardChanges: true);
+        // ApplyCompanionForm already removed the discarded edits. A fresh edit can
+        // arrive before the asynchronous profile read returns and must take precedence.
+        RefreshCompanionPreferences();
         UiFeedback.Show(Notice, "已恢复上次保存的设置。", StatusTone.Success);
     }
 

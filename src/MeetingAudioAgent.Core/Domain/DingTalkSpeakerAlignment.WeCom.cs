@@ -1,15 +1,32 @@
+using System.Text.RegularExpressions;
+
 namespace MeetingAudioAgent.Core.Domain;
 
-internal enum MeetingPageSuggestionKind { RecoveredStart, Continuous, NeedsReview }
+internal enum MeetingPageSuggestionKind { RecoveredStart, Continuous, NeedsReview, Stereo, StereoVoice, StereoGroup, MergedSegment }
 
 internal sealed record MeetingPageSuggestion(string Name, string Source, MeetingPageSuggestionKind Kind)
 {
-    internal string Status => Kind == MeetingPageSuggestionKind.NeedsReview ? "待核对" : "推测";
-    internal string DisplayName => Kind == MeetingPageSuggestionKind.NeedsReview ? $"候选 · {Name}" : $"可能是{Name}";
+    internal string Status => Kind is MeetingPageSuggestionKind.NeedsReview or MeetingPageSuggestionKind.MergedSegment ? "待核对" : "推测";
+    internal string DisplayName => Kind is MeetingPageSuggestionKind.NeedsReview or MeetingPageSuggestionKind.MergedSegment ? $"候选 · {Name}" : $"可能是{Name}";
 }
 
 internal static partial class DingTalkSpeakerAlignment
 {
+    // WeCom reuses its small-window name field for the screen owner's title.
+    // Reject the entire title even when it contains a known person's exact name.
+    [GeneratedRegex(@"(?:屏\s*幕|螢\s*幕|桌\s*面|会\s*议|會\s*議)\s*(?:共\s*享|分\s*享)"
+        + @"|(?:共\s*享|分\s*享)\s*(?:的\s*)?(?:屏\s*幕|螢\s*幕|桌\s*面|窗\s*口|視\s*窗|画\s*面|畫\s*面|内\s*容|內\s*容|中)"
+        + @"|正\s*在\s*(?:共\s*享|分\s*享|演\s*示|投\s*屏)|投\s*屏"
+        + @"|\b(?:screen|desktop|window)[\s-]*shar(?:e|ing)\b|['’]s\s+(?:screen|desktop)\b"
+        + @"|\b(?:is\s+sharing|shar(?:e|ing)\s+(?:(?:a|the|my|your|their|his|her)\s+)?(?:screen|desktop|window))\b",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex WeComShareTitle();
+
+    internal static bool IsWeComShareText(string? text) => !string.IsNullOrEmpty(text) && WeComShareTitle().IsMatch(text);
+
+    private static bool IsWeComShareFrame(DingTalkSpeakerSample sample) =>
+        sample.Provider == MeetingPageProvider.WeCom && IsWeComShareText(sample.Name);
+
     private const int MaximumLateStartMs = 400;
     private const int MaximumEdgeGapMs = 650;
     private const int MinimumNamedTailMs = 600;
@@ -94,7 +111,7 @@ internal static partial class DingTalkSpeakerAlignment
                 if (name is not null && name != observed) { conflict = true; break; }
                 name = observed;
             }
-            if (conflict || name is null || group.Any(x => HasWeComConflict(samples, x.line.StartMs!.Value,
+            if (conflict || name is null || group.Any(x => HasPageConflict(samples, x.line.StartMs!.Value,
                     x.line.EndMs!.Value, name, lane))) continue;
 
             foreach (var (turn, eligible, line) in group)
@@ -102,7 +119,7 @@ internal static partial class DingTalkSpeakerAlignment
                 if (!eligible || labels.ContainsKey(line.Id)) continue;
                 var start = line.StartMs!.Value;
                 var end = line.EndMs!.Value;
-                if (HasWeComConflict(samples, start - LeadingToleranceMs, end + MeetingPageAppearanceLagMs, name, lane))
+                if (HasPageConflict(samples, start - LeadingToleranceMs, end + MeetingPageAppearanceLagMs, name, lane))
                     continue;
                 MeetingPageSuggestionKind kind;
                 if (lateStarts.ContainsKey(turn)) kind = MeetingPageSuggestionKind.RecoveredStart;
@@ -117,13 +134,13 @@ internal static partial class DingTalkSpeakerAlignment
         }
     }
 
-    private static bool HasWeComConflict(IReadOnlyList<DingTalkSpeakerSample> samples, long start, long end,
-        string name, AudioChannel lane)
+    private static bool HasPageConflict(IReadOnlyList<DingTalkSpeakerSample> samples, long start, long end,
+        string name, AudioChannel lane, MeetingPageProvider provider = MeetingPageProvider.WeCom)
     {
         for (var i = LowerBound(samples, start); i < samples.Count && samples[i].AtMs < end; i++)
         {
             var frame = samples[i];
-            if (frame.Available && (frame.Provider != MeetingPageProvider.WeCom
+            if (frame.Available && (frame.Provider != provider
                 || frame.Name is { } other && other != name || frame.LaneHint is { } hint && hint != lane)) return true;
         }
         return false;

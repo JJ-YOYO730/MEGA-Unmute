@@ -9,6 +9,10 @@ namespace MeetingAudioAgent.Core.Settings;
 
 public sealed class ApiModelCatalogException(string message) : Exception(message);
 
+public enum TextModelSource { Directory, Inference, ConnectionTest, Configured, Backup }
+public sealed record TextModelChoice(string Id, TextModelSource Source, DateTimeOffset? ObservedUtc);
+public sealed record TextModelDiscovery(IReadOnlyList<TextModelChoice> Models, string? DirectoryProblem);
+
 /// <summary>Reads the model catalog using the credentials for the corresponding inference service.</summary>
 public sealed class ApiModelCatalog(AppSettings settings, SettingsService credentials, HttpClient? httpClient = null)
 {
@@ -47,12 +51,67 @@ public sealed class ApiModelCatalog(AppSettings settings, SettingsService creden
     public Task<IReadOnlyList<string>> ListTextModelsAsync(string baseUrl, string? draftApiKey,
         CancellationToken cancellationToken = default)
     {
+        var (endpoint, key) = TextCredentials(baseUrl, draftApiKey);
+        return ReadTextDirectoryAsync(endpoint, key, cancellationToken);
+    }
+
+    /// <summary>Discovery is GET-only. Local suggestions never supplement a non-empty live directory.</summary>
+    public async Task<TextModelDiscovery> DiscoverTextModelsAsync(string baseUrl, string? draftApiKey,
+        CancellationToken cancellationToken = default, DateTimeOffset? savedConnectionSuccess = null)
+    {
+        var (endpoint, key) = TextCredentials(baseUrl, draftApiKey);
+        var scope = TextServiceHistory.Scope(endpoint, key);
+        var modelAtStart = settings.TextApiModel;
+        string problem;
+        try
+        {
+            var models = await ReadTextDirectoryAsync(endpoint, key, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            var fetched = DateTimeOffset.UtcNow;
+            if (models.Count != 0)
+                return new(models.Select(id => new TextModelChoice(id, TextModelSource.Directory, fetched)).ToArray(), null);
+            problem = "服务返回的模型目录为空。";
+        }
+        catch (ApiModelCatalogException error) { problem = error.Message; }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        var choices = new Dictionary<string, TextModelChoice>(StringComparer.Ordinal);
+        var safeModel = ModelIdFilter(key);
+        void Suggest(string? model, TextModelSource source, DateTimeOffset? observed = null)
+        {
+            if (model?.Trim() is not { } id || !safeModel(id)) return;
+            if (!choices.TryGetValue(id, out var current) || observed > current.ObservedUtc)
+                choices[id] = new(id, source, observed);
+        }
+
+        foreach (var observation in TextServiceHistory.For(credentials).KnownModels(scope))
+            Suggest(observation.Model, observation.ConnectionTest ? TextModelSource.ConnectionTest : TextModelSource.Inference,
+                observation.AtUtc);
+
+        // Previous versions stored a connection-test stamp but did not scope the usage ledger to credentials.
+        // Never infer account availability from that ledger or from a different saved key.
+        if (TextServiceHistory.SavedScope(credentials, settings.TextApiBaseUrl) == scope)
+        {
+            if (savedConnectionSuccess is not null && string.IsNullOrWhiteSpace(draftApiKey) && settings.TextApiModel == modelAtStart)
+                Suggest(modelAtStart, TextModelSource.ConnectionTest, savedConnectionSuccess);
+            Suggest(settings.TextApiModel, TextModelSource.Configured);
+            Suggest(settings.TextBackupModel, TextModelSource.Backup);
+        }
+        return new(choices.Values.OrderByDescending(c => c.ObservedUtc).ToArray(), problem);
+    }
+
+    private (Uri Endpoint, string Key) TextCredentials(string baseUrl, string? draftApiKey)
+    {
         Uri inference;
         try { inference = TextApiEndpoint.Resolve(baseUrl); }
         catch (ArgumentException)
         { throw new ApiModelCatalogException("请填写有效的 HTTPS 纪要服务地址，再拉取模型。"); }
 
-        var key = ReadKey(draftApiKey, () => credentials.LoadTextApiKey(baseUrl));
+        return (inference, ReadKey(draftApiKey, () => credentials.LoadTextApiKey(baseUrl)));
+    }
+
+    private Task<IReadOnlyList<string>> ReadTextDirectoryAsync(Uri inference, string key, CancellationToken cancellationToken)
+    {
         var path = inference.AbsolutePath[..^ChatSuffix.Length];
         if (IsDashScope(inference) && path.EndsWith(DashScopeChatBase, StringComparison.Ordinal))
         {
@@ -68,6 +127,18 @@ public sealed class ApiModelCatalog(AppSettings settings, SettingsService creden
     {
         try { return DashScopeClient.ResolveEndpoint(savedUrl?.Trim()) == DashScopeClient.ResolveEndpoint(currentUrl?.Trim()); }
         catch (AsrConfigurationException) { return false; }
+    }
+
+    internal static bool IsSafeId(string id, string key) => ModelIdFilter(key)(id);
+
+    private static Func<string, bool> ModelIdFilter(string key)
+    {
+        var escaped = Uri.EscapeDataString(key);
+        var encoded = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(key));
+        return id => id.Length is > 0 and <= 512 && !id.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) ||
+            char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format) &&
+            !id.Contains(key, StringComparison.Ordinal) && !id.Contains(escaped, StringComparison.OrdinalIgnoreCase) &&
+            !id.Contains(encoded, StringComparison.Ordinal);
     }
 
     private static string ReadKey(string? draftApiKey, Func<string?> loadSaved)
@@ -91,6 +162,7 @@ public sealed class ApiModelCatalog(AppSettings settings, SettingsService creden
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
         var models = new SortedSet<string>(StringComparer.Ordinal);
+        var safeModel = ModelIdFilter(key);
         var filterDashScopeSpeech = kind == CatalogKind.DashScopeSpeech && IsDashScope(endpoint);
         var rowsRead = 0;
         try
@@ -108,7 +180,7 @@ public sealed class ApiModelCatalog(AppSettings settings, SettingsService creden
                 {
                     if (row.ValueKind != JsonValueKind.Object || !row.TryGetProperty(native ? "model" : "id", out var value)
                         || value.ValueKind != JsonValueKind.String || value.GetString()?.Trim() is not { Length: > 0 and <= 512 } id
-                        || id.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)) || id.Contains(key, StringComparison.Ordinal))
+                        || !safeModel(id))
                         continue;
                     // The native ASR catalog also includes models with a different request or result format.
                     if (filterDashScopeSpeech &&
@@ -151,7 +223,7 @@ public sealed class ApiModelCatalog(AppSettings settings, SettingsService creden
         if (!response.IsSuccessStatusCode)
             throw new ApiModelCatalogException(response.StatusCode switch
             {
-                HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => $"无法读取模型列表（HTTP {status}），请检查 API 密钥和权限，或手动输入模型 ID。",
+                HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden => $"无法读取模型目录（HTTP {status}）。目录访问权限和推理权限可能不同，请检查密钥和目录权限。",
                 HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed or HttpStatusCode.NotImplemented => $"该地址未提供模型列表（HTTP {status}），可以手动输入模型 ID。",
                 _ => $"模型列表请求失败（HTTP {status}），可以重试或手动输入模型 ID。"
             });

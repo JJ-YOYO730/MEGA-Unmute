@@ -112,6 +112,19 @@ internal sealed class DingTalkWindowSnapshot
     private static bool IsFeishuMeeting(DingTalkWindowView view) =>
         view.ClassName is "Chrome_WidgetWin_0" or "Chrome_WidgetWin_1" && FeishuMeetingTitle.IsMatch(view.Title);
 
+    // Overlap changes pixels, but does not necessarily stop the meeting's own UIA provider.
+    // Never use this weaker check for screenshots.
+    internal static bool StillPresent(DingTalkWindowView view)
+    {
+        if (!TryReadBounds(view.Handle, out var current) || current != view.Bounds) return false;
+        GetWindowThreadProcessId(view.Handle, out var process);
+        return process == view.ProcessId;
+    }
+
+    internal IEnumerable<DingTalkWindowView> MeetingSurfaces(int[] pids) =>
+        _topToBottom.Where(v => pids.Contains(v.ProcessId) && v.Bounds.Width >= 60 && v.Bounds.Height >= 18
+            && v.ClassName.StartsWith("Qt", StringComparison.Ordinal));
+
     internal bool IsVisible(DingTalkWindowView target, Rectangle area)
     {
         if (!target.Bounds.Contains(area) || !IsStillVisible(target, area)) return false;

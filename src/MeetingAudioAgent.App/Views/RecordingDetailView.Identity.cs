@@ -21,6 +21,8 @@ public partial class RecordingDetailView
         RevokePageSpeakerLabelsButton.Visibility = _vm?.IsReviewOnly == false && _document?.HasMeetingPageAttribution == true
             ? Visibility.Visible : Visibility.Collapsed;
         RevokePageSpeakerLabelsButton.IsEnabled = !_revokingPageSpeakerLabels;
+        RevokePageSpeakerLabelsButton.Content = _document?.Recording.SegmentCount > 0
+            ? "撤销合并录音的页面候选" : "撤销本场页面标注";
     }
 
     private async void RevokePageSpeakerLabels_Click(object sender, RoutedEventArgs e) => await _run(RevokePageSpeakerLabelsAsync);
@@ -38,7 +40,9 @@ public partial class RecordingDetailView
             var count = await _vm.Engine.RevokeMeetingPageSpeakerLabelsAsync(recordingId);
             await RefreshTranscriptAsync(recordingId);
             if (_navigationRevision == navigation && _document?.Recording.Id == recordingId)
-                UiFeedback.Show(Notice, count > 0 ? $"已撤销本场 {count} 句会议页面自动标注。" : "已撤销本场会议页面自动标注。", StatusTone.Success);
+                UiFeedback.Show(Notice, document.Recording.SegmentCount > 0
+                    ? "已撤销合并录音的页面候选，原分段保持不变。"
+                    : count > 0 ? $"已撤销本场 {count} 句会议页面自动标注。" : "已撤销本场会议页面自动标注。", StatusTone.Success);
         }
         finally
         {
@@ -138,7 +142,7 @@ public partial class RecordingDetailView
         {
             var (document, report) = await Task.Run(async () =>
             {
-                var current = await _vm.Engine.GetTranscriptAsync(recordingId);
+                var current = await _vm.Engine.GetReviewTranscriptAsync(recordingId);
                 var historical = includeHistory ? await _vm.Engine.GetIdentityReviewHistoryAsync(recordingId) : [];
                 return (current, PersonIdentitySuggestions.Review(current, selectedId, current.PersonNames, historical));
             });

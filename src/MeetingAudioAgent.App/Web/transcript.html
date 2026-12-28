@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Unmute · 转写原文</title>
+<link rel="stylesheet" href="transcript.css">
+<link rel="stylesheet" href="transcript-identity.css">
+<link rel="stylesheet" href="transcript-reader.css">
+</head>
+<body>
+<main>
+<header>
+  <div class="wrap">
+    <div class="heading">
+      <div class="brand" title="Unmute · 转写原文" aria-hidden="true"><svg viewBox="0 0 44 44"><rect width="44" height="44" rx="13" fill="#1a71ed"/><path d="M10 20v5m6-11v16m6-21v26m6-19v12m6-8v4" fill="none" stroke="white" stroke-width="3.4" stroke-linecap="round"/></svg></div>
+      <div class="titles">
+        <h1>正在加载转写…</h1>
+        <div class="meta"><span><i data-icon="calendar"></i><em id="clock"></em></span><b></b><span><i data-icon="clock"></i><em id="len"></em></span><b></b><button id="speakerReport" class="textbtn" title="查看发言人识别情况，筛选需核对的发言" aria-haspopup="dialog" disabled><i data-icon="users"></i><em id="participantsN"></em>识别情况</button><b></b><span id="state"></span></div>
+      </div>
+      <div class="headActions">
+        <button id="undoAssign" class="textbtn" title="撤销上一次人物操作" hidden><i data-icon="undo"></i><span>撤销</span></button>
+        <button id="batch" class="outlined" title="自由勾选多句发言"><i data-icon="batch"></i>批量标记</button>
+        <button id="keys" class="square" title="快捷键与操作说明（?）" aria-label="快捷键与操作说明"><i data-icon="keyboard"></i></button>
+        <button id="export" class="outlined" title="导出当前转写或收藏"><i data-icon="download"></i><span>导出</span></button>
+        <button id="more" class="outlined square" aria-label="更多设置" title="更多操作与阅读设置"><i data-icon="dots"></i></button>
+      </div>
+    </div>
+    <div class="toolbar">
+      <div id="speakerPicker">
+        <button id="speakerToggle" class="outlined" aria-expanded="false" aria-controls="speakerDropdown" aria-haspopup="dialog">
+          <i data-icon="users"></i><span id="speakerLabel">全部说话人</span><i data-icon="chev"></i>
+        </button>
+        <div id="speakerDropdown" role="dialog" aria-label="筛选说话人" hidden>
+          <div class="pickerTop">
+            <div class="nameSearch"><i data-icon="search"></i><input type="search" id="speakerQuery" placeholder="搜索姓名或说话人编号" aria-label="搜索姓名或说话人编号" autocomplete="off"></div>
+            <button id="speakerMulti" class="textbtn" aria-pressed="false">多选</button>
+          </div>
+          <button id="speakerAll" data-person="all">全部说话人</button>
+          <div id="people" aria-label="按发言句数排列"></div>
+          <div id="speakerActions" hidden>
+            <button id="speakerReset" class="textbtn">清空</button>
+            <button id="speakerCancel">取消</button>
+            <button id="speakerApply" class="primary">应用</button>
+          </div>
+        </div>
+      </div>
+      <div class="rightTools">
+        <div class="searchbox"><i data-icon="search"></i><input type="search" id="search" placeholder="搜索本场原文" autocomplete="off" aria-label="搜索本场原文"><kbd>Ctrl F</kbd><button id="clearSearch" aria-label="清除搜索" title="清除搜索" hidden><i data-icon="x"></i></button></div>
+        <button id="stars" title="只看收藏" aria-label="只看收藏"><i data-icon="star"></i><span>收藏</span><em id="nStars"></em></button>
+      </div>
+    </div>
+    <div id="sub" hidden>
+      <div id="filterOptions" hidden>
+        <label><input id="onlyView" type="checkbox" checked>只看所选</label>
+        <label><input id="onlyListen" type="checkbox" checked>只听所选</label>
+      </div>
+      <span id="resultCount"></span>
+      <button id="playFound" class="textbtn"><i data-icon="play"></i>连播结果</button>
+      <button id="clear" class="textbtn"><i data-icon="x"></i>清除筛选</button>
+    </div>
+  </div>
+</header>
+<section id="viewport" aria-label="转写原文">
+ <div id="list" tabindex="0" aria-label="发言列表"><div id="lines" class="wrap"></div></div>
+ <button id="back" hidden><i data-icon="locate"></i>回到播放位置</button>
+</section>
+<footer>
+  <div class="wrap">
+   <div id="notice" hidden><span></span><button class="textbtn" id="noticeBtn"></button></div>
+   <div class="rail">
+    <time id="position">00:00</time>
+    <div id="wave">
+      <canvas id="bars" aria-hidden="true"></canvas>
+      <input type="range" id="seek" min="0" max="100" value="0" step="0.01" aria-label="拖动播放进度">
+      <div id="tip" hidden></div>
+    </div>
+    <time id="duration"></time>
+   </div>
+   <div class="controls">
+     <div class="leftCtl">
+       <button id="mode" title="播放范围与播放方式"><i data-icon="queue"></i><span>全部发言</span><i data-icon="chev"></i></button>
+       <button id="follow" title="自动滚动到正在播放的句子" aria-pressed="true"><i data-icon="locate"></i><span>跟随原文</span></button>
+     </div>
+     <div class="transport">
+       <button id="rewind" aria-label="后退 10 秒" title="后退 10 秒（←）"><i data-icon="undo10"></i></button>
+       <button id="prev" aria-label="上一句" title="上一句（↑）"><i data-icon="prev"></i></button>
+       <button id="play" aria-label="播放" title="播放（空格）"><i data-icon="play"></i></button>
+       <button id="next" aria-label="下一句" title="下一句（↓）"><i data-icon="next"></i></button>
+       <button id="forward" aria-label="前进 10 秒" title="前进 10 秒（→）"><i data-icon="redo10"></i></button>
+     </div>
+     <div class="rightCtl">
+       <button id="speed" title="播放速度">1.0×</button>
+       <button id="mute" aria-label="静音" title="静音"><i data-icon="volume"></i></button>
+       <input id="volume" type="range" min="0" max="1" step=".01" value=".78" aria-label="音量">
+     </div>
+   </div>
+  </div>
+</footer>
+</main>
+<aside id="identity" aria-label="说话人标记与声纹学习" hidden>
+ <div class="paneltop"><h2 id="panelTitle">标记说话人</h2><button id="identityClose" title="关闭面板" aria-label="关闭面板" class="square"><i data-icon="x"></i></button></div>
+ <div id="panelBody"></div>
+ <div id="panelFoot"></div>
+</aside>
+<div id="secondaryActions" hidden>
+ <button id="sampleBook" title="试听和管理本场已学习的样本"><i data-icon="sample"></i>管理本场声纹样本<em id="sampleN"></em></button>
+</div>
+<div id="pop" hidden></div>
+<dialog id="dialog"></dialog>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+<script src="bridge.js"></script>
+<script src="transcript-identity.js"></script>
+<script src="transcript-picker.js"></script>
+<script src="transcript-render.js"></script>
+<script src="transcript.js"></script>
+</body></html>

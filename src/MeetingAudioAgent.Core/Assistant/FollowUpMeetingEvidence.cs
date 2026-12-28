@@ -7,25 +7,34 @@ using MeetingAudioAgent.Core.Meetings;
 
 namespace MeetingAudioAgent.Core.Assistant;
 
-internal sealed class FollowUpMeetingEvidence(MeetingDetail detail, IReadOnlyDictionary<Guid, string> originals)
+internal sealed class FollowUpMeetingEvidence(MeetingDetail detail, IReadOnlyDictionary<Guid, string> originalTexts)
 {
-    private readonly IReadOnlyDictionary<string, MeetingLine> lines = detail.Source.Lines.ToDictionary(line => line.Id, StringComparer.Ordinal);
+    // Do not retain unrelated turns, old version bodies or past questions in the search cache.
+    private readonly IReadOnlyDictionary<Guid, string> originals = detail.Source.Lines
+        .Where(line => originalTexts.TryGetValue(line.UtteranceId, out var value) && value != line.Text && !string.IsNullOrWhiteSpace(value))
+        .DistinctBy(line => line.UtteranceId).ToDictionary(line => line.UtteranceId, line => originalTexts[line.UtteranceId]);
     private readonly IReadOnlyDictionary<string, int> positions = detail.Source.Lines.Select((line, index) => (line.Id, index))
         .ToDictionary(item => item.Id, item => item.index, StringComparer.Ordinal);
 
-    internal MeetingSummary Meeting => detail.Meeting;
-    internal MeetingTranscript Source => detail.Source;
-    internal MinutesVersion? Version => detail.CurrentVersion;
+    internal MeetingSummary Meeting { get; } = detail.Meeting;
+    internal MeetingTranscript Source { get; } = detail.Source;
+    internal MinutesVersion? Version { get; } = detail.CurrentVersion;
     internal bool Provisional => Meeting.IsProvisionalMinutes || Version?.Artifact.IsProvisional == true || Version?.IsPartial == true
         || !Meeting.IsComplete || !Source.IsComplete || Version is { } version && version.InputVersion != Source.InputVersion;
 
     internal IReadOnlyList<MeetingLine> Resolve(IReadOnlyList<string>? ids)
     {
-        if (ids is null || ids.Count == 0 || ids.Any(id => string.IsNullOrEmpty(id) || !lines.ContainsKey(id))) return [];
-        return ids.Distinct(StringComparer.Ordinal).OrderBy(id => positions[id]).Select(id => lines[id]).ToArray();
+        if (ids is null || ids.Count == 0 || ids.Any(id => string.IsNullOrEmpty(id) || !positions.ContainsKey(id))) return [];
+        return ids.Distinct(StringComparer.Ordinal).OrderBy(id => positions[id]).Select(id => Source.Lines[positions[id]]).ToArray();
     }
 
     internal string Original(MeetingLine line) => originals.TryGetValue(line.UtteranceId, out var text) ? text : line.Text;
+
+    // Only for interactive answers. A matched correction must not be dropped
+    // when composing a cloud request from the original quotes.
+    internal string DecisionCorrections(FollowUpInsight insight) => originals.Count == 0 ? "" :
+        string.Join(" / ", insight.Evidence.Where(e => originals.ContainsKey(e.UtteranceId))
+            .Select(e => Source.Lines[positions[e.LineId]].Text).Distinct(StringComparer.Ordinal));
 
     internal IReadOnlyList<FollowUpEvidence> CiteDecision(IReadOnlyList<MeetingLine> references)
     {
@@ -316,8 +325,15 @@ internal static partial class FollowUpEvidenceAnalysis
     internal static bool ContainsLiteral(string text, string fragment) => ContainsAnchor(text, Normalize(fragment));
     internal static bool ContainsAnchor(string text, string anchor) => anchor.Length > 0 && Normalize(text).Contains(anchor, StringComparison.Ordinal);
     internal static string StableId(params string[] values) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(string.Join("\n", values))));
-    internal static string Normalize(string value) => string.Concat(value.Normalize(NormalizationForm.FormKC)
-        .EnumerateRunes().Where(Rune.IsLetterOrDigit).Select(rune => Rune.ToLowerInvariant(rune).ToString()));
+    internal static string Normalize(string value)
+    {
+        var normalized = value.Normalize(NormalizationForm.FormKC);
+        Span<char> buffer = normalized.Length <= 384 ? stackalloc char[normalized.Length] : new char[normalized.Length];
+        var length = 0;
+        foreach (var rune in normalized.EnumerateRunes())
+            if (Rune.IsLetterOrDigit(rune)) length += Rune.ToLowerInvariant(rune).EncodeToUtf16(buffer[length..]);
+        return buffer[..length].SequenceEqual(normalized) ? normalized : new string(buffer[..length]);
+    }
 
     internal static bool SameAction(FollowUpTask left, FollowUpTask right) =>
         Normalize(left.SourceAction ?? left.Title) == Normalize(right.SourceAction ?? right.Title);

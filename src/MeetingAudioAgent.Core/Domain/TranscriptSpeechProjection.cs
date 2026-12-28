@@ -175,7 +175,7 @@ internal static class TranscriptSpeechProjection
             && priorMs + line.LocalEndMs - range.StartMs <= VoiceMatchRequest.MaximumScoredVoiceMs);
     }
 
-    private static HashSet<Guid> OverlappingTurns(IEnumerable<Utterance> lines)
+    internal static HashSet<Guid> OverlappingTurns(IEnumerable<Utterance> lines)
     {
         var overlapping = new HashSet<Guid>();
         Utterance? furthest = null;

@@ -8,6 +8,7 @@ namespace MeetingAudioAgent.Core;
 public sealed partial class AgentEngine
 {
     // Keep discovery and the file-stability observations ordered independently from library writes.
+    private readonly SqliteReadCache<SqliteRepository.IntakeIndex> intakeCache;
     private readonly SemaphoreSlim scanExecutionGate = new(1, 1);
     private readonly CancellationTokenSource scanLifetime = new();
     private readonly object scanSchedulerGate = new();
@@ -232,7 +233,14 @@ public sealed partial class AgentEngine
                     + "|extensions=" + string.Join(",", extensions.Select(extension => extension.ToLowerInvariant()).Order());
                 return (Scope: scope, Key: key, WasScanned: store.HasScanBaseline(key));
             }).ToArray();
-            var (recordings, sourcesByPath) = store.ReadIntakeIndex();
+            // With no usable input folders, legacy snapshots may still need duration probes.
+            var includeSources = scopes.Length > 0;
+            var index = intakeCache.Read(() => store.ReadIntakeIndex(includeSources),
+                snapshot => snapshot.IncludesSources == includeSources);
+            // Scan-local changes must never mutate a previously committed snapshot.
+            var recordings = new Dictionary<Guid, Recording>(index.Recordings);
+            var projections = new Dictionary<Guid, string>(index.ProjectedRevisions);
+            var sourcesByPath = index.SourcesByPath;
             var receipts = new CaptureArchiveReceipt(paths.DataRoot, output);
             var pendingManagedPaths = sourcesByPath.Where(group => group.Any(source =>
                     recordings[source.RecordingId].State is RecordingState.WaitingStable or RecordingState.WaitingConfirmation)
@@ -338,19 +346,25 @@ public sealed partial class AgentEngine
                         }
                         continue;
                     }
-                    if (hasCaptureReceipt && recording.Capture is null) restoredCapture ??= receipts.Read(snapshot, ct);
+                    // In strict mode a receipt can prove completion even for a previously imported
+                    // file. Its portable fields must not replace richer, locally edited metadata.
+                    var keepCapture = recording.Capture is not null && existing.Source is { } originalSource
+                        && SourceSnapshot.SameVersion(originalSource, snapshot.Version) && recording.ContentHash == snapshot.Sha256;
+                    if (hasCaptureReceipt && !keepCapture) restoredCapture ??= receipts.Read(snapshot, ct);
                     if (restoredCapture is not null && existing.Recording is null && !recordings.ContainsKey(restoredCapture.Id)
                         && !store.RemovedMeetingIds().Contains(restoredCapture.Id))
                         recording = recording with { Id = restoredCapture.Id };
                     var needsConfirmation = recording.RequiresUserConfirmation && !store.IsConfirmed(snapshot.Version);
-                    var durationMs = restoredCapture?.DurationMs ?? sameVersionDuration ?? await ProbeDurationAsync(snapshot.SnapshotPath, snapshot.Sha256, ct);
+                    var knownDuration = keepCapture ? sameVersionDuration ?? restoredCapture?.DurationMs
+                        : restoredCapture?.DurationMs ?? sameVersionDuration;
+                    var durationMs = knownDuration ?? await ProbeDurationAsync(snapshot.SnapshotPath, snapshot.Sha256, ct);
                     var autoQueue = !needsConfirmation && autoProcess && !isImported
                         && recording.AutoEligible && existing.Recording?.State != RecordingState.Ready;
                     var nextState = needsConfirmation ? RecordingState.WaitingConfirmation : autoQueue ? RecordingState.Queued : RecordingState.Ready;
                     var candidateRecording = recording with { ContentHash = snapshot.Sha256, SnapshotPath = snapshot.SnapshotPath,
                         DurationMs = durationMs, State = nextState, AutoEligible = recording.AutoEligible && nextState != RecordingState.Ready,
                         Error = needsConfirmation ? "已发送版本的源文件已变更；新版本需要重新确认并入队" : null };
-                    if (restoredCapture is not null) candidateRecording = candidateRecording with
+                    if (restoredCapture is not null && !keepCapture) candidateRecording = candidateRecording with
                     { Capture = restoredCapture.Metadata, ChannelLayout = CaptureChannelLayout.LeftMicrophoneRightComputer };
                     if (!reusableSnapshot) candidateRecording = candidateRecording with { RecordingFilterChecked = false };
                     var (screened, filterReason) = needsConfirmation ? (candidateRecording, null)
@@ -382,7 +396,7 @@ public sealed partial class AgentEngine
                         try
                         {
                             ct.ThrowIfCancellationRequested();
-                            if (!ScopeCurrent() || !store.TrySaveScannedRecording(next, source, related, excluded,
+                            if (!ScopeCurrent() || !store.TrySaveScannedRecording(next, source, related, projections, excluded,
                                     confirmation, revisedAfterSend, isImported, duplicate,
                                     duplicate is { } duplicateId ? recordings.GetValueOrDefault(duplicateId) : null,
                                     exclusion, out var saved))
@@ -391,6 +405,7 @@ public sealed partial class AgentEngine
                                 return null;
                             }
                             recordings[saved.Id] = saved;
+                            projections.Remove(saved.Id); // A later alias in this scan now sees the full row.
                             changed = true;
                             return saved;
                         }

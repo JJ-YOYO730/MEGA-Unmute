@@ -142,6 +142,36 @@ public sealed class TextCompletionClientTests : IDisposable
     }
 
     [Fact]
+    public async Task A_direct_question_waiting_on_the_limiter_cannot_follow_a_changed_credential()
+    {
+        var credentials = Credentials;
+        settings.TextConcurrency = 1;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new Handler(async (_, ct) =>
+        {
+            started.TrySetResult();
+            await release.Task.WaitAsync(ct);
+            return Reply();
+        });
+        using var http = new HttpClient(handler);
+        using var client = new TextCompletionClient(settings, credentials, http);
+        var config = TextApiConfiguration.From(settings);
+        var first = client.CompleteAsync(config, "", "", deadline.Token);
+        await started.Task.WaitAsync(deadline.Token);
+        var pending = client.CompleteAsync(config, "", "", TextUsagePurpose.MeetingQuestion, deadline.Token);
+        Assert.Equal(1, handler.Count);
+        credentials.SaveTextApiKey("synthetic-next-key", config.BaseUrl);
+        release.SetResult();
+        Assert.Equal("OK", await first);
+        var error = await Assert.ThrowsAsync<GenerationFailureException>(() => pending);
+        Assert.Contains("未发送", error.Message);
+        Assert.False(error.Uncertain);
+        Assert.Equal(1, handler.Count);
+    }
+
+    [Fact]
     public async Task Records_reported_text_tokens_even_when_completion_reaches_output_limit()
     {
         var credentials = Credentials;

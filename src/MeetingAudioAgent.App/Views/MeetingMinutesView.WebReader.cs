@@ -89,7 +89,7 @@ public partial class MeetingMinutesView
             case "generate" or "regenerate" when ReaderCanGenerate:
                 await GenerateCurrentAsync(allowPartial && _detail?.Meeting.IsComplete == false);
                 break;
-            case "retry" when ReaderCanRetry: await RetryCurrentAsync(); break;
+            case "retry" when ReaderCanRetry: await RetryCurrentAsync(allowPartial && _detail?.Meeting.IsComplete == false); break;
             case "restoreVersion" when History.Visibility == Visibility.Visible && Adopt.IsEnabled:
                 await RestoreVersionAsync();
                 CloseReaderHistory();

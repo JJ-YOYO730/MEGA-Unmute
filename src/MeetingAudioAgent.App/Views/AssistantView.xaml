@@ -140,8 +140,14 @@
                                         </TextBlock.Style>
                                     </TextBlock>
                                 </Grid>
-                                <Button x:Name="SearchEvidence" Content="找原话" Click="Ask_Click" Style="{DynamicResource Primary}"
-                                        HorizontalAlignment="Left" IsEnabled="False"/>
+                                <WrapPanel>
+                                    <Button x:Name="SearchEvidence" Content="找原话" Click="Ask_Click" Style="{DynamicResource Primary}"
+                                            Margin="0,0,8,6" IsEnabled="False"/>
+                                    <Button x:Name="SearchChanges" Content="查结论变化" Click="SearchChanges_Click" Margin="0,0,8,6"
+                                            ToolTip="按时间排列当前议题的讨论、决定和调整，附原话和录音入口。"/>
+                                    <Button x:Name="SearchPromises" Content="近 30 天我的待办" Click="SearchPromises_Click" Margin="0,0,0,6"
+                                            ToolTip="查询所选范围内已确认、未完成且有可见原话的本人承诺。"/>
+                                </WrapPanel>
                             </StackPanel>
                         </Border>
                         <TextBlock x:Name="AnswerSummary" Style="{DynamicResource BodyText}" Margin="0,2,0,10" AutomationProperties.LiveSetting="Polite"/>

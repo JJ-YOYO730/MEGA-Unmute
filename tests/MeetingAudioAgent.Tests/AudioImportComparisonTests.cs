@@ -90,6 +90,26 @@ public sealed class AudioImportComparisonTests : IDisposable
         Assert.True(Assert.Single(await engine.GetRecordingsAsync(), item => item.Id == captured.Id).IsImported);
         Assert.Equal(CaptureChannelLayout.LeftMicrophoneRightComputer, captured.ChannelLayout);
         Assert.Equal(RecordingState.Ready, captured.State);
+        // A verified receipt proves file completion in strict mode, but does not contain local
+        // names, revoked flags, speaker diagnostics or the user's corrected title.
+        var local = captured.Capture with
+        {
+            Title = "本地校正标题", MeetingPageSpeakerLabelsRevoked = true, SpeakerPageIssue = PageSamplingIssue.Filtered,
+            DingTalkSpeakerSamples =
+            [
+                new(300, true, "本地姓名") { ReliableName = true },
+                new(900, false, null) { WrongOutputUntilMs = 2400, Provider = MeetingPageProvider.Feishu }
+            ]
+        };
+        store.SaveRecording(captured with { Capture = local, AutoEligible = true, DurationMs = 44_750 });
+        var repeated = await engine.ScanImportedDirectoryAsync(archive);
+        Assert.Empty(repeated.Errors);
+        var reopened = store.GetRecording(captured.Id);
+        Assert.Equal(RecordingState.Ready, reopened.State);
+        Assert.False(reopened.AutoEligible);
+        Assert.Equal(44_750, reopened.DurationMs);
+        Assert.Equal(captured.ContentHash, reopened.ContentHash);
+        Assert.Equal(System.Text.Json.JsonSerializer.Serialize(local), System.Text.Json.JsonSerializer.Serialize(reopened.Capture));
         var untrusted = Assert.Single(store.GetRecordings(), item => store.GetSources(item.Id).Any(s => s.Path == wrong.Path));
         Assert.Equal(RecordingState.WaitingConfirmation, untrusted.State);
         Assert.Equal(CaptureChannelLayout.Unknown, untrusted.ChannelLayout);

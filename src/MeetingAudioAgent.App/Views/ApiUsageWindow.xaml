@@ -13,6 +13,46 @@
       <Setter Property="TextAlignment" Value="Right"/>
       <Setter Property="HorizontalAlignment" Value="Stretch"/>
     </Style>
+    <Style x:Key="PriceText" TargetType="TextBlock" BasedOn="{StaticResource LedgerText}">
+      <Setter Property="Margin" Value="8,0,4,0"/>
+      <Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
+    <Style x:Key="PriceNumber" TargetType="TextBlock" BasedOn="{StaticResource LedgerNumber}">
+      <Setter Property="Margin" Value="0,0,8,0"/>
+    </Style>
+    <Style x:Key="RateBox" TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
+      <Setter Property="IsEnabled" Value="{Binding Editable}"/>
+      <Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="TextAlignment" Value="Right"/>
+      <Setter Property="Padding" Value="4,2"/>
+      <Setter Property="MinWidth" Value="0"/>
+      <Setter Property="MinHeight" Value="28"/>
+      <Setter Property="ToolTip" Value="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+    </Style>
+    <DataTemplate x:Key="GroupedUsage">
+      <DataGrid ItemsSource="{Binding}" IsReadOnly="True" AutoGenerateColumns="False" CanUserAddRows="False"
+                CanUserSortColumns="False" EnableRowVirtualization="True" RowHeight="40"
+                ScrollViewer.HorizontalScrollBarVisibility="Auto" AutomationProperties.Name="分组 Token 用量">
+        <DataGrid.Columns>
+          <DataGridTextColumn Header="录音 / 日期" Binding="{Binding Label}" Width="*" MinWidth="154" ElementStyle="{StaticResource LedgerText}"/>
+          <DataGridTextColumn Header="转写 Token" Binding="{Binding Speech}" Width="96" ElementStyle="{StaticResource LedgerNumber}"/>
+          <DataGridTextColumn Header="文字 Token" Binding="{Binding Text}" Width="96" ElementStyle="{StaticResource LedgerNumber}"/>
+          <DataGridTextColumn Header="已知合计" Binding="{Binding Total}" Width="94" ElementStyle="{StaticResource LedgerNumber}"/>
+          <DataGridTextColumn Header="有合计 / 请求" Binding="{Binding Coverage}" Width="110" ElementStyle="{StaticResource LedgerNumber}"/>
+          <DataGridTextColumn Header="失败" Binding="{Binding Group.Rejected}" Width="58" ElementStyle="{StaticResource LedgerNumber}"/>
+          <DataGridTextColumn Header="待核对" Binding="{Binding Group.Uncertain}" Width="64" ElementStyle="{StaticResource LedgerNumber}"/>
+          <DataGridTextColumn Header="进行中" Binding="{Binding Group.InProgress}" Width="64" ElementStyle="{StaticResource LedgerNumber}"/>
+          <DataGridTemplateColumn Header="明细" Width="72">
+            <DataGridTemplateColumn.CellTemplate>
+              <DataTemplate>
+                <Button Content="查看" Click="ViewGroup_Click" Style="{DynamicResource Quiet}"
+                        AutomationProperties.Name="{Binding Label, StringFormat=查看{0}的请求明细}"/>
+              </DataTemplate>
+            </DataGridTemplateColumn.CellTemplate>
+          </DataGridTemplateColumn>
+        </DataGrid.Columns>
+      </DataGrid>
+    </DataTemplate>
   </Window.Resources>
   <Grid Margin="22">
     <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -40,6 +80,10 @@
               <ComboBoxItem Content="全部请求"/><ComboBoxItem Content="语音转写"/><ComboBoxItem Content="文字模型"/>
             </ComboBox>
             <TextBox x:Name="HistorySearch" Width="210" Margin="0,0,8,0" TextChanged="HistorySearch_Changed" AutomationProperties.Name="搜索录音名称、用途或模型" ToolTip="搜索录音名称、用途或模型"/>
+            <Button x:Name="ClearGroup" Margin="0,0,8,0" Visibility="Collapsed" Click="ClearGroup_Click" MaxWidth="255"
+                    Style="{DynamicResource Quiet}" AutomationProperties.Name="取消录音或日期筛选">
+              <TextBlock x:Name="CurrentGroup" Style="{StaticResource LedgerText}"/>
+            </Button>
             <TextBlock x:Name="HistoryCount" Style="{DynamicResource Hint}" VerticalAlignment="Center"/>
           </WrapPanel>
           <DataGrid x:Name="HistoryTable" Grid.Row="1" IsReadOnly="True" AutoGenerateColumns="False" CanUserAddRows="False" CanUserSortColumns="False"
@@ -61,10 +105,99 @@
           <Border Grid.Row="2" x:Name="RequestDetails" Visibility="Collapsed" Background="{DynamicResource Brush.Surface.Subtle}" Padding="10,9" Margin="0,8,0,0" CornerRadius="{DynamicResource Radius.Panel}">
             <StackPanel>
               <TextBlock x:Name="RequestInfo" TextWrapping="Wrap"/>
+              <TextBlock x:Name="RequestEstimate" TextWrapping="Wrap" Style="{DynamicResource Hint}" Margin="0,4,0,0"/>
               <TextBlock x:Name="RequestTokens" TextWrapping="Wrap" Style="{DynamicResource Hint}" Margin="0,4,0,0"/>
             </StackPanel>
           </Border>
         </Grid>
+      </TabItem>
+      <TabItem Header="每场用量">
+        <DockPanel Margin="0,8,0,0">
+          <TextBlock DockPanel.Dock="Top" Style="{DynamicResource Hint}" Margin="0,0,0,8" TextWrapping="Wrap"
+                     Text="按录音归集转写和纪要请求。名称后显示最近请求时间和录音编号前六位。同名录音分别统计。"/>
+          <ContentControl x:Name="MeetingGroups" ContentTemplate="{StaticResource GroupedUsage}"
+                          HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
+        </DockPanel>
+      </TabItem>
+      <TabItem Header="每日用量">
+        <DockPanel Margin="0,8,0,0">
+          <TextBlock DockPanel.Dock="Top" Style="{DynamicResource Hint}" Margin="0,0,0,8" TextWrapping="Wrap"
+                     Text="按本机时区的请求发起日期统计，包含连接测试、当日重点和问会议。"/>
+          <ContentControl x:Name="DayGroups" ContentTemplate="{StaticResource GroupedUsage}"
+                          HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"/>
+        </DockPanel>
+      </TabItem>
+      <TabItem Header="费用试算">
+        <DockPanel Margin="0,8,0,0">
+          <DockPanel DockPanel.Dock="Top">
+            <ComboBox x:Name="PriceMode" SelectedIndex="0" Width="162" DockPanel.Dock="Left"
+                      AutomationProperties.Name="费用试算分组" SelectionChanged="PriceMode_Changed">
+              <ComboBoxItem Content="按模型 · 填单价"/>
+              <ComboBoxItem Content="按会议"/>
+              <ComboBoxItem Content="按日期"/>
+            </ComboBox>
+            <Button x:Name="RememberPrices" Content="记住单价" IsEnabled="False" Click="RememberPrices_Click"
+                    DockPanel.Dock="Right" Margin="10,0,0,0" ToolTip="仅保存类型、模型名和单价。清空该模型的三个价格后再保存，即可移除。"/>
+            <TextBlock x:Name="PriceTotal" Margin="14,0,0,0" FontWeight="SemiBold" VerticalAlignment="Center"
+                       AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap"/>
+          </DockPanel>
+          <TextBlock DockPanel.Dock="Top" x:Name="PriceHint" Style="{DynamicResource Hint}" TextWrapping="Wrap" Margin="0,4,0,6"/>
+          <Expander DockPanel.Dock="Bottom" Margin="0,4,0,0">
+            <Expander.Header>
+              <DockPanel>
+                <TextBlock Text="计价范围与限制" VerticalAlignment="Center" Margin="0,0,14,0"/>
+                <TextBlock x:Name="PriceSaveState" Style="{DynamicResource Hint}" VerticalAlignment="Center"
+                           TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+              </DockPanel>
+            </Expander.Header>
+            <TextBlock Style="{DynamicResource Hint}" TextWrapping="Wrap" Margin="4,0,4,0"
+                       Text="按本次单价试算全部日期，同类型同名模型共用单价。仅有汇总、用量不完整和待核对的记录不计金额。语音模型取自录音配置。缓存计入输入，推理计入输出。含已回传完整用量的失败请求。可估比例按已记录请求笔数统计。未计阶梯价、额度、时长计费和其他折扣，实际费用以服务商账单为准。"/>
+          </Expander>
+          <DataGrid x:Name="PriceTable" FrozenColumnCount="1" IsReadOnly="True" AutoGenerateColumns="False" CanUserAddRows="False"
+                    CanUserSortColumns="False" EnableRowVirtualization="True" RowHeight="42"
+                    ScrollViewer.HorizontalScrollBarVisibility="Auto" AutomationProperties.Name="模型单价与试算费用">
+            <DataGrid.Columns>
+              <DataGridTextColumn x:Name="PriceLabel" Header="类型 · 模型" Binding="{Binding Label}" Width="*" MinWidth="156" ElementStyle="{StaticResource PriceText}"/>
+              <DataGridTemplateColumn x:Name="InputRate" Header="输入价" Width="82" MinWidth="74">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <TextBox Style="{StaticResource RateBox}" Text="{Binding Input, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                             AutomationProperties.Name="{Binding Label, StringFormat={}{0} 每百万输入 Token 单价（元）}"/>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+              <DataGridTemplateColumn x:Name="OutputRate" Header="输出价" Width="82" MinWidth="74">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <TextBox Style="{StaticResource RateBox}" Text="{Binding Output, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                             AutomationProperties.Name="{Binding Label, StringFormat={}{0} 每百万输出 Token 单价（元）}"/>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+              <DataGridTemplateColumn x:Name="CacheRate" Header="缓存价" Width="82" MinWidth="74">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <TextBox Style="{StaticResource RateBox}" Text="{Binding Cached, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
+                             AutomationProperties.Name="{Binding Label, StringFormat={}{0} 每百万缓存命中 Token 单价（元）}"/>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+              <DataGridTextColumn x:Name="PriceInput" Header="输入含缓存" Visibility="Collapsed" Binding="{Binding Result.Input}" Width="108" MinWidth="96" ElementStyle="{StaticResource PriceNumber}"/>
+              <DataGridTextColumn x:Name="PriceOutput" Header="输出" Visibility="Collapsed" Binding="{Binding Result.Output}" Width="100" MinWidth="80" ElementStyle="{StaticResource PriceNumber}"/>
+              <DataGridTextColumn Header="已估（元）" Binding="{Binding Result.Amount}" Width="108" MinWidth="94" ElementStyle="{StaticResource PriceNumber}"/>
+              <DataGridTextColumn Header="可估 / 请求" Binding="{Binding Result.Coverage}" Width="100" MinWidth="96" ElementStyle="{StaticResource PriceNumber}"/>
+              <DataGridTextColumn Header="未估原因" Binding="{Binding Result.Reason}" Width="136" MinWidth="126" ElementStyle="{StaticResource PriceText}"/>
+              <DataGridTemplateColumn Header="明细" Width="72" MinWidth="66">
+                <DataGridTemplateColumn.CellTemplate>
+                  <DataTemplate>
+                    <Button Content="查看" Click="ViewPrice_Click" IsEnabled="{Binding Result.HasDetails}" Style="{DynamicResource Quiet}"
+                            AutomationProperties.Name="{Binding Label, StringFormat=查看{0}的试算明细}"/>
+                  </DataTemplate>
+                </DataGridTemplateColumn.CellTemplate>
+              </DataGridTemplateColumn>
+            </DataGrid.Columns>
+          </DataGrid>
+        </DockPanel>
       </TabItem>
     </TabControl>
     <DockPanel Grid.Row="2" Margin="0,10,0,0">

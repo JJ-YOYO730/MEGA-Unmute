@@ -74,11 +74,13 @@ internal sealed partial class CompanionActionsCheck
         Record("timeline-original-and-reschedules", true);
         var origin = tasks[0].Evidence[0];
         var originButton = await page.EvalAsync("$('[data-timeline-kind=Origin] [data-timeline-source]').textContent");
-        var player = window.Detail.PreviewForChecks;
+        var player = window.Detail.ReviewPlaybackForChecks;
+        var classic = window.Detail.PreviewForChecks;
         var muted = Presentation.AudioPreviewPlayer.MutedForDiagnostics;
         long? playedAt = null;
         void Sample(Presentation.AudioPreviewPlayer.PlaybackSample sample) { if (sample.Stage == "start") playedAt = sample.PositionMs; }
         player.PlaybackSampled += Sample;
+        classic.PlaybackSampled += Sample;
         Presentation.AudioPreviewPlayer.MutedForDiagnostics = true;
         try
         {
@@ -89,13 +91,32 @@ internal sealed partial class CompanionActionsCheck
             Record("timeline-link-uses-recording-offset", origin.StartMs is >= 1000 and { } ms && originButton.Contains(TimeSpan.FromMilliseconds(ms).ToString(@"mm\:ss"), StringComparison.Ordinal));
             Record("timeline-audio-seeks-to-quote", Math.Abs(playedAt!.Value - origin.StartMs!.Value) <= 80,
                 new { origin.StartMs, PlayerMs = playedAt });
-            var list = window.Detail.Sentences;
-            await UntilAsync(() => list.ItemContainerGenerator.ContainerFromItem(list.SelectedItem) is FrameworkElement row
-                && row.TranslatePoint(new System.Windows.Point(0, 0), list).Y is >= 0 and var y && y + row.ActualHeight <= list.ActualHeight + 1,
-                "jumped quote is visible in the transcript");
+            if (window.Detail.ReviewForChecks is { } transcriptReader && window.Detail.TranscriptWeb.IsVisible)
+            {
+                await UntilAsync(async () => await transcriptReader.EvalAsync($$"""
+                    (() => {
+                        const el = row(lines.findIndex(l => l.uid === '{{origin.UtteranceId:D}}'));
+                        if (!el) return false;
+                        const box = el.getBoundingClientRect(), view = list.getBoundingClientRect();
+                        return box.height > 0 && box.top >= view.top - 1 && box.bottom <= view.bottom + 1;
+                    })()
+                    """) == "true", "jumped quote is visible in the transcript reader");
+            }
+            else
+            {
+                var list = window.Detail.Sentences;
+                await UntilAsync(() => list.ItemContainerGenerator.ContainerFromItem(list.SelectedItem) is FrameworkElement row
+                    && row.TranslatePoint(new System.Windows.Point(0, 0), list).Y is >= 0 and var y && y + row.ActualHeight <= list.ActualHeight + 1,
+                    "jumped quote is visible in the transcript");
+            }
             await CapturePageAsync("timeline-jump.png");
         }
-        finally { player.Stop(); player.PlaybackSampled -= Sample; Presentation.AudioPreviewPlayer.MutedForDiagnostics = muted; }
+        finally
+        {
+            player.Stop(); player.PlaybackSampled -= Sample;
+            classic.Stop(); classic.PlaybackSampled -= Sample;
+            Presentation.AudioPreviewPlayer.MutedForDiagnostics = muted;
+        }
 
         diagnosticPhase = "weekly-review";
         window.Navigate(AppPage.Today);
@@ -131,6 +152,13 @@ internal sealed partial class CompanionActionsCheck
         window.OpenCommandPalette();
         var palette = window.ActiveCommandPalette!;
         await window.ViewModel.RefreshAsync();
+        palette.Query.Text = "仅本地检索的样例空结果";
+        Require(palette.Entries.Any(item => item.Key == "quote-index" && !item.IsActionable),
+            "Expected a noninteractive progress row.");
+        palette.HandleKey(Key.Enter);
+        await UntilAsync(() => palette.Entries.All(entry => entry.Key != "quote-index"), "wait for literal search");
+        Record("palette-enter-while-searching-keeps-query", window.ActiveCommandPalette == palette
+            && palette.IsVisible && palette.Query.Text == "仅本地检索的样例空结果" && palette.Results.SelectedIndex == -1);
         palette.Query.Text = colleague.Name;
         palette.Results.SelectedItem = palette.Entries.Single(item => item.Group == "人物" && item.Key == colleague.Id.ToString("N"));
         palette.HandleKey(Key.Enter);
@@ -150,6 +178,10 @@ internal sealed partial class CompanionActionsCheck
 
         window.OpenCommandPalette();
         palette = window.ActiveCommandPalette!;
+        palette.Query.Text = "近30天我的待办";
+        Record("palette-local-queries-without-punctuation", palette.Entries[0].Key == "ask-meeting"
+            && CommandPaletteWindow.IsMeetingQuestion("6102 PAB 结论变化")
+            && !CommandPaletteWindow.IsMeetingQuestion("温度变化"));
         var question = $"谁负责{tasks[0].DisplayTitle}？";
         palette.Query.Text = question;
         Require(palette.Entries.FirstOrDefault()?.Key == "ask-meeting", "Question did not come first.");

@@ -94,9 +94,24 @@ internal class DangerConfirmationDialog : Window
             ShowInTaskbar = false, ShowActivated = false, Focusable = false, IsHitTestVisible = false,
             Left = origin.X, Top = origin.Y, Width = owner.ActualWidth, Height = owner.ActualHeight
         };
+        void Align(object? sender, EventArgs e)
+        {
+            MainWindow.AlignModalWindow(owner, backdrop, backdrop: true);
+            MainWindow.AlignModalWindow(owner, this, backdrop: false);
+        }
         backdrop.Show();
+        MainWindow.AlignModalWindow(owner, backdrop, backdrop: true);
+        Loaded += Align;
+        ContentRendered += Align;
+        owner.LocationChanged += Align;
         try { return ShowDialog() == true; }
-        finally { backdrop.Close(); }
+        finally
+        {
+            owner.LocationChanged -= Align;
+            ContentRendered -= Align;
+            Loaded -= Align;
+            backdrop.Close();
+        }
     }
 
     protected static TextBlock Paragraph(string text, int top)

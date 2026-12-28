@@ -75,7 +75,10 @@ public sealed record FollowUpReminder(string TaskId, string Title, DateTimeOffse
     internal Guid ClaimToken { get; init; }
     internal DateTimeOffset? ReplacedTriggerAtUtc { get; init; }
 }
-public sealed record FollowUpInsight(string Text, IReadOnlyList<FollowUpEvidence> Evidence);
+public sealed record FollowUpInsight(string Text, IReadOnlyList<FollowUpEvidence> Evidence)
+{
+    [JsonIgnore] internal bool MatchedCorrection { get; init; }
+}
 public sealed record FollowUpAnswer(string Answer, IReadOnlyList<FollowUpInsight> Findings);
 public sealed record FollowUpPreparation(FollowUpSchedule Schedule, IReadOnlyList<FollowUpInsight> Decisions,
     IReadOnlyList<FollowUpTask> OpenTasks, string? Note)

@@ -91,6 +91,15 @@
               </Grid>
               <TextBlock x:Name="TextModelStatus" Style="{DynamicResource Hint}" Visibility="Collapsed" TextWrapping="Wrap"
                          Margin="0,6,0,0" AutomationProperties.LiveSetting="Polite"/>
+              <Label Target="{Binding ElementName=TextBackupModel}" Content="备用模型（可选，同一服务）" Padding="0,14,0,6"/>
+              <Grid>
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <TextBox x:Name="TextBackupModel" AutomationProperties.Name="备用文字模型名称" Margin="0,0,8,0"/>
+                <Button x:Name="UseTextBackup" Grid.Column="1" Content="使用备用模型" Click="UseTextBackup_Click"
+                        IsEnabled="False" ToolTip="交换主、备用模型的草稿，保存后生效。"/>
+              </Grid>
+              <TextBlock Style="{DynamicResource Hint}" Margin="0,5,0,0" TextWrapping="Wrap"
+                         Text="只在你手动切换并保存后用于新任务。不会自动切换、重发或测试。"/>
               <TextBlock x:Name="TextModelError" Visibility="Collapsed" Foreground="{DynamicResource Brush.Danger.Foreground}" TextWrapping="Wrap" Margin="0,6,0,0"/>
               <TextBlock Text="API Key" Style="{DynamicResource FieldLabel}" Margin="0,16,0,6"/>
               <PasswordBox x:Name="TextApiKey" AutomationProperties.Name="独立文本API密钥，留空保留已保存密钥"
@@ -99,11 +108,21 @@
               <WrapPanel><Button x:Name="TestTextConnection" Content="测试连接" Click="TestText_Click" Margin="0,0,8,8"
                                  ToolTip="发送固定短文本测试服务，可能产生服务费用。"/><Button Content="清除纪要密钥" Click="DeleteTextKey_Click" Style="{DynamicResource Quiet}" Margin="0,0,0,8"/></WrapPanel>
               <TextBlock x:Name="TextTestStatus" Style="{DynamicResource Hint}" AutomationProperties.LiveSetting="Polite"/>
+              <StackPanel x:Name="TextPausePanel" Visibility="Collapsed" Margin="0,3,0,10">
+                <TextBlock x:Name="TextPauseStatus" Style="{DynamicResource Hint}" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+                <Button x:Name="ResumeTextRequests" Content="恢复文字请求" Click="ResumeTextRequests_Click" HorizontalAlignment="Left" Margin="0,6,0,0"/>
+              </StackPanel>
               <CheckBox x:Name="AutoGenerateMinutes" AutomationProperties.Name="自动为新录音整理纪要" Margin="0,0,0,6"><TextBlock Text="自动为新录音整理和归档纪要" TextWrapping="Wrap"/></CheckBox>
               <TextBlock Text="任务分类无法在本地修正时，自动重试一次，可能额外计费。" Style="{DynamicResource Hint}" TextWrapping="Wrap"/>
               <TextBlock Text="文字整理初始并发（1–16）" Style="{DynamicResource FieldLabel}" Margin="0,16,0,6"/>
               <TextBox x:Name="TextConcurrency" Width="110" HorizontalAlignment="Left" AutomationProperties.Name="文字整理初始并发，1 至 16"
                        ToolTip="默认 8 路。设为 8 路或以上时，程序按耗时和限流情况调整。"/>
+              <CheckBox x:Name="EnableLongMeetingSplit" Content="超出容量时允许分段整理" Margin="0,18,0,4"/>
+              <TextBlock Text="最多分 6 段，另做 1 次合并，可能额外计费。普通会议仍整场生成。" TextWrapping="Wrap" />
+              <Label Target="{Binding ElementName=MinutesGlossary}" Content="纪要术语表（可选）" Padding="0,16,0,6"/>
+              <TextBox x:Name="MinutesGlossary" MinHeight="100" MaxHeight="200" AcceptsReturn="True"
+                       TextWrapping="Wrap" VerticalScrollBarVisibility="Auto" AutomationProperties.Name="纪要术语表" />
+              <TextBlock Text="每行一条，最多 60 行。例如 ECU=电控单元,电子控制单元，或 [6102] PAB=派诶比,帕比。项目词需同时匹配项目和术语。仅将匹配的词条提示给文字服务，保留原始转写。" TextWrapping="Wrap" Margin="0,6,0,0"/>
             </StackPanel>
           </Expander>
         </Grid>
@@ -278,6 +297,16 @@
             <TextBlock x:Name="ProductVersion" Style="{DynamicResource Hint}"/>
             <Expander x:Name="AboutAdvanced" Header="高级选项" IsExpanded="False" Margin="0,12,0,0">
               <StackPanel Margin="0,8,0,4">
+                <TextBlock Text="本机资料库" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
+                <TextBlock Text="备份含会议原文和人物资料，请妥善保管。录音、声纹音频、设置和密钥需另行保存。还原只生成独立副本。" Style="{DynamicResource Hint}" TextWrapping="Wrap" Margin="0,0,0,8"/>
+                <WrapPanel x:Name="DatabaseActions">
+                  <Button Tag="database-check" Content="检查资料库" Click="DatabaseAction_Click" Margin="0,0,8,6"/>
+                  <Button Tag="database-backup" Content="备份资料库" Click="DatabaseAction_Click" Margin="0,0,8,6"/>
+                  <Button Tag="database-restore" Content="还原为副本…" Click="DatabaseAction_Click" Margin="0,0,8,6"/>
+                  <Button Tag="database-open" Content="打开备份目录" Click="DatabaseAction_Click" Margin="0,0,8,6"/>
+                </WrapPanel>
+                <TextBlock x:Name="DatabaseStatus" Style="{DynamicResource Hint}" Margin="0,0,0,8"
+                           TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
                 <TextBlock Text="问题反馈" Style="{DynamicResource FieldLabel}" Margin="0,0,0,6"/>
                 <Button x:Name="ExportIssueLog" Content="导出问题日志…" HorizontalAlignment="Left" Click="ExportIssueLog_Click"
                         ToolTip="诊断包包含版本、系统信息、处理状态和错误记录。"/>

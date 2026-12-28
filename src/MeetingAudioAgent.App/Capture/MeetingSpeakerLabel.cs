@@ -41,6 +41,8 @@ internal readonly record struct MeetingSpeakerLabel(string? Name, bool Incomplet
 
     internal static MeetingSpeakerLabel FromControl(string text) => Parse([new(text)], fromOcr: false);
 
+    internal static bool HasSelfSuffix(string text) => SelfSuffix.IsMatch(text.Trim());
+
     internal static bool HasSpeakingMarker(string text) => Status.IsMatch(text);
 
     internal static MeetingSpeakerLabel Parse(IReadOnlyList<MeetingLabelLine> lines, int width = int.MaxValue, bool fromOcr = true)

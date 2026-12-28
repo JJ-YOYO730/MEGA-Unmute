@@ -87,6 +87,30 @@ public partial class MainWindow
         });
     }
 
+    // The owner may already have moved to a different DPI while an owned HWND is
+    // still using the original scale. Position both surfaces in device pixels.
+    internal static void AlignModalWindow(Window owner, Window layer, bool backdrop)
+    {
+        var handle = new WindowInteropHelper(layer).Handle;
+        if (handle == IntPtr.Zero || !owner.IsVisible || owner.WindowState == WindowState.Minimized
+            || !GetWindowRect(handle, out var bounds)) return;
+        var start = owner.PointToScreen(new System.Windows.Point());
+        var end = owner.PointToScreen(new System.Windows.Point(owner.ActualWidth, owner.ActualHeight));
+        var rect = Rectangle.FromLTRB((int)Math.Round(start.X), (int)Math.Round(start.Y),
+            (int)Math.Round(end.X), (int)Math.Round(end.Y));
+        if (rect.Width <= 0 || rect.Height <= 0) return;
+        var current = bounds.ToRectangle();
+        if (!backdrop)
+        {
+            rect = new Rectangle(rect.X + (rect.Width - current.Width) / 2,
+                rect.Y + (rect.Height - current.Height) / 2, current.Width, current.Height);
+            if (TryGetWindowWorkArea(new WindowInteropHelper(owner).Handle, out var area))
+                rect = FitWindowBounds(rect, area);
+        }
+        if (rect != current)
+            SetWindowPos(handle, IntPtr.Zero, rect.X, rect.Y, rect.Width, rect.Height, 0x0004 | 0x0010);
+    }
+
     internal static Rectangle FitWindowBounds(Rectangle current, Rectangle workArea)
     {
         var width = Math.Min(current.Width, workArea.Width);

@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using MeetingAudioAgent.Core.Settings;
+using MeetingAudioAgent.Core.Storage;
 using Microsoft.Data.Sqlite;
 
 namespace MeetingAudioAgent.Core.Meetings.Storage;
@@ -59,7 +60,12 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
                 CREATE TABLE IF NOT EXISTS day_versions(job_id TEXT PRIMARY KEY REFERENCES jobs(id),payload TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS day_digest_pending(day_key TEXT PRIMARY KEY, due_utc_ticks INTEGER NOT NULL);
                 PRAGMA user_version=1;
-                """);
+                """ + ImportedSourcesSchema);
+            using var pending = c.CreateCommand();
+            pending.Transaction = tx;
+            pending.CommandText = "SELECT 1 FROM pragma_table_info('day_digest_pending') WHERE name='context_json'";
+            if (pending.ExecuteScalar() is null)
+                Execute(c, tx, "ALTER TABLE day_digest_pending ADD COLUMN context_json TEXT");
             tx.Commit();
         }
     }
@@ -84,7 +90,31 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
     { using var c = Open(); return Read<T>(c, null, sql, parameters); }
 
     internal IReadOnlyList<StoredMeeting> GetMeetings() => Read<StoredMeeting>("SELECT payload FROM meetings ORDER BY id");
-    internal IReadOnlyList<(StoredMeeting Meeting, MinutesVersionBrief? Version, bool HasLines)> GetMeetingSummaryRows()
+    private SqliteReadCache<IReadOnlyList<(StoredMeeting, MinutesVersionBrief?, bool)>>? summaryCache;
+    private SqliteReadCache<IReadOnlyList<MinutesJob>>? jobsCache;
+
+    // Standalone repository callers do not own a lifetime. Only the coordinator opts into caching.
+    internal void StartReadCache()
+    {
+        summaryCache ??= new(paths.MeetingsDatabasePath);
+        jobsCache ??= new(paths.MeetingsDatabasePath);
+    }
+
+    internal void StopReadCache()
+    {
+        summaryCache?.Dispose();
+        jobsCache?.Dispose();
+    }
+
+    internal IReadOnlyList<StoredMeeting> GetMeetingsById(IReadOnlyCollection<Guid> ids) =>
+        ids.Count == 0 ? [] : Read<StoredMeeting>(
+            "SELECT payload FROM meetings WHERE id IN (SELECT value FROM json_each($ids)) ORDER BY id",
+            ("$ids", JsonSerializer.Serialize(ids)));
+
+    internal IReadOnlyList<(StoredMeeting Meeting, MinutesVersionBrief? Version, bool HasLines)> GetMeetingSummaryRows() =>
+        summaryCache?.Read(ReadMeetingSummaryRows) ?? ReadMeetingSummaryRows();
+
+    private IReadOnlyList<(StoredMeeting, MinutesVersionBrief?, bool)> ReadMeetingSummaryRows()
     {
         using var connection = Open();
         using var command = connection.CreateCommand();
@@ -100,6 +130,8 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
                     'Summary', json_extract(version.payload, '$.Artifact.Auxiliary.Summary'),
                     'IsManualEdit', json(CASE WHEN json_extract(version.payload, '$.IsManualEdit') = 1 THEN 'true' ELSE 'false' END),
                     'IsPartial', json(CASE WHEN json_extract(version.payload, '$.IsPartial') = 1 THEN 'true' ELSE 'false' END),
+                    'HasDecisionEvidence', json(CASE WHEN json_array_length(version.payload, '$.Artifact.Auxiliary.DecisionEvidence') > 0
+                        THEN 'true' ELSE 'false' END),
                     'IsProvisional', json(CASE WHEN json_extract(version.payload, '$.Artifact.IsProvisional') = 1 THEN 'true'
                         WHEN json_extract(version.payload, '$.TemplateVersion') = $oldTemplate
                             AND json_valid(version.payload ->> '$.Artifact.DataJson') = 1 THEN
@@ -128,15 +160,18 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
     }
     internal StoredMeeting? GetMeeting(Guid id) => Read<StoredMeeting>("SELECT payload FROM meetings WHERE id=$id", ("$id", id.ToString())).SingleOrDefault();
 
-    internal (StoredMeeting Meeting, IReadOnlyList<MinutesVersion> Versions) ReadMeetingWithVersions(Guid id)
+    internal (StoredMeeting Meeting, IReadOnlyList<MinutesVersion> Versions) ReadMeetingWithVersions(Guid id, bool currentOnly = false)
     {
         using var connection = Open();
         using var snapshot = connection.BeginTransaction(deferred: true);
         var key = ("$id", id.ToString());
         var meeting = Read<StoredMeeting>(connection, snapshot, "SELECT payload FROM meetings WHERE id=$id", key).SingleOrDefault()
             ?? throw new KeyNotFoundException("会议不存在");
-        var versions = Read<MinutesVersion>(connection, snapshot,
-            "SELECT payload FROM versions WHERE meeting_id=$id ORDER BY rowid DESC", key);
+        IReadOnlyList<MinutesVersion> versions = currentOnly
+            ? meeting.CurrentVersionId is { } current
+                ? Read<MinutesVersion>(connection, snapshot, "SELECT payload FROM versions WHERE meeting_id=$id AND id=$version",
+                    key, ("$version", current.ToString())) : []
+            : Read<MinutesVersion>(connection, snapshot, "SELECT payload FROM versions WHERE meeting_id=$id ORDER BY rowid DESC", key);
         snapshot.Commit();
         return (meeting, versions);
     }
@@ -198,16 +233,20 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
     }
 
     internal IReadOnlyList<MinutesJob> GetJobs() => Read<MinutesJob>("SELECT payload FROM jobs ORDER BY rowid");
-    internal IReadOnlyList<MinutesJob> GetJobBriefs() =>
+    internal IReadOnlyList<MinutesJob> GetJobBriefs() => jobsCache?.Read(ReadJobBriefs) ?? ReadJobBriefs();
+    private IReadOnlyList<MinutesJob> ReadJobBriefs() =>
         Read<MinutesJob>("SELECT json_remove(payload, '$.InputJson', '$.ConfigurationJson') FROM jobs ORDER BY rowid");
     internal MinutesJob? GetJob(Guid id) => Read<MinutesJob>("SELECT payload FROM jobs WHERE id=$id", ("$id", id.ToString())).SingleOrDefault();
-    internal MinutesJob? FindDayJob(string target, string inputVersion, string configVersion, string templateVersion) =>
+    // An unresolved attempt still exists after switching the model, endpoint or key.
+    internal MinutesJob? FindDayJob(string target, string inputVersion) =>
         Read<MinutesJob>("""
-            SELECT payload FROM jobs WHERE kind=$kind AND target=$target
-                AND json_extract(payload,'$.InputVersion')=$input AND json_extract(payload,'$.ConfigurationVersion')=$config
-                AND json_extract(payload,'$.TemplateVersion')=$template ORDER BY rowid DESC LIMIT 1
-            """, ("$kind", (int)MinutesJobKind.Day), ("$target", target), ("$input", inputVersion),
-            ("$config", configVersion), ("$template", templateVersion)).SingleOrDefault();
+            SELECT json_remove(payload, '$.InputJson', '$.ConfigurationJson') FROM jobs
+                WHERE kind=$kind AND target=$target AND json_extract(payload,'$.InputVersion')=$input
+                ORDER BY rowid DESC LIMIT 1
+            """, ("$kind", (int)MinutesJobKind.Day), ("$target", target), ("$input", inputVersion)).SingleOrDefault();
+    internal MinutesJob? LatestDayAttempt(string target) =>
+        Read<MinutesJob>("SELECT payload FROM jobs WHERE kind=$kind AND target=$target ORDER BY rowid DESC LIMIT 1",
+            ("$kind", (int)MinutesJobKind.Day), ("$target", target)).SingleOrDefault();
     internal MinutesJob? FindSourceJob(MinutesVersion version) => Read<MinutesJob>("""
         SELECT payload FROM jobs WHERE kind=$kind AND target=$target AND state=$state
             AND json_extract(payload,'$.InputVersion')=$input AND json_extract(payload,'$.ConfigurationVersion')=$config
@@ -240,7 +279,7 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
             SaveJob(c, tx, job); tx.Commit(); return job;
         }
     }
-    internal MinutesJob EnsureForcedMeetingJob(MinutesJob job)
+    internal MinutesJob EnsureForcedMeetingJob(MinutesJob job, bool reviewedCredentialChange = false)
     {
         lock (gate)
         {
@@ -252,7 +291,8 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
             var latest = Read<MinutesJob>(c, tx, "SELECT payload FROM jobs WHERE kind=$kind AND target=$target ORDER BY rowid DESC",
                 ("$kind", (int)MinutesJobKind.Meeting), ("$target", job.Target)).FirstOrDefault(previous => previous.InputVersion == job.InputVersion
                     && previous.ConfigurationVersion == job.ConfigurationVersion && previous.TemplateVersion == job.TemplateVersion);
-            if (latest?.State is MinutesJobState.Failed or MinutesJobState.Uncertain)
+            if (latest?.State is MinutesJobState.Failed or MinutesJobState.Uncertain &&
+                !(reviewedCredentialChange && job.CredentialBinding is not null && latest.CredentialBinding != job.CredentialBinding))
                 throw new InvalidOperationException("当前整理失败或结果不确定，请使用重试以复用已保存步骤；不确定请求重试可能再次产生费用");
             var forced = job with { JobKey = job.JobKey + "|manual|" + job.Id.ToString("N") };
             SaveJob(c, tx, forced); tx.Commit(); return forced;
@@ -333,14 +373,24 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
         }
     }
 
+    // A rejected receipt may have been billed, regardless of step name. A cancelled
+    // request that never left this machine and an explicit Requeue have no error.
+    private static bool RejectedResponse(GenerationStep step) =>
+        step is { State: CheckpointState.Invalid, Error: not null };
+
     private static void RecoverInterruptedJob(SqliteConnection c, SqliteTransaction tx, MinutesJob job)
     {
         var steps = Read<GenerationStep>(c, tx, "SELECT payload FROM steps WHERE job_id=$id", ("$id", job.Id.ToString()));
         var unknown = steps.Any(s => s.State is CheckpointState.Requesting or CheckpointState.Uncertain);
         foreach (var step in steps.Where(s => s.State == CheckpointState.Requesting))
             SaveStep(c, tx, step with { State = CheckpointState.Uncertain, Error = "程序退出前未保存完整响应；重试可能再次产生费用" });
-        SaveJob(c, tx, job with { State = unknown ? MinutesJobState.Uncertain : MinutesJobState.Queued,
-            Error = unknown ? "请求结果不确定；请确认后手动重试" : null });
+        var rejected = steps.Any(RejectedResponse);
+        SaveJob(c, tx, job with
+        {
+            State = unknown ? MinutesJobState.Uncertain : rejected ? MinutesJobState.Failed : MinutesJobState.Queued,
+            Error = unknown ? "请求结果不确定；请确认后手动重试"
+                : rejected ? "文字服务已返回结果，未通过校验，可能已计费。已保留成功步骤，请核对后手动重试。" : null
+        });
     }
     internal void UpgradeQueuedJobs(string templateVersion, IReadOnlyList<MeetingAudioAgent.Core.Contracts.MeetingPersonName>? roster = null)
     {
@@ -397,7 +447,7 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
         }
     }
 
-    internal int RetryFailedMeetings(IReadOnlyDictionary<Guid, string> attempts)
+    internal int RetryFailedMeetings(IReadOnlyDictionary<Guid, string> attempts, bool allowSplit = false)
     {
         if (attempts.Count == 0) return 0;
         lock (gate)
@@ -410,7 +460,7 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
                 var job = Read<MinutesJob>(c, tx, "SELECT payload FROM jobs WHERE id=$id", ("$id", id.ToString())).SingleOrDefault();
                 if (job is not { Kind: MinutesJobKind.Meeting, State: MinutesJobState.Failed, AllowPartial: false }
                     || job.AttemptKey != attempt) continue;
-                Requeue(c, tx, job);
+                Requeue(c, tx, job, allowSplit);
                 queued++;
             }
             tx.Commit();
@@ -418,22 +468,27 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
         }
     }
 
-    internal void RetryJob(Guid jobId)
+    internal void RetryJob(Guid jobId, bool allowSplit = false)
     {
         lock (gate)
         {
             using var c = Open(); using var tx = c.BeginTransaction(deferred: false);
             var job = Read<MinutesJob>(c, tx, "SELECT payload FROM jobs WHERE id=$id", ("$id", jobId.ToString())).Single();
             if (job.State is MinutesJobState.Queued or MinutesJobState.Generating or MinutesJobState.Completed) { tx.Commit(); return; }
-            Requeue(c, tx, job);
+            Requeue(c, tx, job, allowSplit);
             tx.Commit();
         }
     }
 
-    private static void Requeue(SqliteConnection c, SqliteTransaction tx, MinutesJob job)
+    private static void Requeue(SqliteConnection c, SqliteTransaction tx, MinutesJob job, bool allowSplit)
     {
-        foreach (var step in Read<GenerationStep>(c, tx, "SELECT payload FROM steps WHERE job_id=$id", ("$id", job.Id.ToString()))
-            .Where(s => s.State != CheckpointState.ResponseSaved))
+        var steps = Read<GenerationStep>(c, tx, "SELECT payload FROM steps WHERE job_id=$id", ("$id", job.Id.ToString()));
+        // A capacity failure occurs before any request. An explicit retry may grant
+        // the split permission without changing the identity of already paid work.
+        if (allowSplit && steps.Count == 0 && job.Kind == MinutesJobKind.Meeting
+            && JsonSerializer.Deserialize<TextProcessing.TextApiConfiguration>(job.ConfigurationJson) is { EnableLongMeetingSplit: false } config)
+            job = job with { ConfigurationJson = JsonSerializer.Serialize(config with { EnableLongMeetingSplit = true }) };
+        foreach (var step in steps.Where(s => s.State != CheckpointState.ResponseSaved))
             SaveStep(c, tx, step with { State = CheckpointState.Invalid, Error = null, Response = null });
         SaveJob(c, tx, job with { State = MinutesJobState.Queued, Error = null });
     }
@@ -469,11 +524,10 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
         {
             using var c = Open(); using var tx = c.BeginTransaction(deferred: false);
             var previous = Read<GenerationStep>(c, tx, "SELECT payload FROM steps WHERE job_id=$id AND step_key=$key", ("$id", jobId.ToString()), ("$key", key)).SingleOrDefault();
-            // A crash between rejecting the sole automatic retry and marking the job
-            // failed must not grant another attempt. Explicit Requeue clears the error.
+            // A new request fingerprint does not authorize retrying a rejected receipt.
             if (previous is not null && (previous.State is CheckpointState.Requesting or CheckpointState.Uncertain
-                || previous.Fingerprint == fingerprint && (previous.State != CheckpointState.Invalid
-                    || key == MinutesGenerator.TaskRetryStep && previous.Error is not null)))
+                || RejectedResponse(previous)
+                || previous.Fingerprint == fingerprint && previous.State != CheckpointState.Invalid))
             { started = false; tx.Commit(); return previous; }
             var step = new GenerationStep(jobId, key, fingerprint, CheckpointState.Requesting);
             SaveStep(c, tx, step); started = true; tx.Commit(); return step;
@@ -491,6 +545,11 @@ public sealed partial class MeetingMinutesRepository(AppPaths paths, bool backfi
             var existingJob = Read<MinutesJob>(c, tx, "SELECT payload FROM jobs WHERE id=$id", ("$id", job.Id.ToString())).Single();
             if (existingJob.State == MinutesJobState.Completed) { tx.Commit(); return; }
             var meeting = Read<StoredMeeting>(c, tx, "SELECT payload FROM meetings WHERE id=$id", ("$id", version.MeetingId.ToString())).Single();
+            if (version.RestoredLocally && (meeting.CurrentVersionId.HasValue || meeting.CandidateVersionId.HasValue
+                || existingJob.Target != version.MeetingId.ToString() || existingJob.Kind != MinutesJobKind.Meeting
+                || existingJob.InputVersion != version.InputVersion || meeting.Source.InputVersion != version.InputVersion
+                || existingJob.State != MinutesJobState.Failed))
+                throw new InvalidOperationException("只能从当前转写的失败任务恢复首份纪要");
             Execute(c, tx, "INSERT INTO versions(id,meeting_id,payload) VALUES($id,$m,$p)", ("$id", version.Id.ToString()), ("$m", version.MeetingId.ToString()), ("$p", JsonSerializer.Serialize(version)));
             var updated = ApplyTitle(meeting with { CurrentVersionId = version.Id, CandidateVersionId = null }, version);
             SaveMeeting(c, tx, updated);

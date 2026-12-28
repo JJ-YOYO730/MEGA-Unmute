@@ -1,7 +1,9 @@
+using System.Text.Json;
 using MeetingAudioAgent.Core;
 using MeetingAudioAgent.Core.Domain;
 using MeetingAudioAgent.Core.Settings;
 using MeetingAudioAgent.Core.Storage;
+using Microsoft.Data.Sqlite;
 
 namespace MeetingAudioAgent.App.ViewModels;
 
@@ -31,11 +33,12 @@ internal sealed record MicrophoneFilter(bool? Requested, bool Enabled, bool? App
         _ => null
     };
 
-    internal static async Task<Dictionary<Guid, MicrophoneFilter>> ReadAsync(AgentEngine engine, AppPaths paths,
+    internal static Task<Dictionary<Guid, MicrophoneFilter>> ReadAsync(AgentEngine engine, AppPaths paths,
         IReadOnlyList<RecordingSummary> summaries, bool reviewOnly, Dictionary<Guid, MicrophoneFilter> previous)
     {
         var stored = summaries.ToDictionary(s => s.Id);
-        var filters = new Dictionary<Guid, MicrophoneFilter>();
+        var facts = engine.GetMicrophoneFilterFacts(summaries);
+        var filters = new Dictionary<Guid, MicrophoneFilter>(summaries.Count);
         foreach (var s in summaries)
         {
             var requested = s.SavedMicrophoneRequest;
@@ -49,15 +52,15 @@ internal sealed record MicrophoneFilter(bool? Requested, bool Enabled, bool? App
             }
             var note = s.SpeechProcessingNote;
             var split = s.HasMicrophoneTrack;
-            var doc = split && s.TotalChunks > 0 ? await engine.GetTranscriptAsync(s.Id) : null;
-            var applied = doc?.MicrophoneFilterApplied == true;
+            var speech = facts.GetValueOrDefault(s.Id);
+            var applied = speech?.Applied == true;
             if (s.SavedMicrophoneRequest is { } chosen && s.CanToggleMicrophoneFilter) requested = chosen;
-            else if (note is not null || doc?.Chunks.Any(c => c.Channel == AudioChannel.Microphone) == true) requested = true;
+            else if (note is not null || speech?.HasMicrophone == true) requested = true;
             string? reason = note?.Replace("本次未应用麦克风过滤。", "").Replace("，使用普通混合转写。", "").Trim();
-            if (doc?.SpeechProcessingNote?.Contains("无法核实本人发言") == true)
+            if (speech?.CannotVerifySelf == true)
                 reason = string.Join("、", new[] { reason, "无法核实本人发言" }.Where(text => text is not null));
-            reason = doc?.MicrophoneFilterSafetyReason ?? reason;
-            if (applied && reason is null && doc!.Chunks.Any(c => c.Channel == AudioChannel.Mixed || c.State != ChunkState.Completed))
+            reason = speech?.SafetyReason ?? reason;
+            if (applied && reason is null && speech!.MixedOrIncomplete)
                 reason = "部分片段为混合转写或尚未完成";
             if (s.State == RecordingState.Completed && requested == true && !applied && reason is null)
                 reason = "缺少可核实的本人发言记录";
@@ -74,36 +77,86 @@ internal sealed record MicrophoneFilter(bool? Requested, bool Enabled, bool? App
                 : s.SegmentRecordingIds is { Count: > 0 } ? "合并录音沿用各片段设置，开关只读" : "本场正在转写，完成后可以修改";
             filters[s.Id] = new(requested, requested == true,
                 applied ? true : requested == false || reason is not null ? false : null, reason,
-                s.ChannelLayout == CaptureChannelLayout.LeftMicrophoneRightComputer, locked, doc?.MicrophoneFilterSafetyReason is not null)
+                s.ChannelLayout == CaptureChannelLayout.LeftMicrophoneRightComputer, locked, speech?.SafetyReason is not null)
             { CanConfirmLayout = !reviewOnly && editable && s.IsImported && !separated };
         }
-        var changed = filters.Where(pair => previous.GetValueOrDefault(pair.Key) != pair.Value).ToArray();
-        if (!reviewOnly && changed.Length > 0)
+        if (!reviewOnly)
         {
-            using var db = SqliteDatabase.Open(paths.DatabasePath);
-            using var tx = db.BeginTransaction();
-            using var cmd = db.CreateCommand();
-            cmd.Transaction = tx;
+            var changed = filters.Where(pair => previous.GetValueOrDefault(pair.Key) != pair.Value).ToDictionary();
+            if (changed.Count > 0) PersistChanges(paths, changed);
+        }
+        return Task.FromResult(filters);
+    }
+
+    private static void PersistChanges(AppPaths paths, Dictionary<Guid, MicrophoneFilter> changed)
+    {
+        using var db = SqliteDatabase.Open(paths.DatabasePath);
+        using var cmd = db.CreateCommand();
+        cmd.CommandText = """
+            SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='microphone_filter'),
+                EXISTS(SELECT 1 FROM sqlite_master WHERE type='view' AND name='microphone_filter_counts')
+            """;
+        bool table, counts;
+        using (var schema = cmd.ExecuteReader())
+        {
+            schema.Read();
+            table = schema.GetBoolean(0);
+            counts = schema.GetBoolean(1);
+        }
+        // The first in-memory snapshot is empty on every launch. Compare against the
+        // three persisted values before opening a write transaction or firing triggers.
+        if (table)
+        {
+            cmd.CommandText = """
+                SELECT m.recording_id,m.requested,m.applied,m.reason FROM json_each($ids) target
+                JOIN microphone_filter m ON m.recording_id=target.value
+                """;
+            cmd.Parameters.AddWithValue("$ids", JsonSerializer.Serialize(changed.Keys));
+            using (var rows = cmd.ExecuteReader())
+            {
+                while (rows.Read())
+                {
+                    var id = rows.GetGuid(0);
+                    var state = changed[id];
+                    if (state.Requested == (rows.IsDBNull(1) ? (bool?)null : rows.GetBoolean(1))
+                        && state.Applied == (rows.IsDBNull(2) ? (bool?)null : rows.GetBoolean(2))
+                        && state.Reason == (rows.IsDBNull(3) ? null : rows.GetString(3)))
+                        changed.Remove(id);
+                }
+            }
+            cmd.Parameters.Clear();
+            if (changed.Count == 0 && counts) return;
+        }
+
+        using var tx = db.BeginTransaction();
+        cmd.Transaction = tx;
+        if (!table || !counts)
+        {
             cmd.CommandText = """
                 CREATE TABLE IF NOT EXISTS microphone_filter(recording_id TEXT PRIMARY KEY REFERENCES recordings(id) ON DELETE CASCADE, requested INTEGER, applied INTEGER, reason TEXT);
                 CREATE VIEW IF NOT EXISTS microphone_filter_counts AS SELECT requested, applied, reason, count(*) AS recordings FROM microphone_filter GROUP BY requested, applied, reason;
                 """;
             cmd.ExecuteNonQuery();
-            cmd.CommandText = """
-                INSERT INTO microphone_filter SELECT id,$requested,$applied,$reason FROM recordings WHERE id=$id
-                ON CONFLICT(recording_id) DO UPDATE SET requested=excluded.requested, applied=excluded.applied, reason=excluded.reason;
-                """;
-            foreach (var (id, state) in changed)
-            {
-                cmd.Parameters.Clear();
-                cmd.Parameters.AddWithValue("$id", id.ToString());
-                cmd.Parameters.AddWithValue("$requested", (object?)state.Requested ?? DBNull.Value);
-                cmd.Parameters.AddWithValue("$applied", (object?)state.Applied ?? DBNull.Value);
-                cmd.Parameters.AddWithValue("$reason", (object?)state.Reason ?? DBNull.Value);
-                cmd.ExecuteNonQuery();
-            }
-            tx.Commit();
         }
-        return filters;
+        cmd.CommandText = """
+            INSERT INTO microphone_filter(recording_id,requested,applied,reason)
+            SELECT id,$requested,$applied,$reason FROM recordings WHERE id=$id
+            ON CONFLICT(recording_id) DO UPDATE SET requested=excluded.requested, applied=excluded.applied, reason=excluded.reason
+            WHERE microphone_filter.requested IS NOT excluded.requested OR microphone_filter.applied IS NOT excluded.applied
+                OR microphone_filter.reason IS NOT excluded.reason;
+            """;
+        var key = cmd.Parameters.Add("$id", SqliteType.Text);
+        var requested = cmd.Parameters.Add("$requested", SqliteType.Integer);
+        var applied = cmd.Parameters.Add("$applied", SqliteType.Integer);
+        var reason = cmd.Parameters.Add("$reason", SqliteType.Text);
+        foreach (var (id, state) in changed)
+        {
+            key.Value = id.ToString();
+            requested.Value = (object?)state.Requested ?? DBNull.Value;
+            applied.Value = (object?)state.Applied ?? DBNull.Value;
+            reason.Value = (object?)state.Reason ?? DBNull.Value;
+            cmd.ExecuteNonQuery();
+        }
+        tx.Commit();
     }
 }

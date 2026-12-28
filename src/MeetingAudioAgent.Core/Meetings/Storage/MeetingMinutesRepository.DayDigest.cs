@@ -2,6 +2,9 @@ using System.Text.Json;
 
 namespace MeetingAudioAgent.Core.Meetings.Storage;
 
+internal sealed record PendingDayContext(Guid Id, string ConfigurationVersion, string TemplateVersion, Guid? CredentialBinding,
+    bool Held = false);
+
 public sealed partial class MeetingMinutesRepository
 {
     internal void MigrateDayFingerprints(
@@ -40,26 +43,46 @@ public sealed partial class MeetingMinutesRepository
         }
     }
 
-    internal void MarkDayDigestPending(string key, long dueTicks)
+    internal void MarkDayDigestPending(string key, long dueTicks, PendingDayContext context)
     {
         using var connection = Open();
-        Execute(connection, null, "INSERT OR IGNORE INTO day_digest_pending(day_key,due_utc_ticks) VALUES($key,$due)",
-            ("$key", key), ("$due", dueTicks));
+        // Keep the original destination while coalescing subsequent edits, even after a restart.
+        Execute(connection, null, "INSERT OR IGNORE INTO day_digest_pending(day_key,due_utc_ticks,context_json) VALUES($key,$due,$context)",
+            ("$key", key), ("$due", dueTicks), ("$context", JsonSerializer.Serialize(context)));
+    }
+
+    internal PendingDayContext? GetPendingDayDigest(string key)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT context_json FROM day_digest_pending WHERE day_key=$key";
+        command.Parameters.AddWithValue("$key", key);
+        var value = command.ExecuteScalar();
+        if (value is null) return null;
+        if (value is string json)
+        {
+            try
+            {
+                if (JsonSerializer.Deserialize<PendingDayContext>(json) is { } context && context.Id != Guid.Empty)
+                    return context;
+            }
+            catch (JsonException) { }
+        }
+        // A pre-upgrade or unreadable pending row is not permission to use a new account.
+        return new(Guid.Empty, "", "", null, Held: true);
+    }
+
+    internal void HoldPendingDayDigest(string key, PendingDayContext context)
+    {
+        using var connection = Open();
+        Execute(connection, null, "UPDATE day_digest_pending SET due_utc_ticks=$never,context_json=$context WHERE day_key=$key",
+            ("$never", long.MaxValue), ("$context", JsonSerializer.Serialize(context with { Held = true })), ("$key", key));
     }
 
     internal void ClearPendingDayDigest(string key)
     {
         using var connection = Open();
         Execute(connection, null, "DELETE FROM day_digest_pending WHERE day_key=$key", ("$key", key));
-    }
-
-    internal bool IsDayDigestPending(string key)
-    {
-        using var connection = Open();
-        using var command = connection.CreateCommand();
-        command.CommandText = "SELECT 1 FROM day_digest_pending WHERE day_key=$key";
-        command.Parameters.AddWithValue("$key", key);
-        return command.ExecuteScalar() is not null;
     }
 
     internal IReadOnlyList<string> GetDueDayDigests(long utcTicks)

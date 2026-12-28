@@ -79,6 +79,7 @@ function renderDayFeedback(day) {
   const feedback = $('#dayFeedback');
   const retry = $('#retryDay');
   retry.hidden = !day.canRetry;
+  retry.textContent = day.requiresReview ? '核对后重新整理' : '重试当日重点';
   retry.disabled = !!action?.submitting;
   feedback.textContent = action?.submitting ? '正在提交当日重点整理…'
     : action?.error || day.notice || (day.successMs > 0 ? '当日重点已更新。' : '');
@@ -380,7 +381,8 @@ bridge.on('daily-open', () => {
   if (nowDialog.open) nowDialog.close();
   closePop();
 });
-bridge.ready();
+// Wait for weekly.js to attach its handlers before accepting a pending Pip navigation.
+document.addEventListener('DOMContentLoaded', () => bridge.ready(), { once: true });
 
 document.addEventListener('click', e => {
   const more = e.target.closest('#moreNotices');

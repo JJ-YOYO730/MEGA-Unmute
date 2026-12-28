@@ -26,7 +26,8 @@ public sealed partial class FollowUpService
             .Where(meeting => !deleted.Contains(meeting.Id) && meeting.StartUtc is not null && meeting.HasMinutes).ToArray();
         var projects = repository.Read(db => db.Projects(), EmptyProjects);
         var topics = MeetingTopics.Find(meetings.Select(meeting => (meeting.Id, meeting.Title)), projects);
-        var needed = meetings.Where(meeting => topics.Any(topic => topic.MeetingIds.Contains(meeting.Id))).ToArray();
+        var needed = meetings.Where(meeting => meeting.MayHaveDecisionEvidence
+            && topics.Any(topic => topic.MeetingIds.Contains(meeting.Id))).ToArray();
         var decisions = new Dictionary<Guid, IReadOnlyList<string>>();
         foreach (var source in await LoadMeetingsAsync(needed, ct).ConfigureAwait(false))
             decisions[source.Meeting.Id] = source.Provisional ? []

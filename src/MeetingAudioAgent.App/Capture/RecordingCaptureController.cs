@@ -11,13 +11,15 @@ internal sealed record CapturePlatform(TimeProvider Clock, ICaptureEndpoints End
     internal Func<Func<int, CancellationToken, Task<DingTalkWindowReading>>>? CreateDingTalkSpeakerReader { get; init; }
     internal Func<MeetingPageProvider, Func<int, CancellationToken, Task<DingTalkWindowReading>>>?
         CreateMeetingPageSpeakerReader { get; init; }
+    internal Func<Action, IDisposable>? WatchDevices { get; init; }
 
     internal static CapturePlatform Windows { get; } = new(TimeProvider.System, new WindowsWasapiEndpoints(),
         WindowsMeetingAudio.Scan, WindowsMeetingMute.Read, LegacyMeetingRecorder.TryReserve,
         LegacyMeetingRecorder.IsRunning, LegacyMeetingRecorder.CompetingRecorderProcessExists, LegacyMeetingRecorder.SettingsPath)
     {
         CreateDingTalkSpeakerReader = static () => new DingTalkSpeakerObserver().ReadAsync,
-        CreateMeetingPageSpeakerReader = static provider => new MeetingPageSpeakerObserver(provider).ReadAsync
+        CreateMeetingPageSpeakerReader = static provider => new MeetingPageSpeakerObserver(provider).ReadAsync,
+        WatchDevices = static changed => new WindowsDeviceChanges(changed)
     };
 }
 
@@ -30,6 +32,7 @@ public sealed class RecordingCaptureController : IAsyncDisposable
     private static readonly TimeSpan IdlePollInterval = TimeSpan.FromSeconds(2.5);
     private static readonly TimeSpan ActiveDeviceListInterval = TimeSpan.FromSeconds(3);
     private static readonly TimeSpan IdleDeviceListInterval = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan IdleLegacyInterval = TimeSpan.FromSeconds(5);
     private readonly Func<RecordingCaptureOptions> _loadOptions;
     private readonly Action<RecordingCaptureOptions> _saveOptions;
     private readonly Func<CapturedRecording, CancellationToken, Task<bool>> _registerAsync;
@@ -56,6 +59,9 @@ public sealed class RecordingCaptureController : IAsyncDisposable
     private int _startFailures;
     private long? _lastScanAt;
     private long? _lastDeviceListAt;
+    private long? _lastLegacyCheck;
+    private IDisposable? _deviceChanges;
+    private int _devicesChanged;
     private PeriodicTimer? _monitorTimer;
     private Task? _monitor;
     private Task? _registrationWorker;
@@ -127,17 +133,37 @@ public sealed class RecordingCaptureController : IAsyncDisposable
         }
     }
 
-    public async Task InitializeAsync()
+    // Standalone controllers have no library to wait for. App startup sets the gate
+    // before dispatching any device or journal work.
+    internal Task<bool> RegistrationReady { get; set; } = Task.FromResult(true);
+
+    public Task InitializeAsync() => InitializeAsync(startMonitoring: true);
+
+    internal async Task InitializeAsync(bool startMonitoring)
     {
         await _operations.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_initialized || _closing) return;
+            if (_closing) return;
+            if (_initialized)
+            {
+                // A warm recorder already loaded the user's options and devices. Only
+                // the original window activation path may enable automatic detection.
+                if (startMonitoring && _registrationWorker is not null && _monitor is null)
+                {
+                    StartMonitorLocked();
+                    Publish(Current);
+                }
+                return;
+            }
             _options = (_loadOptions() ?? new()).Normalize();
+            if (_closing) return;
             var migrationMessage = MigratePreferences();
             if (!_options.RememberMicrophoneDevice) _options = _options with { MicrophoneDeviceId = "" };
             _legacyBlocked = ReadLegacyState(duringCapture: false);
+            if (_closing) return;
             RefreshMicrophones();
+            if (_closing) return;
             _initialized = true;
             Publish(Current with { CanStart = false, Message = _legacyBlocked ? LegacyMessage : migrationMessage ?? IdleMessage(), Issue = migrationMessage });
             foreach (var entry in _archive.Load().Where(entry => entry.State == CaptureFileState.ReadyToRegister).Reverse())
@@ -146,13 +172,22 @@ public sealed class RecordingCaptureController : IAsyncDisposable
             if (!_closing)
             {
                 var token = _lifetime.Token;
+                try { _deviceChanges = _platform.WatchDevices?.Invoke(() => Interlocked.Exchange(ref _devicesChanged, 1)); }
+                catch (Exception ex) { System.Diagnostics.Debug.WriteLine("音频设备更改通知不可用，保留轮询。" + ex.Message); }
                 _registrationWorker = Task.Run(() => ProcessRegistrationsAsync(token));
-                var timer = _monitorTimer = new(MonitorPeriod(Current), _platform.Clock);
-                _monitor = Task.Run(() => MonitorAsync(timer, token));
+                if (startMonitoring) StartMonitorLocked();
                 Publish(Current with { CanStart = !_legacyBlocked });
             }
         }
         finally { _operations.Release(); }
+    }
+
+    private void StartMonitorLocked()
+    {
+        if (_closing) return;
+        var token = _lifetime.Token;
+        var timer = _monitorTimer = new(MonitorPeriod(Current), _platform.Clock);
+        _monitor = Task.Run(() => MonitorAsync(timer, token));
     }
 
     public async Task StartManualAsync()
@@ -263,9 +298,14 @@ public sealed class RecordingCaptureController : IAsyncDisposable
             if (options.AutoRecordMeetings != _options.AutoRecordMeetings || !options.AllowedProcesses.SequenceEqual(_options.AllowedProcesses))
             {
                 _lastScanAt = null;
-                if (!options.AutoRecordMeetings && _startFailures > 0) ResetStartupAttempts();
-                if (!options.AutoRecordMeetings && _active is null && _manuallyStoppedMeeting is null)
+                if (_active is null)
+                {
+                    // Require a new continuous observation after changing monitoring or the
+                    // allowlist. Keep manual-stop suppression until absence is confirmed.
+                    _detection.Reset();
+                    ResetStartupAttempts();
                     _lastScan = AudioSessionScan.Unavailable;
+                }
             }
             Volatile.Write(ref _options, options);
             if (_active is { } recording) UpdateMeetingPageSpeakerSampling(recording);
@@ -312,7 +352,10 @@ public sealed class RecordingCaptureController : IAsyncDisposable
     private async Task TickLockedAsync()
     {
         var now = _platform.Clock.GetTimestamp();
-        var rescan = _lastScanAt is null || _platform.Clock.GetElapsedTime(_lastScanAt.Value, now) >= ScanInterval;
+        var devicesChanged = Interlocked.Exchange(ref _devicesChanged, 0) != 0;
+        // Avoid skipping every other idle poll when the timer fires just ahead of one second.
+        var rescan = devicesChanged || _monitorTimer?.Period == ScanInterval || _lastScanAt is null ||
+            _platform.Clock.GetElapsedTime(_lastScanAt.Value, now) >= ScanInterval;
         if (rescan)
         {
             if (_options.AutoRecordMeetings || _active is not null || _manuallyStoppedMeeting is not null)
@@ -320,12 +363,18 @@ public sealed class RecordingCaptureController : IAsyncDisposable
             else
                 _lastScanAt = now;
 
-            var legacyNow = ReadLegacyState(duringCapture: _active is not null);
-            if (legacyNow != _legacyBlocked)
+            // TryReserve still performs the full legacy-recorder check at every start.
+            if (_active is not null || _legacyBlocked ||
+                _lastLegacyCheck is null || _platform.Clock.GetElapsedTime(_lastLegacyCheck.Value, now) >= IdleLegacyInterval)
             {
-                _legacyBlocked = legacyNow;
-                if (_active is null)
-                    Publish(Current with { CanStart = !_legacyBlocked, Message = _legacyBlocked ? LegacyMessage : IdleMessage() });
+                _lastLegacyCheck = now;
+                var legacyNow = ReadLegacyState(duringCapture: _active is not null);
+                if (legacyNow != _legacyBlocked)
+                {
+                    _legacyBlocked = legacyNow;
+                    if (_active is null)
+                        Publish(Current with { CanStart = !_legacyBlocked, Message = _legacyBlocked ? LegacyMessage : IdleMessage() });
+                }
             }
         }
 
@@ -342,12 +391,16 @@ public sealed class RecordingCaptureController : IAsyncDisposable
                 await FinishLockedAsync(trackLost ? "持续无法确认会议音频活动，当前录音已停止并暂存。" : null).ConfigureAwait(false);
             }
             else
+            {
+                if (devicesChanged) active.Worker.RefreshEndpoints();
                 RefreshActiveState(active);
+            }
         }
 
         if (_options.AutoRecordMeetings && _active is null && !_legacyBlocked && _detection.Active is { } meeting &&
+            _lastScan.Match(meeting) is not null &&
             !meeting.InSameSession(_manuallyStoppedMeeting) &&
-            (!meeting.InSameSession(_attemptedMeeting) || rescan && CanRetryStart(meeting, now)))
+            (!meeting.InSameSession(_attemptedMeeting) || rescan && CanRetryStart(now)))
         {
             if (!meeting.InSameSession(_attemptedMeeting)) ResetStartupAttempts();
             _attemptedMeeting = meeting;
@@ -355,8 +408,8 @@ public sealed class RecordingCaptureController : IAsyncDisposable
             await StartLockedAsync(automatic: true, meeting).ConfigureAwait(false);
         }
 
-        var deviceListInterval = IsCompletelyIdle(Current) ? IdleDeviceListInterval : ActiveDeviceListInterval;
-        if (_lastDeviceListAt is null || _platform.Clock.GetElapsedTime(_lastDeviceListAt.Value, now) >= deviceListInterval)
+        var deviceListInterval = _active is null ? IdleDeviceListInterval : ActiveDeviceListInterval;
+        if (devicesChanged || _lastDeviceListAt is null || _platform.Clock.GetElapsedTime(_lastDeviceListAt.Value, now) >= deviceListInterval)
         {
             RefreshMicrophones();
             if (_active is null && Current.Pending.Count > 0) RefreshPending();
@@ -391,9 +444,8 @@ public sealed class RecordingCaptureController : IAsyncDisposable
         Publish(Current);
     }
 
-    private bool CanRetryStart(AudioMeeting meeting, long now) =>
+    private bool CanRetryStart(long now) =>
         _startFailedAt is { } failedAt && _startFailures is > 0 && _startFailures <= StartupRetrySeconds.Length &&
-        _lastScan.Meetings.Any(item => item.InSameSession(meeting)) &&
         _platform.Clock.GetElapsedTime(failedAt, now) >= TimeSpan.FromSeconds(StartupRetrySeconds[_startFailures - 1]);
 
     private void ResetStartupAttempts()
@@ -430,6 +482,7 @@ public sealed class RecordingCaptureController : IAsyncDisposable
         try
         {
             reservation = _platform.TryReserve();
+            if (_closing) return;
             if (reservation is null)
             {
                 _legacyBlocked = true;
@@ -446,11 +499,27 @@ public sealed class RecordingCaptureController : IAsyncDisposable
                 : meeting.WindowTitle;
             Publish(Current with { IsStarting = true, IsSaving = true, CanStart = false, Message = "正在启动录音。", Issue = null, IsRecoveryIssue = false });
             var entry = prepared = await Task.Run(() => _archive.Prepare(Options.ArchiveRoot, title!, meeting?.ProcessName, startedAt, automatic)).ConfigureAwait(false);
-            var worker = new WasapiCaptureRecording(entry, _options, meeting?.OutputDeviceId, _platform.Endpoints, clock, start);
-            var active = _active = new(entry, worker, reservation, meeting, start);
-            reservation = null;
-            if (await worker.Started.ConfigureAwait(false))
+            // Preparing a destination can overlap confirmed exit. Install the worker
+            // under the close lock so exit either stops it or prevents its creation.
+            ActiveRecording? active = null;
+            lock (_disposeLock)
             {
+                if (!_closing)
+                {
+                    var worker = new WasapiCaptureRecording(entry, _options, meeting?.OutputDeviceId, _platform.Endpoints, clock, start);
+                    active = _active = new(entry, worker, reservation, meeting, start);
+                    reservation = null;
+                }
+            }
+            if (active is null)
+            {
+                _archive.DiscardUnopened(entry);
+                Publish(Current with { IsStarting = false, IsSaving = false, CanStart = false });
+                return;
+            }
+            if (await active.Worker.Started.ConfigureAwait(false))
+            {
+                if (_closing) return;
                 _startFailures = 0;
                 _startFailedAt = null;
                 RefreshActiveState(active);
@@ -472,7 +541,8 @@ public sealed class RecordingCaptureController : IAsyncDisposable
     private void RefreshActiveState(ActiveRecording active)
     {
         active.Meeting ??= _lastScan.Meetings.FirstOrDefault();
-        if (active.Meeting is { } meeting && _lastScan.Meetings.FirstOrDefault(item => item.InSameSession(meeting)) is { } latest)
+        var route = active.Meeting?.InSameSession(_detection.Active) == true ? _detection.Active : _lastScan.Match(active.Meeting);
+        if (route is { } latest)
         {
             active.Meeting = latest;
             active.Worker.SetMeetingOutput(latest.OutputDeviceId);
@@ -480,10 +550,32 @@ public sealed class RecordingCaptureController : IAsyncDisposable
         UpdateMeetingPageSpeakerSampling(active);
         active.Worker.SetMeetingMute(_mute.Poll(active.Entry.Id, active.Meeting, _lastScan, _options.FollowMeetingMicrophoneMute));
         var message = Current.IsRecording ? Current.Message : RecordingMessage(active);
-        CheckHealth(active);
-        Publish(Current with { IsStarting = false, IsRecording = true, IsSaving = false, CanStart = false, Title = active.Entry.Title, HealthWarning = active.HealthWarning,
-            StartedAt = active.Entry.StartedAt, Automatic = active.Entry.Automatic, Message = message, Report = active.Worker.Report,
+        var report = active.Worker.Report;
+        CheckpointEvents(active, report);
+        Publish(Current with { IsStarting = false, IsRecording = true, IsSaving = false, CanStart = false, Title = active.Entry.Title,
+            HealthWarning = report.HealthWarning,
+            StartedAt = active.Entry.StartedAt, Automatic = active.Entry.Automatic, Message = message, Report = report,
             Level = active.Worker.TakeLevel() });
+    }
+
+    private void CheckpointEvents(ActiveRecording active, CaptureReport report)
+    {
+        if (report.EndedAt.HasValue || !active.Checkpoint.IsCompleted ||
+            ReferenceEquals(active.LastEvents, report.Events) ||
+            report.Duration - active.LastCheckpoint < TimeSpan.FromSeconds(5)) return;
+        active.LastCheckpoint = report.Duration;
+        active.LastEvents = report.Events;
+        // Keep durable journal I/O off the capture thread. Finish awaits the one pending
+        // write before publishing the final state, so a stale checkpoint cannot replace it.
+        active.Checkpoint = Task.Run(() =>
+        {
+            try { _archive.Checkpoint(active.Entry, report); }
+            catch (Exception ex)
+            {
+                active.LastEvents = null; // retry after the write throttle, even if no new event arrives
+                System.Diagnostics.Debug.WriteLine("暂存录音报告失败：" + ex.Message);
+            }
+        });
     }
 
     private void UpdateMeetingPageSpeakerSampling(ActiveRecording active)
@@ -501,7 +593,11 @@ public sealed class RecordingCaptureController : IAsyncDisposable
             ? _platform.CreateDingTalkSpeakerReader?.Invoke()
             : _platform.CreateMeetingPageSpeakerReader?.Invoke(source);
         if (reader is not null)
+        {
+            // Only WeCom needs peak bins, but no page provider can vouch for a different output.
+            active.Worker.SpeakerActivity = new(trackLevels: source == MeetingPageProvider.WeCom);
             active.SpeakerSampling = new(_platform.Clock, active.StartTimestamp, processId, reader, source);
+        }
     }
 
     internal static MeetingPageProvider? SpeakerProvider(string processName) =>
@@ -513,24 +609,36 @@ public sealed class RecordingCaptureController : IAsyncDisposable
             _ => null
         };
 
-    /// <summary>Eight seconds in, warn once if the microphone delivers no data or stays near silence.</summary>
-    private static void CheckHealth(ActiveRecording active)
-    {
-        if (active.HealthChecked || DateTimeOffset.Now - active.Entry.StartedAt < TimeSpan.FromSeconds(8)) return;
-        active.HealthChecked = true;
-        var (frames, peak) = active.Worker.MicrophoneHealth();
-        if (frames == 0) active.HealthWarning = "麦克风没有收到声音数据，可能被其他程序占用或已断开。请在设置里检查录音设备。";
-        else if (peak < 160 && !active.Worker.MeetingMuted) active.HealthWarning = "麦克风几乎没有声音，请检查是否被静音或选错了设备。";
-    }
-
     private async Task FinishLockedAsync(string? reason = null)
     {
         if (_active is not { } active) return;
         Publish(Current with { IsStarting = false, IsRecording = false, IsSaving = true, CanStart = false, Message = "正在保存录音。" });
         try
         {
-            var entry = active.Entry with { DingTalkSpeakerSamples = active.SpeakerSampling?.Stop() };
+            var issue = PageSamplingIssue.NoReader;
+            var samples = active.SpeakerSampling?.Stop(out issue);
             var result = await active.Worker.StopAsync().ConfigureAwait(false);
+            await active.Checkpoint.ConfigureAwait(false);
+            if (result.MonitoringInterrupted)
+            {
+                // Never resume from the pre-suspend PID or a stale automatic start attempt.
+                _detection.Reset();
+                _lastScan = AudioSessionScan.Unavailable;
+                _lastScanAt = null;
+                ResetStartupAttempts();
+            }
+            if (active.Worker.SpeakerActivity is { } activity && (samples != null || _options.MeetingPageSpeakerLabelsEnabled))
+            {
+                var hadNames = samples != null;
+                samples = activity.Filter(samples);
+                if (hadNames && samples is null) issue = PageSamplingIssue.Filtered;
+            }
+            var entry = active.Entry with
+            {
+                DingTalkSpeakerSamples = samples,
+                SpeakerPageIssue = samples is not null ? default :
+                    _options.MeetingPageSpeakerLabelsEnabled ? issue : PageSamplingIssue.DisabledAtStop
+            };
             Publish(Current with { Report = result.Report });
             var reviewReason = reason ?? result.Failure;
             if (active.Entry.Automatic && result.Report.Duration < TimeSpan.FromSeconds(10))
@@ -576,24 +684,27 @@ public sealed class RecordingCaptureController : IAsyncDisposable
     {
         try
         {
+            // Publishing includes screening and moving a local file. Wait before taking
+            // the first journal entry, not just before the final database callback.
+            var ready = await RegistrationReady.WaitAsync(ct).ConfigureAwait(false);
             await foreach (var entry in _registrations.Reader.ReadAllAsync(ct).ConfigureAwait(false))
             {
                 await _operations.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
                     var status = Current;
-                    if (!status.IsRecording && !status.IsStarting && !status.IsSaving &&
+                    if (ready && !status.IsRecording && !status.IsStarting && !status.IsSaving &&
                         (status.Report is null || status.Report.Id == entry.Id))
                         Publish(status with { Message = "录音已保存在本地，正在入库。" });
                 }
                 finally { _operations.Release(); }
-                await RegisterAsync(entry, ct).ConfigureAwait(false);
+                await RegisterAsync(entry, ready, ct).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 
-    private async Task RegisterAsync(CaptureJournalEntry entry, CancellationToken ct)
+    private async Task RegisterAsync(CaptureJournalEntry entry, bool ready, CancellationToken ct)
     {
         CapturedRecording? registered = null;
         string? issue = null;
@@ -601,6 +712,7 @@ public sealed class RecordingCaptureController : IAsyncDisposable
         var inLibrary = false;
         try
         {
+            if (!ready) throw new InvalidOperationException("资料库尚未就绪，已保留录音，等待下次启动。");
             var recording = await _archive.PublishAsync(entry, ct, ScreenCapture).ConfigureAwait(false);
             inLibrary = await _registerAsync(recording, ct).ConfigureAwait(false);
             registered = recording;
@@ -691,9 +803,12 @@ public sealed class RecordingCaptureController : IAsyncDisposable
     private static string RecordingMessage(ActiveRecording recording) => recording.Entry.Automatic ? "正在自动录音。" : "正在手动录音。";
 
     private bool IsCompletelyIdle(CaptureStatus status) => _active is null && !_options.AutoRecordMeetings &&
-        _manuallyStoppedMeeting is null && status.Pending.Count == 0 && !status.IsStarting && !status.IsSaving;
+        _manuallyStoppedMeeting is null && !status.IsStarting && !status.IsSaving;
 
-    private TimeSpan MonitorPeriod(CaptureStatus status) => IsCompletelyIdle(status) ? IdlePollInterval : ActivePollInterval;
+    private TimeSpan MonitorPeriod(CaptureStatus status) =>
+        IsCompletelyIdle(status) ? IdlePollInterval :
+        _active is null && _lastScanAt.HasValue && !status.HasMeetingAudio && !status.IsSaving && !status.IsStarting
+            ? ScanInterval : ActivePollInterval;
 
     private void PublishIssue(string message, bool isRecoveryIssue = false) =>
         Publish(Current with { Message = message, Issue = message, IsRecoveryIssue = isRecoveryIssue });
@@ -702,8 +817,10 @@ public sealed class RecordingCaptureController : IAsyncDisposable
     {
         status = status with
         {
-            IsInitialized = _initialized && _monitor is not null,
+            IsInitialized = !_closing && _initialized && _registrationWorker is not null,
+            CanStart = !_closing && status.CanStart,
             Level = status.IsRecording ? status.Level : default,
+            HealthWarning = status.IsRecording ? status.HealthWarning : null,
             IsRegistering = !_closing && _queuedRegistrationIds.Count > 0,
             IsMonitoring = _monitor is { IsCompleted: false } && !_closing && !_legacyBlocked && _options.AutoRecordMeetings,
             HasMeetingAudio = (_options.AutoRecordMeetings || _active is not null || _manuallyStoppedMeeting is not null)
@@ -729,6 +846,9 @@ public sealed class RecordingCaptureController : IAsyncDisposable
     private async Task CloseAsync()
     {
         _closing = true;
+        // An in-flight device scan can own _operations. Fix the recording cutoff
+        // immediately; FinishLockedAsync awaits this same worker and seals its file.
+        if (Volatile.Read(ref _active) is { } active) _ = active.Worker.StopAsync();
         _lifetime.Cancel();
         try
         {
@@ -746,6 +866,7 @@ public sealed class RecordingCaptureController : IAsyncDisposable
         finally
         {
             _monitorTimer?.Dispose();
+            _deviceChanges?.Dispose();
             _lifetime.Dispose();
         }
     }
@@ -759,7 +880,8 @@ public sealed class RecordingCaptureController : IAsyncDisposable
         internal AudioMeeting? Meeting { get; set; } = meeting;
         internal long StartTimestamp { get; } = startTimestamp;
         internal DingTalkSpeakerSampling? SpeakerSampling { get; set; }
-        internal bool HealthChecked { get; set; }
-        internal string? HealthWarning { get; set; }
+        internal Task Checkpoint { get; set; } = Task.CompletedTask;
+        internal TimeSpan LastCheckpoint { get; set; }
+        internal IReadOnlyList<CaptureEvent>? LastEvents { get; set; }
     }
 }

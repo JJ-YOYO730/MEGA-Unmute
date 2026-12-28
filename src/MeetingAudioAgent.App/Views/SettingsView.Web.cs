@@ -19,7 +19,7 @@ public partial class SettingsView
         "InputDirectories", "OutputDirectory", "ArchiveImportedAudio", "RecordingMinimumSeconds", "RecordingSpeechMinimumSeconds",
         "Recursive", "Extensions", "CompletionPolicy", "StableSeconds", "MarkerSuffix", "KeepOnlySelf",
         "ApiBaseUrl", "ApiKey", "AutoProcess", "Workspace", "AsrModel", "Concurrency", "TimeoutSeconds", "RateRetries",
-        "TextApiBaseUrl", "TextApiModel", "TextApiKey", "AutoGenerateMinutes", "TextConcurrency", "MeetingsTimeZone",
+        "TextApiBaseUrl", "TextApiModel", "TextBackupModel", "TextApiKey", "AutoGenerateMinutes", "TextConcurrency", "MeetingsTimeZone", "EnableLongMeetingSplit", "MinutesGlossary",
         "TextTimeout", "TextRetries", "TextInputLimit", "TextOutputLimit", "TextReasoningEffort", "TextUseMaxCompletion",
         "FfmpegPath", "ModelPath", "MatchThreshold", "MatchMargin"
     ];
@@ -56,7 +56,10 @@ public partial class SettingsView
         install = InstallComponent.IsEnabled,
         cancelInstall = CancelInstall.IsEnabled,
         exportIssueLog = CanExportIssueLog,
+        databaseActions = CanMaintainDatabases,
         test = TestTextConnection.IsEnabled,
+        textPauseReason = TextPauseReason,
+        canUseBackup = CanUseTextBackup(),
         invalid = _invalidField?.Name
     };
 
@@ -83,6 +86,8 @@ public partial class SettingsView
             dataDirectory = DataDirectory.Text,
             version = ProductVersion.Text,
             notice = Notice.Text,
+            databaseStatus = DatabaseStatus.Text,
+            databaseFailed = _maintenanceFailed,
             issueExportStatus = IssueExportStatus.Text,
             issueExportTone = _issueExportTone
     };
@@ -177,7 +182,15 @@ public partial class SettingsView
             AppLog.Write(speech ? "SpeechTest" : "TextTest", error.GetType().Name);
             result = new(false, "请求未完成，请检查服务地址、密钥和网络后重试。");
         }
-        finally { if (!speech) TestTextConnection.IsEnabled = true; }
+        finally
+        {
+            if (!speech)
+            {
+                TestTextConnection.IsEnabled = true;
+                UpdateActionAvailability();
+                WebFormChanged?.Invoke(this, EventArgs.Empty);
+            }
+        }
         if (ConnectionStamp(speech) != stamp) return new(false, $"{service}配置已更改，请重新测试。");
         if (tested) RememberConnection(speech, stamp, result.Success, draft);
         var outcome = result.Success ? "连接成功" : "连接失败";
@@ -265,6 +278,11 @@ public partial class SettingsView
         }
         if (action == "open-data") { OpenSettingsLink(_vm.Paths.DataRoot); return; }
         if (action == "open-archive") { OpenArchiveFolder(); return; }
+        if (action is "database-check" or "database-backup" or "database-open" or "database-restore")
+        {
+            await RunDatabaseActionAsync(action);
+            return;
+        }
         if (action == "export-issue-log") { await ExportIssueLogAsync(); return; }
         if (action == "licenses" && File.Exists(LicensesPath))
         {
@@ -289,6 +307,8 @@ public partial class SettingsView
                 catch (ArgumentException error) { UiFeedback.Show(Notice, error.Message, StatusTone.Error); }
                 break;
             case "cancel": DiscardChanges(); break;
+            case "resume-text": await ResumeTextRequestsAsync(); break;
+            case "use-backup": SwapTextBackup(); break;
             case "input-folder": InputBrowse_Click(this, new RoutedEventArgs()); break;
             case "output-folder": OutputBrowse_Click(this, new RoutedEventArgs()); break;
             case "ffmpeg-file": FfmpegBrowse_Click(this, new RoutedEventArgs()); break;

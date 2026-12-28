@@ -5,6 +5,8 @@ using System.Text.Json;
 using MeetingAudioAgent.Core.Contracts;
 using MeetingAudioAgent.Core.Settings;
 
+[assembly: System.Runtime.CompilerServices.InternalsVisibleTo("MeetingAudioAgent.Voice.Tests")]
+
 namespace MeetingAudioAgent.Voice;
 
 /// <summary>Returns local identity suggestions only. The Core engine owns manual assignments and lock protection.</summary>
@@ -16,10 +18,19 @@ public sealed partial class LocalVoiceService : IVoiceService, IMeetingVoiceServ
     private readonly SemaphoreSlim gate = new(1,1);
     private CampPlusExtractor? extractor;
     private string? loadedModelPath;
-    private bool disposed;
-    public LocalVoiceService(AppPaths paths,AppSettings settings)
+    private volatile bool disposed;
+    private readonly TimeSpan modelIdleTime;
+    private readonly CancellationTokenSource shutdown = new();
+    private Task? idleRelease;
+    private long lastUse;
+    internal bool IsModelLoaded => Volatile.Read(ref extractor) is not null;
+
+    public LocalVoiceService(AppPaths paths, AppSettings settings) : this(paths, settings, TimeSpan.FromSeconds(90)) { }
+
+    internal LocalVoiceService(AppPaths paths, AppSettings settings, TimeSpan modelIdleTime)
     {
         this.paths = paths; this.settings = settings;
+        this.modelIdleTime = modelIdleTime;
         repository = new VoiceRepository(paths.VoiceDatabasePath,paths.VoiceSamplesDirectory);
     }
     public Task<VoiceStatus> GetStatusAsync(CancellationToken ct = default) => Run(() => Status(ct),ct);
@@ -134,8 +145,8 @@ public sealed partial class LocalVoiceService : IVoiceService, IMeetingVoiceServ
             throw new ArgumentException("历史样本需要已确认的人物归属和原音频指纹。");
         repository.EnsurePerson(request.PersonId);
         var enrolled = ReusableSamples(request, repository.SamplesFromSource(sourceHash));
-        if (UnenrolledRanges(request.Ranges, enrolled).Count == 0)
-            return false;
+        var pending = UnenrolledRanges(request.Ranges, enrolled);
+        if (pending.Count == 0) return false;
 
         var ranges = string.Join(',', request.Ranges.Select(range =>
             FormattableString.Invariant($"{range.StartMs}:{range.EndMs}:{range.IsOverlapping}")));
@@ -144,7 +155,9 @@ public sealed partial class LocalVoiceService : IVoiceService, IMeetingVoiceServ
         if (repository.SkipHistoricalEnrollment(request.PersonId, request.ChunkId, sourceHash, qualityKey))
             return false;
 
-        try { var registration = RegisterSample(request, ct); return registration.Added && !registration.Sample.IsPaused; }
+        // Only retry uncovered ranges, even when an explicitly withdrawn sample and a new
+        // range share an audio chunk. Only a fresh user action can re-enroll withdrawn audio.
+        try { return RegisterSample(request with { Ranges = pending }, ct) is { Added: true, Sample.IsPaused: false }; }
         catch (VoiceQualityException)
         {
             // A byte-identical clip and identical ranges cannot acquire higher quality by being retried.
@@ -173,20 +186,36 @@ public sealed partial class LocalVoiceService : IVoiceService, IMeetingVoiceServ
             throw new InvalidOperationException("这段声音已归档给另一位人物，请到「人物」页核对归属。");
         var enrolled = ReusableSamples(request, existing)
             .Where(sample => !(sample.PausedForSourceCorrection &&
-                (sample.Id == request.ReplacingPausedSampleId || sample.FromAutomaticMeetingPage &&
+                (sample.Id == request.ReplacingPausedSampleId || sample.ReviewReason == VoiceSampleInfo.AssignmentUndoneReason ||
+                    sample.FromAutomaticMeetingPage &&
                     sample.ReviewReason == VoiceSampleInfo.MeetingPageRevokedReason))).ToArray();
         var covering = enrolled.Where(sample => sample.Ranges.Any(prior => ranges.Any(range => Overlaps(prior, range)))).ToArray();
-        foreach (var sample in covering.Where(sample => sample.FromAutomaticMeetingPage && (!sample.IsPaused || sample.IsMeetingCandidate)
+        foreach (var sample in covering.Where(sample => !request.PreserveExistingSamples && sample.FromAutomaticMeetingPage
+            && (!sample.IsPaused || sample.IsMeetingCandidate)
             && sample.Ranges.All(prior => ranges.Any(range => !range.IsOverlapping && range.StartMs <= prior.StartMs
                 && range.EndMs >= prior.EndMs))))
         {
             repository.ConfirmMeetingPageSample(sample);
             covering[Array.IndexOf(covering, sample)] = sample with { FromAutomaticMeetingPage = false, IsPaused = false, ReviewReason = "" };
         }
-        var reused = covering.Where(sample => !sample.IsPaused).Select(sample => sample.Id).ToArray();
+        var active = covering.Where(sample => !sample.IsPaused).ToArray();
+        var reused = active.Select(sample => sample.Id).ToArray();
+        var reusedRanges = active.SelectMany(sample => sample.Ranges).ToArray();
         ranges = UnenrolledRanges(ranges, covering);
+        VoiceRegistration Result(VoiceSampleInfo sample, bool added, string? warning = null) =>
+            new(sample, added) { ReusedSampleIds = reused, ReusedRanges = reusedRanges, Warning = warning };
         if (ranges.Count == 0 && covering.Length > 0)
-            return new(covering.FirstOrDefault(sample => sample.IsPaused) ?? covering[0], false) { ReusedSampleIds = reused };
+            return Result(covering.FirstOrDefault(sample => sample.IsPaused) ?? covering[0], false);
+        try { return Result(CreateSample(request, ranges, hash, ct), true); }
+        catch (Exception error) when (request.PreserveExistingSamples && active.Length > 0 && error is not OperationCanceledException)
+        {
+            // Existing active intervals still count even when quality or model checks fail for the rest.
+            return Result(active[0], false, "这次未能保存部分声音样本。 " + error.Message);
+        }
+    }
+
+    private VoiceSampleInfo CreateSample(VoiceEnrollmentRequest request, IReadOnlyList<TimeRange> ranges, string hash, CancellationToken ct)
+    {
         var pcm = VoiceQuality.ReadWave(request.WavPath);
         var selected = VoiceQuality.Select(pcm, ranges,
             minimumDurationMs: request.FromAssignment ? 2500 : 3000);
@@ -216,7 +245,8 @@ public sealed partial class LocalVoiceService : IVoiceService, IMeetingVoiceServ
                     .Select(range => component with { StartMs = Math.Max(component.StartMs, range.StartMs!.Value),
                         EndMs = Math.Min(component.EndMs, range.EndMs!.Value) })).OrderBy(component => component.StartMs).ToArray()
             };
-            repository.Add(info,request.ChunkId,Path.GetFullPath(request.WavPath),vector,selected,hash); return new(info, true) { ReusedSampleIds = reused };
+            repository.Add(info,request.ChunkId,Path.GetFullPath(request.WavPath),vector,selected,hash);
+            return info;
         }
         catch { if(File.Exists(audioPath)) File.Delete(audioPath); throw; }
         finally { if(File.Exists(temporary)) File.Delete(temporary); }
@@ -279,17 +309,57 @@ public sealed partial class LocalVoiceService : IVoiceService, IMeetingVoiceServ
     },ct);
 
     private string PreprocessingVersion => settings.PreprocessingVersion+"/"+VoiceQuality.Version;
+    // Every inference and the startup health check pass through Status under the same gate.
+    // Reading a roster must not keep the native voice model resident for the rest of the day.
+    private void MarkModelUsed()
+    {
+        lastUse = System.Diagnostics.Stopwatch.GetTimestamp();
+        idleRelease ??= ReleaseIdleModelAsync(shutdown.Token);
+    }
+
+    private async Task ReleaseIdleModelAsync(CancellationToken cancellation)
+    {
+        var remaining = modelIdleTime;
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(remaining, cancellation).ConfigureAwait(false);
+                await gate.WaitAsync(cancellation).ConfigureAwait(false);
+                try
+                {
+                    if (disposed) return;
+                    remaining = modelIdleTime - System.Diagnostics.Stopwatch.GetElapsedTime(lastUse);
+                    if (remaining > TimeSpan.Zero) continue;
+                    var model = extractor;
+                    extractor = null;
+                    loadedModelPath = null;
+                    idleRelease = null;
+                    model?.Dispose();
+                    return;
+                }
+                finally { gate.Release(); }
+            }
+        }
+        catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+    }
+
     private VoiceStatus Status(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
         try
         {
             var modelPath = ModelManifest.ResolvePath(settings.VoiceModelPath);
-            if (extractor is not null && string.Equals(loadedModelPath,modelPath,StringComparison.OrdinalIgnoreCase)) return new(true,"本地人物模型已就绪（CPU）。",ModelManifest.Version);
+            if (extractor is not null && string.Equals(loadedModelPath,modelPath,StringComparison.OrdinalIgnoreCase))
+            {
+                MarkModelUsed();
+                return new(true,"本地人物模型已就绪（CPU）。",ModelManifest.Version);
+            }
             extractor?.Dispose(); extractor=null; loadedModelPath=null;
             if (!File.Exists(modelPath)) return new(false,"本地人物模型未安装；转写仍可使用。",null);
             if (!ModelManifest.Verify(modelPath)) return new(false,"本地人物模型SHA-256校验失败，请导入配套模型；转写仍可使用。",null);
             ct.ThrowIfCancellationRequested(); extractor = new CampPlusExtractor(modelPath); loadedModelPath=modelPath;
+            MarkModelUsed();
             return new(true,"本地人物模型已就绪（CPU）。",ModelManifest.Version);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -311,12 +381,13 @@ public sealed partial class LocalVoiceService : IVoiceService, IMeetingVoiceServ
         if (disposed) return;
         // Refuse new work first so shutdown only waits for the operation already running.
         disposed=true;
+        shutdown.Cancel();
         if (!gate.Wait(TimeSpan.FromSeconds(5)))
         {
             System.Diagnostics.Trace.TraceWarning("LocalVoiceService: native model still busy at shutdown; skipping disposal.");
             return;
         }
-        try { extractor?.Dispose(); repository.Dispose(); }
+        try { extractor?.Dispose(); extractor = null; repository.Dispose(); shutdown.Dispose(); }
         finally { gate.Release(); }
     }
 }

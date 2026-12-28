@@ -1,3 +1,4 @@
+using System.Text.Json.Serialization;
 using MeetingAudioAgent.Core.Domain;
 namespace MeetingAudioAgent.Core.Settings;
 
@@ -92,6 +93,9 @@ public sealed class AppSettings
     public string PreprocessingVersion { get; set; } = "pcm16-mono-16k-v1";
     public string TextApiBaseUrl { get; set; } = "";
     public string TextApiModel { get; set; } = "";
+    // Only a user-confirmed model change modifies TextApiConfiguration and its request fingerprint.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? TextBackupModel { get; set; }
     public string TextReasoningEffort { get; set; } = "";
     public bool AutoGenerateMinutes { get; set; }
     public string MeetingsTimeZoneId { get; set; } = "Asia/Shanghai";
@@ -110,4 +114,13 @@ public sealed class AppSettings
     public int TextInputCharacterLimit { get; set; } = 36000;
     public int TextOutputTokenLimit { get; set; } = 6000;
     public bool TextUseMaxCompletionTokens { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool EnableLongMeetingSplit { get; set; }
+    private string? minutesGlossary;
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MinutesGlossary
+    {
+        get => minutesGlossary;
+        set => minutesGlossary = string.IsNullOrWhiteSpace(value) ? null : value.Trim().ReplaceLineEndings("\n");
+    }
 }

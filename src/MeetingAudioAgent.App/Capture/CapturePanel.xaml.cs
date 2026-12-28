@@ -19,6 +19,7 @@ public partial class CapturePanel : UserControl
         _openSettings = openSettings;
         _controller = controller;
         InitializeComponent();
+        RecordingReport.Expanded += (_, _) => Refresh();
         SuppressionLine.Text = RecordingCaptureController.AutoRecordPausedMessage;
         Loaded += (_, _) => { _controller.Changed += Controller_Changed; Refresh(); };
         Unloaded += (_, _) => _controller.Changed -= Controller_Changed;
@@ -47,6 +48,8 @@ public partial class CapturePanel : UserControl
             PipTime.Text = status.IsRecording && status.StartedAt is { } started ? PipAvatar.At(started, TimeZoneInfo.Local) : "";
             PipTime.Visibility = PipTime.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             StatusLine.Text = status.Message;
+            HealthLine.Text = status.HealthWarning ?? "";
+            HealthLine.Visibility = HealthLine.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             SuppressionLine.Visibility = status.AutoRecordSuppressed && !status.IsRecording && settings.AutoRecordMeetings &&
                 status.Message != RecordingCaptureController.AutoRecordPausedMessage ? Visibility.Visible : Visibility.Collapsed;
             StartButton.IsEnabled = status.CanStart;
@@ -67,7 +70,8 @@ public partial class CapturePanel : UserControl
             }
             RefreshPendingSelection();
             ReportPanel.Visibility = status.Report is not null ? Visibility.Visible : Visibility.Collapsed;
-            Report.Text = status.Report is { } details ? FormatReport(details, status.LastSavedPath) : "";
+            if (RecordingReport.IsExpanded)
+                Report.Text = status.Report is { } details ? FormatReport(details, status.LastSavedPath) : "";
         }
         finally { _refreshing = false; }
 
@@ -92,7 +96,8 @@ public partial class CapturePanel : UserControl
             "麦克风 · " + (report.Microphone ?? "不可用"),
             "播放设备 · " + (report.ComputerOutput ?? "不可用"),
             report.MicrophoneMuteReason ?? report.MeetingMuteStatus,
-            $"左声道补零 {report.MicrophoneSilentFrames / (double)CaptureTimeline.SampleRate:0.0} 秒，右声道补零 {report.ComputerSilentFrames / (double)CaptureTimeline.SampleRate:0.0} 秒"
+            $"左声道补零 {report.MicrophoneSilentFrames / (double)CaptureTimeline.SampleRate:0.0} 秒，右声道补零 {report.ComputerSilentFrames / (double)CaptureTimeline.SampleRate:0.0} 秒",
+            "补零包含主动静音和设备没有发送数据的时段。疑似异常见下方记录。"
         };
         if (report.EndedAt is not null && savedPath?.Contains(report.Id.ToString("N"), StringComparison.OrdinalIgnoreCase) == true)
             lines.Add(savedPath);

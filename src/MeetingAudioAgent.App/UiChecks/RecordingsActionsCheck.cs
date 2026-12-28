@@ -126,6 +126,34 @@ internal static class RecordingsActionsCheck
             native: async () => { window.RecordingSearch.Text = term; await Task.Yield(); });
         window.RecordingSearch.Text = "";
         await Task.Delay(400);
+        await Step("refresh-preserves-menu-and-selection", """
+            (() => {
+              const rows = $$('.rec'), el = rows[Math.floor(rows.length / 2)];
+              el.scrollIntoView({ block: 'center' });
+              el.click();
+              $('[data-act=more]', el).click();
+              window.__selectedRow = { el, top: el.getBoundingClientRect().top, renders: window.__renders };
+            })()
+            """, """
+            (() => {
+              const { el, top, renders } = window.__selectedRow;
+              return window.__renders > renders && el.isConnected && el.getAttribute('aria-selected') === 'true'
+                && Math.abs(el.getBoundingClientRect().top - top) < 2 && !$('#recMenu').hidden
+                && $('#recMenu').contains(document.activeElement);
+            })()
+            """, native: () => window.ViewModel.RefreshAsync());
+        await Js("closeRowMenu(true); $('#clearSel').click(); delete window.__selectedRow; $('#page').scrollTop = 0");
+        await Step("single-progress-keeps-other-rows", "", """
+            (() => {
+              const before = state, nodes = $$('.rec'), first = rowById(nodes[0].dataset.id);
+              try {
+                const rows = before.rows.map(r => r === first ? { ...r, running: true, percent: .37 } : r);
+                render({ ...before, rows });
+                return nodes.slice(1).every(el => el.isConnected)
+                  && $('.rec .mini').getAttribute('aria-valuenow') === '37';
+              } finally { render(before); }
+            })()
+            """);
         await Step("select-two",
             "(() => { const r = document.querySelectorAll('.rec'); r[0].click(); r[1].click(); return r[0].dataset.id + ',' + r[1].dataset.id; })()",
             "document.querySelector('#floatbar').classList.contains('on') && document.querySelector('#selCount').textContent === '已选 2 项'");

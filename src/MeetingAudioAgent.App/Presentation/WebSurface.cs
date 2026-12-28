@@ -32,6 +32,9 @@ internal sealed class WebSurface : IDisposable
     private readonly string _page;
     private readonly Func<string, JsonElement, Task<object?>> _handle;
     private WebView2? _view;
+    private bool _deferredStart;
+    private bool _memoryTargetSupported = true;
+    private Window? _owner;
     private bool _recovering;
     private readonly Queue<DateTimeOffset> _reloads = new();
     private bool _ready;
@@ -40,6 +43,16 @@ internal sealed class WebSurface : IDisposable
 
     /// <summary>Raised when the page reports it has loaded and wired its bridge.</summary>
     public event EventHandler? PageReady;
+    // The parent view can become visible before the host grid or the browser.
+    // A reused page does not send "ready" a second time.
+    public event EventHandler? PageEntered;
+
+    internal void ShowContent(bool visible)
+    {
+        if (!_disposed && _view is { } view)
+            view.Visibility = visible ? Visibility.Visible : Visibility.Hidden;
+    }
+
     /// <summary>Set when the page cannot be loaded or the browser process exits.</summary>
     public string? FailureReason { get; private set; }
     public event EventHandler? Failed;
@@ -48,8 +61,22 @@ internal sealed class WebSurface : IDisposable
     {
         _host = host; _profilePath = profilePath; _page = page; _handle = handle;
         // Let the WPF control apply its visibility to the WebView2 controller before suspending it.
-        host.IsVisibleChanged += (_, _) => _host.Dispatcher.BeginInvoke(DispatcherPriority.Background,
-            new Action(() => _ = UpdateSuspensionAsync()));
+        host.IsVisibleChanged += OnVisibilityChanged;
+    }
+
+    private void OnVisibilityChanged(object sender, DependencyPropertyChangedEventArgs e) => QueueVisibilityUpdate();
+
+    private void OnOwnerStateChanged(object? sender, EventArgs e) => QueueVisibilityUpdate();
+
+    private void QueueVisibilityUpdate()
+    {
+        if (_disposed || _host.Dispatcher.HasShutdownStarted) return;
+        _host.Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+        {
+            if (_disposed) return;
+            if (_deferredStart && _host.IsVisible) _ = StartAsync();
+            else _ = UpdateSuspensionAsync();
+        }));
     }
 
     public bool IsReady => _ready;
@@ -58,7 +85,15 @@ internal sealed class WebSurface : IDisposable
 
     public async Task StartAsync(CoreWebView2Environment? environment = null)
     {
-        if (_view is not null || _disposed) return;
+        if (_view is not null || _disposed || FailureReason is not null) return;
+        // Avoid creating a hidden browser during startup. The list and follow-up
+        // pages both publish current state in PageReady, including a pending focus.
+        if (environment is null && !_host.IsVisible && _page is "recordings.html" or "followups.html")
+        {
+            _deferredStart = true;
+            return;
+        }
+        _deferredStart = false;
         try
         {
             _view = new WebView2
@@ -71,6 +106,10 @@ internal sealed class WebSurface : IDisposable
             await _view.EnsureCoreWebView2Async(environment);
             if (_disposed) return;
             var browser = _view.CoreWebView2;
+            _owner = Window.GetWindow(_host);
+            if (_owner is not null) _owner.StateChanged += OnOwnerStateChanged;
+            AppearanceResources.Changed += ApplyAppearance;
+            ApplyAppearance();
             var settings = browser.Settings;
             settings.AreHostObjectsAllowed = false;
             settings.AreDefaultContextMenusEnabled = false;
@@ -200,6 +239,7 @@ internal sealed class WebSurface : IDisposable
                 while (_pending.TryDequeue(out var queued)) _view?.CoreWebView2.PostWebMessageAsJson(queued);
                 Reply(id, true, null, null);
                 PageReady?.Invoke(this, EventArgs.Empty);
+                if (!_host.IsVisible || _owner?.WindowState == WindowState.Minimized) QueueVisibilityUpdate();
                 return;
             }
             if (method == "shell-command-palette")
@@ -257,22 +297,63 @@ internal sealed class WebSurface : IDisposable
         _view.CoreWebView2.PostWebMessageAsJson(json);
     }
 
+    private void ApplyAppearance()
+    {
+        if (_disposed || _view?.CoreWebView2 is not { } browser) return;
+        try
+        {
+            _view.DefaultBackgroundColor = AppearanceResources.WebBackground;
+            var scheme = AppearanceResources.DarkCaption
+                ? CoreWebView2PreferredColorScheme.Dark : CoreWebView2PreferredColorScheme.Light;
+            // This profile is private to Unmute. Use the host palette, including when the OS
+            // changes appearance while a page is hidden. CSS forced-colors remains independent.
+            if (browser.Profile.PreferredColorScheme != scheme)
+                browser.Profile.PreferredColorScheme = scheme;
+        }
+        catch (Exception error) when (error is NotImplementedException or NotSupportedException
+            or InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+            Debug.WriteLine("Web surface uses its default theme: " + error.Message);
+        }
+    }
+
     private async Task UpdateSuspensionAsync()
     {
         // Hidden pages stop rendering and timers; WebView2 resumes on its own when made visible again.
-        if (_view?.CoreWebView2 is not { } browser || _disposed) return;
+        if (_disposed || _view?.CoreWebView2 is not { } browser) return;
+        var inactive = !_host.IsVisible || _owner?.WindowState == WindowState.Minimized;
+        if (_memoryTargetSupported)
+        {
+            try
+            {
+                browser.MemoryUsageTargetLevel = inactive
+                    ? CoreWebView2MemoryUsageTargetLevel.Low : CoreWebView2MemoryUsageTargetLevel.Normal;
+            }
+            catch (Exception error) when (error is NotImplementedException or NotSupportedException
+                or InvalidOperationException or System.Runtime.InteropServices.COMException)
+            {
+                // Older runtimes can still suspend and resume without the memory hint.
+                _memoryTargetSupported = false;
+            }
+        }
         try
         {
             if (!_host.IsVisible)
             {
+                if (!_ready || browser.IsSuspended) return;
                 await browser.TrySuspendAsync();
+                if (_disposed || _view?.CoreWebView2 != browser) return;
                 // The page may have been shown again while suspending; never leave a visible page frozen.
                 if (_host.IsVisible && browser.IsSuspended) browser.Resume();
             }
-            else
+            else if (!inactive)
             {
                 if (browser.IsSuspended) browser.Resume();
-                if (_ready) Push("page-enter", new { });
+                if (_ready && _host.IsVisible)
+                {
+                    Push("page-enter", new { });
+                    PageEntered?.Invoke(this, EventArgs.Empty);
+                }
             }
         }
         catch (Exception error) when (error is InvalidOperationException or System.Runtime.InteropServices.COMException)
@@ -294,6 +375,31 @@ internal sealed class WebSurface : IDisposable
     /// <summary>Diagnostics: move the WebView pointer without moving the desktop pointer.</summary>
     internal Task MovePointerAsync(double x, double y) =>
         DispatchBrowserInputAsync("Input.dispatchMouseEvent", new { type = "mouseMoved", x, y });
+
+#if UI_TESTS
+    internal bool ContentIsInteractive => _view is
+        { IsVisible: true, IsEnabled: true, IsHitTestVisible: true, ActualWidth: > 0, ActualHeight: > 0 };
+
+    internal async Task DragPointerAsync(double start, double target, double y)
+    {
+        await MovePointerAsync(start, y);
+        await DispatchBrowserInputAsync("Input.dispatchMouseEvent", new { type = "mousePressed", x = start, y, button = "left", buttons = 1, clickCount = 1 });
+        for (var i = 1; i <= 12; i++)
+        {
+            var x = start + (target - start) * i / 12;
+            await DispatchBrowserInputAsync("Input.dispatchMouseEvent", new { type = "mouseMoved", x, y, button = "left", buttons = 1 });
+            await Task.Delay(16);
+        }
+        await DispatchBrowserInputAsync("Input.dispatchMouseEvent", new { type = "mouseReleased", x = target, y, button = "left", clickCount = 1 });
+    }
+
+    internal async Task ClickPointerAsync(double x, double y)
+    {
+        await MovePointerAsync(x, y);
+        await DispatchBrowserInputAsync("Input.dispatchMouseEvent", new { type = "mousePressed", x, y, button = "left", clickCount = 1 });
+        await DispatchBrowserInputAsync("Input.dispatchMouseEvent", new { type = "mouseReleased", x, y, button = "left", clickCount = 1 });
+    }
+#endif
 
     internal async Task PressTabAsync()
     {
@@ -326,6 +432,10 @@ internal sealed class WebSurface : IDisposable
 
     private void Release()
     {
+        AppearanceResources.Changed -= ApplyAppearance;
+        if (_owner is not null) _owner.StateChanged -= OnOwnerStateChanged;
+        _owner = null;
+        _pending.Clear();
         if (_view is not { } view) return;
         _view = null; _ready = false;
         _host.Children.Remove(view);
@@ -336,6 +446,7 @@ internal sealed class WebSurface : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _host.IsVisibleChanged -= OnVisibilityChanged;
         Release();
     }
 }

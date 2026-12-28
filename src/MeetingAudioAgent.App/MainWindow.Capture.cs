@@ -47,7 +47,8 @@ public partial class MainWindow
         try
         {
             CaptureHost.Content = new CapturePanel(capture, () => { Navigate(AppPage.Settings); _settingsSurface?.Push("group", "recording"); });
-            await Task.Run(capture.InitializeAsync);
+            var startup = ReferenceEquals(capture, _services.Capture) ? _services.CaptureStartup : null;
+            await (startup ?? new CaptureStartup(capture, StartupTimeline.Mark)).ActivateAsync();
             if (System.Windows.Application.Current is App { IsExiting: true }) return;
             OpenCapture.Visibility = Visibility.Visible;
             Today.EnableCaptureOverviewControls();
@@ -72,9 +73,21 @@ public partial class MainWindow
     {
         if (sender is not RecordingCaptureController capture || Dispatcher.HasShutdownStarted) return;
         var status = capture.Current;
-        if (status.HealthWarning is { } warning && Interlocked.Exchange(ref _captureHealthWarning, warning) != warning)
-            _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() => ShowCaptureHealth(warning)));
-        else if (status.HealthWarning is null && !status.IsRecording) Interlocked.Exchange(ref _captureHealthWarning, null);
+        var previousWarning = Interlocked.Exchange(ref _captureHealthWarning, status.HealthWarning);
+        if (status.IsRecording && previousWarning != status.HealthWarning)
+        {
+            var warning = status.HealthWarning;
+            var id = status.Report?.Id;
+            _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            {
+                var current = capture.Current;
+                if (!current.IsRecording || current.Report?.Id != id || current.HealthWarning != warning) return;
+                RefreshTopRecord();
+                // If only one channel recovered, the remaining message is already visible.
+                if (warning is not null && previousWarning?.Contains(warning, StringComparison.Ordinal) == true) return;
+                ShowCaptureHealth(warning);
+            }));
+        }
         var overview = CaptureOverview.From(status);
         var busy = status.IsRecording || status.IsStarting || status.HasMeetingAudio ? 1 : 0;
         var busyChanged = Interlocked.Exchange(ref _companionCaptureBusy, busy) != busy;
@@ -92,10 +105,13 @@ public partial class MainWindow
 
     private string? _captureHealthWarning;
 
-    private void ShowCaptureHealth(string warning)
+    private void ShowCaptureHealth(string? warning)
     {
-        SetStatus(warning);
-        if (!IsVisible) _tray?.ShowUntrackedBalloon(6000, App.ProductName, warning, System.Windows.Forms.ToolTipIcon.Warning);
+        // Never dismiss a user's undo/confirmation when a device changes state.
+        if (_statusUndoAction is null && _statusSecondaryAction is null && _webToastDecision is null)
+            SetStatus(warning ?? "当前录音提示已解除。可展开录音报告查看具体时段。", warning is null ? StatusTone.Info : StatusTone.Warning);
+        if (!IsVisible && warning is not null)
+            _tray?.ShowUntrackedBalloon(6000, App.ProductName, warning, System.Windows.Forms.ToolTipIcon.Warning);
     }
 
     private void ApplyCaptureOverview()
@@ -132,7 +148,8 @@ public partial class MainWindow
             status?.IsSaving == true ? "正在保存" : "开始录音";
         TopRecord.Tag = recording ? "Recording" : null;
         TopRecord.IsEnabled = CanToggleRecording(status);
-        TopRecord.ToolTip = status is { IsRecoveryIssue: true } && !_recordingCommand
+        TopRecord.ToolTip = status is { IsRecording: true, HealthWarning: not null } ? status.HealthWarning :
+            status is { IsRecoveryIssue: true } && !_recordingCommand
             ? CaptureAction.Text : status?.Issue ?? status?.Message ?? "当前录音不可用";
         System.Windows.Automation.AutomationProperties.SetName(TopRecord, recording ? $"录音中 {CaptureElapsed.Text}，停止" : CaptureAction.Text);
         if (recording && IsVisible && WindowState != WindowState.Minimized) _recordingClock?.Start(); else _recordingClock?.Stop();

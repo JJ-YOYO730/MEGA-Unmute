@@ -25,7 +25,7 @@ public sealed partial class SqliteRepository(AppPaths paths)
             Paths.EnsureDirectories(); using var c = Open(); using var check = c.CreateCommand(); check.CommandText = "PRAGMA user_version"; var version = Convert.ToInt32(check.ExecuteScalar()); if (version > 3) throw new InvalidDataException("数据库由较新版本创建");
             if (version == 3)
             {
-                check.CommandText = SpeakerExclusionSchema + RecordingLibrarySchema + VoiceProfilesSchema + VoiceCorrectionSchema + LegacyVoiceReviewSchema;
+                check.CommandText = SpeakerExclusionSchema + RecordingLibrarySchema + VoiceProfilesSchema + VoiceCorrectionSchema + LegacyVoiceReviewSchema + SourceRevisionSchema;
                 check.ExecuteNonQuery();
                 using var migration = c.BeginTransaction(deferred: false);
                 BackfillOverlapGroupNames(c, migration);
@@ -45,7 +45,7 @@ public sealed partial class SqliteRepository(AppPaths paths)
         CREATE TABLE IF NOT EXISTS text_changes(id TEXT PRIMARY KEY,utterance_id TEXT NOT NULL,payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS scan_baselines(path TEXT PRIMARY KEY,payload TEXT NOT NULL);
         PRAGMA user_version=3;
-        """; cmd.ExecuteNonQuery(); cmd.CommandText = SpeakerExclusionSchema + RecordingLibrarySchema + VoiceProfilesSchema + VoiceCorrectionSchema + LegacyVoiceReviewSchema; cmd.ExecuteNonQuery();
+        """; cmd.ExecuteNonQuery(); cmd.CommandText = SpeakerExclusionSchema + RecordingLibrarySchema + VoiceProfilesSchema + VoiceCorrectionSchema + LegacyVoiceReviewSchema + SourceRevisionSchema; cmd.ExecuteNonQuery();
             BackfillOverlapGroupNames(c, tx);
             tx.Commit();
         }
@@ -72,66 +72,78 @@ public sealed partial class SqliteRepository(AppPaths paths)
     {
         lock (gate)
         {
-            var incomingId = recording.Id;
-            using var c = Open(); using var tx = c.BeginTransaction();
-            if (knownDuplicateId is not null || recording.ContentHash is not null)
-            {
-                using var find = c.CreateCommand(); find.Transaction = tx;
-                if (knownDuplicateId is { } target)
-                {
-                    find.CommandText = "SELECT payload FROM recordings WHERE id=$target";
-                    find.Parameters.AddWithValue("$target", target.ToString());
-                }
-                else
-                {
-                    find.CommandText = "SELECT payload FROM recordings WHERE hash=$h AND config=$c AND id<>$id";
-                    find.Parameters.AddWithValue("$h", recording.ContentHash!);
-                    find.Parameters.AddWithValue("$c", recording.ConfigVersion);
-                    find.Parameters.AddWithValue("$id", recording.Id.ToString());
-                }
-                if (find.ExecuteScalar() is string existing)
-                {
-                    var old = JsonSerializer.Deserialize<Recording>(existing)!;
-                    var usableSnapshot = old.ContentHash == recording.ContentHash && !File.Exists(old.SnapshotPath) && File.Exists(recording.SnapshotPath)
-                        ? recording.SnapshotPath : old.SnapshotPath;
-                    recording = old with { DurationMs = old.DurationMs ?? recording.DurationMs, SnapshotPath = usableSnapshot };
-                }
-                else if (knownDuplicateId is not null) throw new InvalidOperationException("已有录音已变更，请重新导入核对。");
-            }
-            using (var cmd = c.CreateCommand())
-            {
-                // Preserve the original insertion time on every update, including its absence in older rows.
-                cmd.Transaction = tx;
-                cmd.CommandText = """
-                    INSERT INTO recordings(id,hash,config,payload) VALUES($id,$hash,$config,$payload)
-                    ON CONFLICT(id) DO UPDATE SET hash=excluded.hash,config=excluded.config,
-                        payload=json_patch(
-                            CASE WHEN json_extract(recordings.payload,'$.Capture.MeetingPageSpeakerLabelsRevoked')=1
-                                 THEN json_set(excluded.payload,'$.Capture.MeetingPageSpeakerLabelsRevoked',json('true'))
-                                 ELSE excluded.payload END,
-                            json_object('CreatedAt',json_extract(recordings.payload,'$.CreatedAt')))
-                    RETURNING json_quote(json_extract(payload,'$.CreatedAt'))
-                    """;
-                cmd.Parameters.AddWithValue("$id", recording.Id.ToString());
-                cmd.Parameters.AddWithValue("$hash", (object?)recording.ContentHash ?? DBNull.Value);
-                cmd.Parameters.AddWithValue("$config", recording.ConfigVersion);
-                cmd.Parameters.AddWithValue("$payload", JsonSerializer.Serialize(recording));
-                recording = recording with { CreatedAt = JsonSerializer.Deserialize<DateTimeOffset?>((string)cmd.ExecuteScalar()!) };
-            }
-            if (source is not null) { using var cmd = c.CreateCommand(); cmd.Transaction = tx; cmd.CommandText = "INSERT INTO sources(id,recording_id,path,payload) VALUES($id,$r,$p,$j) ON CONFLICT(id) DO UPDATE SET recording_id=excluded.recording_id,path=excluded.path,payload=excluded.payload"; cmd.Parameters.AddWithValue("$id", source.Id.ToString()); cmd.Parameters.AddWithValue("$r", recording.Id.ToString()); cmd.Parameters.AddWithValue("$p", source.Path); cmd.Parameters.AddWithValue("$j", JsonSerializer.Serialize(source)); cmd.ExecuteNonQuery(); }
-            if (incomingId != recording.Id)
-            {
-                using var original = c.CreateCommand(); original.Transaction = tx; original.CommandText = "SELECT payload FROM recordings WHERE id=$id"; original.Parameters.AddWithValue("$id", incomingId.ToString());
-                var candidate = original.ExecuteScalar() is string payload ? JsonSerializer.Deserialize<Recording>(payload) : null;
-                if (candidate?.State is RecordingState.Discovered or RecordingState.WaitingStable or RecordingState.WaitingConfirmation or RecordingState.Ready)
-                {
-                    using var cleanup = c.CreateCommand(); cleanup.Transaction = tx; cleanup.CommandText = "DELETE FROM recordings WHERE id=$id AND NOT EXISTS(SELECT 1 FROM sources WHERE recording_id=$id) AND NOT EXISTS(SELECT 1 FROM chunks WHERE recording_id=$id)"; cleanup.Parameters.AddWithValue("$id", incomingId.ToString()); cleanup.ExecuteNonQuery();
-                }
-            }
-            if (exclusion is not null && incomingId == recording.Id) SaveExclusion(c, tx, exclusion);
-            tx.Commit(); return recording;
+            using var c = Open();
+            using var tx = c.BeginTransaction();
+            var saved = SaveRecording(c, tx, recording, source, knownDuplicateId, exclusion);
+            tx.Commit();
+            return saved;
         }
     }
+
+    private static Recording SaveRecording(SqliteConnection c, SqliteTransaction tx, Recording recording,
+        SourceVersion? source = null, Guid? knownDuplicateId = null, RecordingExclusion? exclusion = null)
+    {
+        var incomingId = recording.Id;
+        if (knownDuplicateId is not null || recording.ContentHash is not null)
+        {
+            using var find = c.CreateCommand(); find.Transaction = tx;
+            if (knownDuplicateId is { } target)
+            {
+                find.CommandText = "SELECT payload FROM recordings WHERE id=$target";
+                find.Parameters.AddWithValue("$target", target.ToString());
+            }
+            else
+            {
+                find.CommandText = "SELECT payload FROM recordings WHERE hash=$h AND config=$c AND id<>$id";
+                find.Parameters.AddWithValue("$h", recording.ContentHash!);
+                find.Parameters.AddWithValue("$c", recording.ConfigVersion);
+                find.Parameters.AddWithValue("$id", recording.Id.ToString());
+            }
+            if (find.ExecuteScalar() is string existing)
+            {
+                var old = JsonSerializer.Deserialize<Recording>(existing)!;
+                var usableSnapshot = old.ContentHash == recording.ContentHash && !File.Exists(old.SnapshotPath) && File.Exists(recording.SnapshotPath)
+                    ? recording.SnapshotPath : old.SnapshotPath;
+                recording = old with { DurationMs = old.DurationMs ?? recording.DurationMs, SnapshotPath = usableSnapshot };
+            }
+            else if (knownDuplicateId is not null) throw new InvalidOperationException("已有录音已变更，请重新导入核对。");
+        }
+        using (var cmd = c.CreateCommand())
+        {
+            // Preserve the original insertion time on every update, including its absence in older rows.
+            cmd.Transaction = tx;
+            cmd.CommandText = """
+                INSERT INTO recordings(id,hash,config,payload) VALUES($id,$hash,$config,$payload)
+                ON CONFLICT(id) DO UPDATE SET hash=excluded.hash,config=excluded.config,
+                    payload=json_patch(
+                        CASE WHEN json_extract(recordings.payload,'$.MergedPageCandidatesRevoked')=1
+                             THEN json_set(excluded.payload,'$.MergedPageCandidatesRevoked',json('true'))
+                             WHEN json_extract(recordings.payload,'$.Capture.MeetingPageSpeakerLabelsRevoked')=1
+                             THEN json_set(excluded.payload,'$.Capture.MeetingPageSpeakerLabelsRevoked',json('true'))
+                             ELSE excluded.payload END,
+                        json_object('CreatedAt',json_extract(recordings.payload,'$.CreatedAt')))
+                RETURNING json_quote(json_extract(payload,'$.CreatedAt'))
+                """;
+            cmd.Parameters.AddWithValue("$id", recording.Id.ToString());
+            cmd.Parameters.AddWithValue("$hash", (object?)recording.ContentHash ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$config", recording.ConfigVersion);
+            cmd.Parameters.AddWithValue("$payload", JsonSerializer.Serialize(recording));
+            recording = recording with { CreatedAt = JsonSerializer.Deserialize<DateTimeOffset?>((string)cmd.ExecuteScalar()!) };
+        }
+        if (source is not null) { using var cmd = c.CreateCommand(); cmd.Transaction = tx; cmd.CommandText = "INSERT INTO sources(id,recording_id,path,payload) VALUES($id,$r,$p,$j) ON CONFLICT(id) DO UPDATE SET recording_id=excluded.recording_id,path=excluded.path,payload=excluded.payload"; cmd.Parameters.AddWithValue("$id", source.Id.ToString()); cmd.Parameters.AddWithValue("$r", recording.Id.ToString()); cmd.Parameters.AddWithValue("$p", source.Path); cmd.Parameters.AddWithValue("$j", JsonSerializer.Serialize(source)); cmd.ExecuteNonQuery(); }
+        if (incomingId != recording.Id)
+        {
+            using var original = c.CreateCommand(); original.Transaction = tx; original.CommandText = "SELECT payload FROM recordings WHERE id=$id"; original.Parameters.AddWithValue("$id", incomingId.ToString());
+            var candidate = original.ExecuteScalar() is string payload ? JsonSerializer.Deserialize<Recording>(payload) : null;
+            if (candidate?.State is RecordingState.Discovered or RecordingState.WaitingStable or RecordingState.WaitingConfirmation or RecordingState.Ready)
+            {
+                using var cleanup = c.CreateCommand(); cleanup.Transaction = tx; cleanup.CommandText = "DELETE FROM recordings WHERE id=$id AND NOT EXISTS(SELECT 1 FROM sources WHERE recording_id=$id) AND NOT EXISTS(SELECT 1 FROM chunks WHERE recording_id=$id)"; cleanup.Parameters.AddWithValue("$id", incomingId.ToString()); cleanup.ExecuteNonQuery();
+            }
+        }
+        if (exclusion is not null && incomingId == recording.Id) SaveExclusion(c, tx, exclusion);
+        return recording;
+    }
+
     private IReadOnlyList<T> Read<T>(string table, string? where = null, string? value = null, string? order = null)
     {
         using var c = Open(); using var cmd = c.CreateCommand(); cmd.CommandText = $"SELECT payload FROM {table}" + (where is null ? "" : $" WHERE {where}=$v") + (order is null ? "" : $" ORDER BY {order}"); if (where is not null) cmd.Parameters.AddWithValue("$v", value!); using var r = cmd.ExecuteReader(); var result = new List<T>(); while (r.Read()) result.Add(JsonSerializer.Deserialize<T>(r.GetString(0))!); return result;
@@ -141,21 +153,48 @@ public sealed partial class SqliteRepository(AppPaths paths)
     /// <summary>Read an ordered transcript snapshot without changing any ASR state.</summary>
     public IReadOnlyList<RecordingTranscriptSnapshot> GetRecordingTranscriptSnapshots() => GetRecordingTranscriptSnapshots(null);
 
-    internal IReadOnlyList<RecordingTranscriptSnapshot> GetRecordingTranscriptSnapshots(Guid? recordingId)
+    internal IReadOnlyList<RecordingTranscriptSnapshot> GetRecordingTranscriptSnapshots(Guid? recordingId,
+        IReadOnlyCollection<Guid>? selection = null, bool forMinutesImport = false, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
+        if (selection is { Count: 0 }) return [];
+        var selected = selection is null ? null : JsonSerializer.Serialize(selection);
         using var c = Open(); using var tx = c.BeginTransaction(deferred: true);
         IReadOnlyList<T> Rows<T>(string table)
         {
             using var cmd = c.CreateCommand(); cmd.Transaction = tx;
             var recordingKey = table == "recordings" ? "id" : "recording_id";
-            cmd.CommandText = $"SELECT payload FROM {table} WHERE {recordingKey} NOT IN (SELECT recording_id FROM recording_exclusions)";
+            // Only the minutes projection can omit the raw ASR envelope. Keep the same
+            // transaction and filters as public snapshots, including for merged recordings.
+            var lean = forMinutesImport && table == "utterances";
+            var readUtf8 = false;
+            if (lean)
+            {
+                // SQLite exposes raw TEXT bytes in the database encoding. UTF-16 libraries
+                // must still use the provider's string conversion.
+                cmd.CommandText = "PRAGMA encoding";
+                readUtf8 = cmd.ExecuteScalar() is "UTF-8";
+            }
+            var payload = lean ? "json_remove(payload, '$.OriginalWordsJson', '$.OriginalSentenceText')" : "payload";
+            cmd.CommandText = $"SELECT {payload} FROM {table} WHERE {recordingKey} NOT IN (SELECT recording_id FROM recording_exclusions)";
             if (recordingId.HasValue)
             {
                 cmd.CommandText += $" AND {recordingKey}=$id";
                 cmd.Parameters.AddWithValue("$id", recordingId.Value.ToString());
             }
+            else if (selected is not null)
+            {
+                cmd.CommandText += $" AND {recordingKey} IN (SELECT value FROM json_each($selection))";
+                cmd.Parameters.AddWithValue("$selection", selected);
+            }
             using var reader = cmd.ExecuteReader(); var result = new List<T>();
-            while (reader.Read()) result.Add(JsonSerializer.Deserialize<T>(reader.GetString(0))!);
+            while (reader.Read())
+            {
+                ct.ThrowIfCancellationRequested();
+                result.Add(readUtf8
+                    ? JsonSerializer.Deserialize<T>(reader.GetFieldValue<byte[]>(0))!
+                    : JsonSerializer.Deserialize<T>(reader.GetString(0))!);
+            }
             return result;
         }
         var recordings = Rows<Recording>("recordings"); var chunks = Rows<Chunk>("chunks");
@@ -172,12 +211,18 @@ public sealed partial class SqliteRepository(AppPaths paths)
                 sourceCommand.CommandText += " AND recording_id=$id";
                 sourceCommand.Parameters.AddWithValue("$id", recordingId.Value.ToString());
             }
+            else if (selected is not null)
+            {
+                sourceCommand.CommandText += " AND recording_id IN (SELECT value FROM json_each($selection))";
+                sourceCommand.Parameters.AddWithValue("$selection", selected);
+            }
             using var reader = sourceCommand.ExecuteReader();
             while (reader.Read()) sources.Add((Guid.Parse(reader.GetString(0)), JsonSerializer.Deserialize<SourceVersion>(reader.GetString(1))!));
         }
         var byRecording = sources.ToLookup(item => item.RecordingId, item => item.Source);
         var result = recordings.Select(recording =>
         {
+            ct.ThrowIfCancellationRequested();
             var orderedChunks = chunksByRecording[recording.Id].OrderBy(chunk => chunk.Index).ToArray();
             var filter = new TranscriptSpeechFilter(exclusions[recording.Id].ToArray());
             var projection = TranscriptSpeechProjection.Build(recording, orderedChunks, utterancesByRecording[recording.Id].ToArray());
@@ -245,6 +290,8 @@ public sealed partial class SqliteRepository(AppPaths paths)
                 cmd.Transaction = tx;
                 cmd.CommandText = """
                     UPDATE recordings SET payload=CASE
+                        WHEN json_extract(payload,'$.MergedPageCandidatesRevoked')=1
+                        THEN json_set($j,'$.MergedPageCandidatesRevoked',json('true'))
                         WHEN json_extract(payload,'$.Capture.MeetingPageSpeakerLabelsRevoked')=1
                         THEN json_set($j,'$.Capture.MeetingPageSpeakerLabelsRevoked',json('true'))
                         ELSE $j END WHERE id=$id
@@ -337,7 +384,16 @@ public sealed partial class SqliteRepository(AppPaths paths)
         query.Transaction = transaction;
         query.CommandText = "SELECT payload FROM recordings WHERE id=$id AND NOT EXISTS(SELECT 1 FROM recording_exclusions WHERE recording_id=$id)";
         query.Parameters.AddWithValue("$id", id.ToString());
-        bool sameRecording = query.ExecuteScalar() is string json && JsonSerializer.Deserialize<Recording>(json) == input.Recording;
+        // Deserialization allocates a new list of observations. Compare by value without
+        // serializing up to 96,000 samples twice while holding the merge transaction.
+        var saved = query.ExecuteScalar() is string json ? JsonSerializer.Deserialize<Recording>(json) : null;
+        bool sameRecording = saved == input.Recording;
+        if (!sameRecording && saved?.Capture?.DingTalkSpeakerSamples is { } current &&
+            input.Recording.Capture?.DingTalkSpeakerSamples is { } expected && current.Count == expected.Count)
+        {
+            sameRecording = (saved with { Capture = saved.Capture with { DingTalkSpeakerSamples = expected } }) == input.Recording
+                && current.SequenceEqual(expected);
+        }
         var chunks = ReadRecordingRows<Chunk>(connection, transaction, "chunks", id);
         // Chunk includes list-valued speech ranges; compare their contents as well as the chunk IDs.
         bool sameChunks = chunks.Count == input.Chunks.Count && JsonSerializer.Serialize(chunks.OrderBy(c => c.Index))
@@ -415,9 +471,15 @@ public sealed partial class SqliteRepository(AppPaths paths)
     }
     public IReadOnlyList<Guid> AssignUtterancePerson(IEnumerable<Guid> utteranceIds, Guid? personId, bool isLocked,
         bool learnVoice = true, IReadOnlyDictionary<Guid, TimeRange>? coverage = null, string basis = "manual-lines")
+        => ApplyPersonAssignment(utteranceIds, personId, isLocked, learnVoice, coverage, basis, null);
+
+    internal IReadOnlyList<Guid> ApplyPersonAssignment(IEnumerable<Guid> utteranceIds, Guid? personId, bool isLocked,
+        bool learnVoice, IReadOnlyDictionary<Guid, TimeRange>? coverage, string basis, TranscriptReviewCommit? review)
         => MutateUtterances(utteranceIds.ToHashSet(), current => current with
         {
-            VoiceEnrollmentSuppressed = !learnVoice || (coverage is not null && !coverage.ContainsKey(current.Id)),
+            VoiceEnrollmentSuppressed = !learnVoice || (coverage is not null && !coverage.ContainsKey(current.Id))
+                || (review is not null && (!review.Learn.Contains(current.Id) ||
+                    AgentEngine.TranscriptReviewLearningReason(current) is not null)),
             VoiceEnrollmentStartMs = coverage?.GetValueOrDefault(current.Id)?.StartMs,
             VoiceEnrollmentEndMs = coverage?.GetValueOrDefault(current.Id)?.EndMs,
             VoiceRecheckPending = false,
@@ -435,7 +497,11 @@ public sealed partial class SqliteRepository(AppPaths paths)
             MicrophoneSelfScore = null,
             IdentitySource = personId.HasValue ? IdentitySource.Manual : IdentitySource.Unknown,
             IsLocked = isLocked
-        }, (c, tx, previous, next) => InsertIdentityChange(c, tx, previous, next, "人工指定"), refreshGroupNames: true);
+        }, (c, tx, previous, next) =>
+        {
+            var (auditId, correctionAt) = InsertIdentityChange(c, tx, previous, next, "人工指定");
+            review?.Record(previous, next, auditId, correctionAt);
+        }, refreshGroupNames: true, requireAll: review is not null);
     public IReadOnlyList<Guid> ReplacePersonReferences(Guid sourcePersonId, Guid? targetPersonId, string reason)
         => MutateUtterances(null, current =>
         {
@@ -500,11 +566,12 @@ public sealed partial class SqliteRepository(AppPaths paths)
             tx.Commit(); return changed.ToArray();
         }
     }
-    private static void InsertIdentityChange(SqliteConnection c, SqliteTransaction tx, Utterance previous, Utterance next, string reason)
+    private static (Guid AuditId, string? CorrectionAt) InsertIdentityChange(SqliteConnection c, SqliteTransaction tx, Utterance previous, Utterance next, string reason)
     {
-        if (reason == "人工指定") RecordVoiceCorrection(c, tx, previous, next);
+        var correctionAt = reason == "人工指定" ? RecordVoiceCorrection(c, tx, previous, next) : null;
         var change = new IdentityChange(Guid.NewGuid(), previous.Id, previous.PersonId, next.PersonId, next.IdentitySource, DateTimeOffset.UtcNow, reason);
         InsertChange(c, tx, "identity_changes", change.Id, previous.Id, change);
+        return (change.Id, correctionAt);
     }
     private static void InsertChange<T>(SqliteConnection c, SqliteTransaction tx, string table, Guid id, Guid utteranceId, T change)
     {

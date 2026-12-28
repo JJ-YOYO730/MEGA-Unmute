@@ -8,12 +8,28 @@ public sealed record TextApiConfiguration(string BaseUrl, string Model, int Time
     bool UseMaxCompletionTokens = false,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ReasoningEffort = null)
 {
+    // The durable owner is MinutesJob. Keep the runtime guard out of settings and model payloads.
+    [JsonIgnore]
+    internal Guid? CredentialBinding { get; init; }
+
+    // Old jobs and unchanged settings must retain their exact serialized fingerprint.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool EnableLongMeetingSplit { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? MinutesGlossary { get; init; }
+    [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    internal string? MinutesGlossaryError { get; init; }
+
     public static TextApiConfiguration From(AppSettings settings)
     {
         var reasoning = settings.TextReasoningEffort?.Trim();
         return new(settings.TextApiBaseUrl, settings.TextApiModel, settings.TextRequestTimeoutSeconds,
             settings.TextMaxRateLimitRetries, settings.TextInputCharacterLimit, settings.TextOutputTokenLimit,
-            settings.TextUseMaxCompletionTokens, string.IsNullOrEmpty(reasoning) ? null : reasoning);
+            settings.TextUseMaxCompletionTokens, string.IsNullOrEmpty(reasoning) ? null : reasoning)
+        {
+            EnableLongMeetingSplit = settings.EnableLongMeetingSplit,
+            MinutesGlossary = settings.MinutesGlossary
+        };
     }
 }
 

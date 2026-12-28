@@ -7,18 +7,18 @@
 在仓库根目录运行：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 -Version 0.18.1 -VersionedPublish
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-release.ps1 -Version 0.18.1 -VersionedPublish
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-installer.ps1 -Version 0.18.1 -VersionedPublish
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\publish.ps1 -Version 0.32.0.4 -VersionedPublish
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\verify-release.ps1 -Version 0.32.0.4 -VersionedPublish
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-installer.ps1 -Version 0.32.0.4 -VersionedPublish
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-installer-upgrade.ps1
 ```
 
-`publish.ps1` 发布自包含的 Release / win-x64 版本，校验固定 CAM++、Silero VAD 模型和分发文件，生成便携 ZIP、中文安装器和 SHA-256 清单。代码冻结、集成测试和第三方许可归档完成后运行。指定 `-VersionedPublish` 时，`-SkipPublish` 从现有 `artifacts/publish/0.18.1/win-x64` 重新打包。`-SkipInstaller` 只生成便携包。`-Version` 默认 `0.18.1`。主程序发布与其他编译过程不要同时运行。
+`publish.ps1` 发布自包含的 Release / win-x64 版本，校验固定 CAM++、Silero VAD 模型和分发文件，生成便携 ZIP、中文安装器和 SHA-256 清单。代码冻结、集成测试和第三方许可归档完成后运行。指定 `-VersionedPublish` 时，`-SkipPublish` 从现有 `artifacts/publish/0.32.0.4/win-x64` 重新打包。`-SkipInstaller` 只生成便携包。未指定 `-Version` 时，发布脚本使用 `Directory.Build.props` 中的版本号。主程序发布与其他编译过程不要同时运行。
 
-输出位于 `artifacts/releases/0.18.1/`。
+输出位于 `artifacts/releases/0.32.0.4/`。
 
-- `Unmute-0.18.1-win-x64-portable.zip`
-- `Unmute-0.18.1-win-x64-Setup.exe`
+- `Unmute-0.32.0.4-win-x64-portable.zip`
+- `Unmute-0.32.0.4-win-x64-Setup.exe`
 - `package-manifest.json`：程序内文件名、大小和 SHA-256；清单自身由外层校验清单覆盖。
 - `release-manifest.json`、`SHA256SUMS.txt`：最终分发物校验值和构建工具出处。
 
@@ -43,7 +43,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-installer-upg
 
 卸载逐一删除编译时发布清单中的程序文件，不递归删除整个目录。用户录音、LocalAppData 中的数据、人物样本、设置与密钥均保留；放在程序目录中的未知文件也保留。旧版额外文件若未列入当前版本清单，会保留在目录中，发布流程没有声称支持清除旧版遗留文件。
 
-`test-installer.ps1` 以 `/EXTRACTONLY` 提取程序到工作区，校验全部文件的 SHA-256，再验证卸载保留未知文件、非空目录和 junction 拒绝，以及宿主卸载键和快捷方式的前后状态。结果在 `artifacts/validation/0.18.1/installer-smoke/result.json`。提取模式与普通模式以不同标记隔离。
+`test-installer.ps1` 以 `/EXTRACTONLY` 提取程序到工作区，校验全部文件的 SHA-256，再验证卸载保留未知文件、非空目录和 junction 拒绝，以及宿主卸载键和快捷方式的前后状态。结果在 `artifacts/validation/0.32.0.4/installer-smoke/result.json`。提取模式与普通模式以不同标记隔离。
 
 `test-installer-upgrade.ps1` 用校验过的 0.16.0 安装包建立模拟安装目录，并编译一份使用私有注册表文件和隔离快捷方式目录的测试安装器。普通安装流程在隔离区验证原目录复用、文件校验、卸载列表、快捷方式选择和启动项迁移、模拟资料读取。结果在 `artifacts/validation/0.17.0/installer-upgrade/result.json`。
 

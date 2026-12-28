@@ -15,12 +15,12 @@ public sealed partial class SqliteRepository
         CREATE INDEX IF NOT EXISTS corrections_by_person ON voice_corrections(predicted,reference);
         """;
 
-    private static void RecordVoiceCorrection(SqliteConnection db, SqliteTransaction tx, Utterance prior, Utterance next)
+    private static string? RecordVoiceCorrection(SqliteConnection db, SqliteTransaction tx, Utterance prior, Utterance next)
     {
         if (prior.IdentitySource != IdentitySource.Suggested || prior.SuggestedPersonId is not { } predicted ||
             next.ManualPersonId is not { } actual || predicted == actual ||
             prior.VoiceEvidence is not { BestReference: { } reference } evidence || evidence.BestPersonId != predicted)
-            return;
+            return null;
         // Treat repeated decisions anywhere in the same original audio as one source of evidence per reference.
         // A copied segment can have a new recording id and still point back to the same source recording.
         using var cmd = db.CreateCommand();
@@ -38,9 +38,10 @@ public sealed partial class SqliteRepository
         cmd.Parameters.AddWithValue("$chunk", prior.ChunkId.ToString());
         cmd.Parameters.AddWithValue("$start", (object?)prior.LocalStartMs ?? DBNull.Value);
         cmd.Parameters.AddWithValue("$end", (object?)prior.LocalEndMs ?? DBNull.Value);
-        cmd.Parameters.AddWithValue("$at", DateTimeOffset.UtcNow.ToString("O"));
+        var timestamp = DateTimeOffset.UtcNow.ToString("O");
+        cmd.Parameters.AddWithValue("$at", timestamp);
         cmd.Parameters.AddWithValue("$evidence", JsonSerializer.Serialize(evidence));
-        cmd.ExecuteNonQuery();
+        return cmd.ExecuteNonQuery() == 1 ? timestamp : null;
     }
 
     internal IReadOnlyDictionary<Guid, int> VoiceReviewSourceCounts(Guid personId)

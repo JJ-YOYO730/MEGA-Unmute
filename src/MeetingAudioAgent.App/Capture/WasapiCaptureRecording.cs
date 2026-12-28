@@ -5,7 +5,7 @@ using NAudio.Wave;
 
 namespace MeetingAudioAgent.App.Capture;
 
-internal sealed record CaptureRecordingResult(CaptureReport Report, string? Failure, bool OpenedStage);
+internal sealed record CaptureRecordingResult(CaptureReport Report, string? Failure, bool OpenedStage, bool MonitoringInterrupted);
 
 internal sealed class WasapiCaptureRecording
 {
@@ -20,7 +20,12 @@ internal sealed class WasapiCaptureRecording
     private readonly ICaptureEndpoints _endpoints;
     private readonly long _start;
     private readonly long _startQpc;
-    private readonly CaptureTimeline _timeline = new();
+    private static readonly TimeSpan MaximumWriterGap = TimeSpan.FromMinutes(1);
+    private readonly CaptureTimeline _timeline;
+    private readonly CaptureSignalHealth _health;
+    private IReadOnlyList<CaptureEvent>? _eventSnapshot;
+    private int _refreshEndpoints;
+    private readonly HashSet<CaptureChannel> _reportedOpenFailures = [];
     private readonly List<CaptureEvent> _events = [];
     private readonly ConcurrentQueue<ManualMute> _manualMutes = new();
     private readonly TaskCompletionSource<bool> _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -45,6 +50,8 @@ internal sealed class WasapiCaptureRecording
         ICaptureEndpoints endpoints, TimeProvider clock, long start)
     {
         _entry = entry;
+        _health = new(AddEvent);
+        _timeline = new() { Health = _health };
         _clock = clock;
         _endpoints = endpoints;
         _requestedMicrophone = options.MicrophoneDeviceId;
@@ -62,12 +69,20 @@ internal sealed class WasapiCaptureRecording
     internal Task<CaptureRecordingResult> Completion { get; }
     internal CaptureReport Report => Volatile.Read(ref _report);
     internal RecordingLevel TakeLevel() => _timeline.TakeLevel();
+    internal WeComSpeechActivity? SpeakerActivity
+    {
+        get => _timeline.SpeakerActivity;
+        set => _timeline.SpeakerActivity = value;
+    }
     internal int TakeWavePeak() => _timeline.TakeWavePeak();
-    internal (long Frames, int Peak) MicrophoneHealth() => _timeline.MicrophoneHealth();
     internal bool MeetingMuted => Volatile.Read(ref _meetingMute).Fresh(_clock).State == MeetingMuteState.Muted;
 
     internal void SetMeetingMute(MeetingMuteObservation observation) => Volatile.Write(ref _meetingMute, observation);
-    internal void SetMeetingOutput(string outputDeviceId) => Volatile.Write(ref _requestedOutput, outputDeviceId);
+    internal void SetMeetingOutput(string outputDeviceId)
+    {
+        if (Interlocked.Exchange(ref _requestedOutput, outputDeviceId) != outputDeviceId) RefreshEndpoints();
+    }
+    internal void RefreshEndpoints() => Interlocked.Exchange(ref _refreshEndpoints, 1);
     internal void SetManualMute(bool muted) => _manualMutes.Enqueue(new(muted, _clock.GetTimestamp()));
 
     internal Task<bool> SwitchMicrophoneAsync(string deviceId)
@@ -92,6 +107,7 @@ internal sealed class WasapiCaptureRecording
         LameMP3FileWriter? encoder = null;
         string? failure = null;
         var openedStage = false;
+        var interrupted = false;
         try
         {
             RefreshDevices(initial: true);
@@ -103,6 +119,7 @@ internal sealed class WasapiCaptureRecording
 
             Volatile.Write(ref _report, MakeReport(TicksAt(_clock.GetTimestamp()), false));
             _started.TrySetResult(true);
+            var lastPoll = _start;
             var lastRefresh = _start;
             var lastMuteCheck = _start;
             var lastReport = _start;
@@ -112,9 +129,15 @@ internal sealed class WasapiCaptureRecording
             while (Volatile.Read(ref _stop) == long.MaxValue)
             {
                 var now = _clock.GetTimestamp();
+                if (_clock.GetElapsedTime(lastPoll, now) > MaximumWriterGap)
+                {
+                    interrupted = true;
+                    break;
+                }
+                lastPoll = now;
                 ApplySwitch();
                 var refreshInterval = bothEndpointsMissingSince.HasValue ? EndpointRetryInterval : DeviceRefreshInterval;
-                if (_clock.GetElapsedTime(lastRefresh, now) >= refreshInterval)
+                if (Interlocked.Exchange(ref _refreshEndpoints, 0) != 0 || _clock.GetElapsedTime(lastRefresh, now) >= refreshInterval)
                 {
                     RefreshDevices();
                     lastRefresh = now;
@@ -126,6 +149,7 @@ internal sealed class WasapiCaptureRecording
                 }
                 ApplyMute(now);
 
+                UpdateHealthInputs(now);
                 var elapsed = TicksAt(now);
                 _timeline.WriteUntil(CaptureTimeline.FrameAt(elapsed - TimeSpan.TicksPerSecond * 3 / 2), Encode);
                 DrainAudio(now);
@@ -147,6 +171,7 @@ internal sealed class WasapiCaptureRecording
                     RecordStop(now);
                     break;
                 }
+                UpdateHealthInputs(now);
                 _timeline.WriteUntil(CaptureTimeline.FrameAt(elapsed - WriteDelay.Ticks), Encode);
                 if (_clock.GetElapsedTime(lastReport, now) >= TimeSpan.FromMilliseconds(250))
                 {
@@ -161,19 +186,33 @@ internal sealed class WasapiCaptureRecording
                 Thread.Sleep(10);
             }
 
-            var drainStarted = System.Diagnostics.Stopwatch.GetTimestamp();
-            do
+            // A suspended writer may wake hours later. Keep the already captured prefix
+            // instead of encoding the suspension as hours of silence, even on a racing stop.
+            var stop = Volatile.Read(ref _stop);
+            if (interrupted || _clock.GetElapsedTime(lastPoll, stop) > MaximumWriterGap)
             {
-                var now = _clock.GetTimestamp();
-                ApplyMute(now);
-                DrainAudio(now);
-                if (!HasAudioSources) break;
-                Thread.Sleep(10);
-            } while (System.Diagnostics.Stopwatch.GetElapsedTime(drainStarted) < DrainTime);
+                interrupted = true;
+                stop = lastPoll;
+                failure = "录音处理已中断超过一分钟，已暂存中断前的录音。请在录音面板恢复。";
+                AddEvent(TimeSpan.FromTicks(TicksAt(stop)), failure);
+            }
+            else
+            {
+                var drainStarted = System.Diagnostics.Stopwatch.GetTimestamp();
+                do
+                {
+                    var now = _clock.GetTimestamp();
+                    ApplyMute(now);
+                    DrainAudio(now);
+                    if (!HasAudioSources) break;
+                    Thread.Sleep(10);
+                } while (System.Diagnostics.Stopwatch.GetElapsedTime(drainStarted) < DrainTime);
+            }
             StopEndpoint(_microphone);
             StopEndpoint(_computer);
-            DrainAudio(_clock.GetTimestamp());
-            _timeline.WriteUntil(Math.Max(1, CaptureTimeline.FrameAt(TicksAt(Volatile.Read(ref _stop)))), Encode);
+            if (!interrupted) DrainAudio(_clock.GetTimestamp());
+            UpdateHealthInputs(stop);
+            _timeline.WriteUntil(Math.Max(1, CaptureTimeline.FrameAt(TicksAt(stop))), Encode);
         }
         catch (Exception ex)
         {
@@ -207,10 +246,11 @@ internal sealed class WasapiCaptureRecording
                 _switch = null;
             }
             var ticks = (long)((double)_timeline.FramesWritten / CaptureTimeline.SampleRate * TimeSpan.TicksPerSecond);
+            _health.Finish(_timeline.FramesWritten);
             Volatile.Write(ref _report, MakeReport(ticks, true));
             _started.TrySetResult(false);
         }
-        return new(Report, failure, openedStage);
+        return new(Report, failure, openedStage, interrupted);
     }
 
     internal static LameMP3FileWriter OpenEncoder(Stream output)
@@ -222,6 +262,17 @@ internal sealed class WasapiCaptureRecording
                 BitRate = 192, OutputSampleRate = CaptureTimeline.SampleRate,
                 Mode = MPEGMode.Stereo, ForceMS = false, WriteVBRTag = false
             });
+    }
+
+    private void UpdateHealthInputs(long timestamp)
+    {
+        _health.Muted = _microphoneMuteReason is not null;
+        _health.MicrophoneAvailable = _microphone is not null;
+        _health.OutputAvailable = _computer is not null;
+        var requested = Volatile.Read(ref _requestedOutput);
+        _health.MeetingOutput = !string.IsNullOrEmpty(requested);
+        _health.WrongOutput = _health.MeetingOutput && _computer is not null && _computer.Endpoint.Id != requested;
+        _timeline.ObserveOutputRoute(CaptureTimeline.FrameAt(TicksAt(timestamp)));
     }
 
     private bool HasAudioSources => _microphone is not null || _computer is not null;
@@ -253,7 +304,7 @@ internal sealed class WasapiCaptureRecording
     {
         var preferred = string.IsNullOrEmpty(preferredId) ? null : preferredId;
         var desired = preferred ?? FindDefault(channel);
-        if (desired is not null && current?.Endpoint.Id == desired) return (null, true);
+        if (current is not null && (desired is null || current.Endpoint.Id == desired)) return (null, true);
         var replacement = TryOpen(channel, desired);
         if (replacement is not null) return (replacement, true);
         if (preferred is null || current is not null) return (null, false);
@@ -309,11 +360,14 @@ internal sealed class WasapiCaptureRecording
         try
         {
             endpoint = _endpoints.Start(channel, id);
-            return new(endpoint, new(endpoint.Format));
+            var replacement = new EndpointBranch(endpoint, new(endpoint.Format));
+            _reportedOpenFailures.Remove(channel);
+            return replacement;
         }
         catch (Exception ex)
         {
-            AppLog.Write("Capture", $"无法打开录音端点（{channel}）：{ex}");
+            // Repeated hotplug retries on a disconnected endpoint are one incident.
+            if (_reportedOpenFailures.Add(channel)) AppLog.Write("Capture", $"无法打开录音端点（{channel}）：{ex}");
             try { endpoint?.Dispose(); }
             catch (Exception) { }
             return null;
@@ -403,10 +457,13 @@ internal sealed class WasapiCaptureRecording
 
     private long TicksAt(long timestamp) => _clock.GetElapsedTime(_start, timestamp).Ticks;
 
-    private void AddEvent(string description)
+    private void AddEvent(string description) => AddEvent(TimeSpan.FromTicks(TicksAt(_clock.GetTimestamp())), description);
+
+    private void AddEvent(TimeSpan at, string description)
     {
-        if (_events.Count == 255) _events.Add(new(TimeSpan.FromTicks(TicksAt(_clock.GetTimestamp())), "后续变更已省略"));
-        else if (_events.Count < 255) _events.Add(new(TimeSpan.FromTicks(TicksAt(_clock.GetTimestamp())), description));
+        if (_events.Count > 255) return;
+        _events.Add(new(at, _events.Count == 255 ? "后续变更已省略" : description));
+        _eventSnapshot = null;
     }
 
     private CaptureReport MakeReport(long ticks, bool ended)
@@ -416,7 +473,9 @@ internal sealed class WasapiCaptureRecording
             _entry.Automatic, ended ? _lastMicrophoneName : _microphone?.Endpoint.Name,
             ended ? _lastOutputName : _computer?.Endpoint.Name, _microphoneMuteReason, Volatile.Read(ref _meetingMute).Fresh(_clock).Message,
             _timeline.MicrophoneFrames, _timeline.ComputerFrames, _timeline.FramesWritten - _timeline.MicrophoneFrames,
-            _timeline.FramesWritten - _timeline.ComputerFrames, _timeline.FramesWritten, Array.AsReadOnly(_events.ToArray()));
+            _timeline.FramesWritten - _timeline.ComputerFrames, _timeline.FramesWritten,
+            _eventSnapshot ??= Array.AsReadOnly(_events.OrderBy(item => item.At).ToArray()))
+        { HealthWarning = ended ? null : _health.Warning };
     }
 
     private sealed record EndpointBranch(ICaptureEndpoint Endpoint, CapturePacketConverter Converter);

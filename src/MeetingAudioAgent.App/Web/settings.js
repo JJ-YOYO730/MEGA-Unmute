@@ -59,12 +59,25 @@
       advanced(text('Workspace', '工作空间（可留空）') +
         pair(text('Concurrency', '转写在途请求（1–16）'), text('TimeoutSeconds', '请求超时（秒）')) +
         text('RateRetries', '限流重试（0–3）'))],
-    ['minutes', '纪要', service('文字服务', 'test', text('TextApiBaseUrl', '服务地址（HTTPS）', 'spellcheck="false" title="更改服务地址后需重新填写密钥。"') +
+    ['minutes', '纪要', service('文字服务', 'test',
+      '<div id="textPausePanel" hidden><p id="textPauseStatus" role="status"></p>' +
+      button('resume-text', '恢复文字请求') + '</div>' +
+      text('TextApiBaseUrl', '服务地址（HTTPS）', 'spellcheck="false" title="更改服务地址后需重新填写密钥。"') +
       model('TextApiModel', '模型名称', 'list-text-models') +
+      '<div class="settings-field"><label for="TextBackupModel">备用模型（可选，同一服务）</label>' +
+      '<div class="model-entry"><input id="TextBackupModel" autocomplete="off" spellcheck="false" aria-describedby="backupHint">' +
+      button('use-backup', '使用备用模型') + '</div>' +
+      '<p class="muted" id="backupHint">手动交换主、备用模型，保存后用于新任务。不会自动重发。</p></div>' +
       text('TextApiKey', 'API 密钥', 'type="password"') +
       buttons(button('clear-text-key', '清除纪要密钥', 'text')) +
       toggle('AutoGenerateMinutes', '自动为新录音整理和归档纪要', false, '只处理新完成的转写。任务分类无法在本地修正时，自动重试一次，可能额外计费。额度用尽后可在全部录音中选择重试失败纪要。')) +
-      card('用量明细', buttons(button('text-usage', '每次文字请求的 Token 用量…'))) +
+      card('纪要整理',
+        toggle('EnableLongMeetingSplit', '超出容量时允许分段整理') +
+        '<p class="muted">最多分 6 段，另做 1 次合并，可能额外计费。普通会议仍整场生成。</p>' +
+        '<div class="settings-field"><label for="MinutesGlossary">纪要术语表（可选）</label>' +
+        '<textarea id="MinutesGlossary" aria-describedby="glossaryHint" spellcheck="false" rows="4" placeholder="ECU=电控单元,电子控制单元&#10;[6102] PAB=派诶比,帕比&#10;FTTI"></textarea>' +
+        '<p class="muted" id="glossaryHint">每行一条，最多 60 行。等号后填写别名。用 [项目名] 限定时，需同场匹配项目和术语。仅将匹配的词条提示给文字服务，保留原始转写。</p></div>') +
+      card('用量明细', buttons(button('text-usage', '按会议、日期查看用量和费用…'))) +
       advanced(pair(text('TextConcurrency', '文字整理初始并发（1–16）', 'title="初始并发默认 8 路。设置 8 路或以上时，程序按耗时和限流情况调整。"'), text('MeetingsTimeZone', '会议时区')) +
         pair(text('TextTimeout', '请求超时（秒）'), text('TextRetries', '限流重试（0–5）')) +
         pair(text('TextInputLimit', '单次输入字符上限'), text('TextOutputLimit', '输出 Token 上限')) +
@@ -89,13 +102,16 @@
       '<div class="settings-about"><img src="AppIconAbout.png" alt="">' + status('version') + '</div>' +
       '<div class="service-head"><h3>本机数据目录</h3>' + button('open-data', '打开文件夹') + '</div><p id="dataDirectory" class="selectable"></p>' +
       buttons(button('licenses', '第三方许可', 'text')) +
-      '<details><summary>更新日志</summary><p>本次更新改进了自动运行状态、会议归档、服务切换和声纹模拟学习。自动归档保留转写 Markdown 和完整纪要 HTML。</p></details>') +
+      '<details><summary>更新日志</summary><p>新增双路录音状态、发言人核对、项目术语和长会分段。按 Ctrl+K 在本机搜索原话。可在下方高级选项检查或备份资料库。</p></details>') +
       advanced(tools(text('FfmpegPath', '自定义音频组件位置（可留空）'), 'ffmpeg-file', '导入…') +
         buttons(button('install', '下载备用组件（联网）'), button('cancel-install', '取消下载')) +
         buttons(button('ffmpeg-source', '来源', 'text'), button('ffmpeg-build', '构建来源', 'text'), button('ffmpeg-license', '许可', 'text')) +
         tools(text('ModelPath', '人物模型位置（可留空）', 'title="导入模型须通过版本校验。"'), 'model-file', '导入…') +
         pair(text('MatchThreshold', '匹配相似度阈值'), text('MatchMargin', '与第二名的分差')) +
         '<p class="muted">会议自动认人的相似度下限为 0.65，只有一位参考人物时再提高 0.08（最高 1）。自动学习下限为 0.73。两者都要求分差至少 0.10，并采用你设置的更严格条件。</p>' +
+        '<h3>本机资料库</h3><p class="muted">备份含会议原文和人物资料，请妥善保管。录音、声纹音频、设置和密钥需另行保存。还原只生成独立副本。</p>' +
+        buttons(button('database-check', '检查资料库'), button('database-backup', '备份资料库'),
+          button('database-restore', '还原为副本…'), button('database-open', '打开备份目录')) + status('databaseStatus') +
         '<h3>问题反馈</h3>' +
         buttons(button('export-issue-log', '导出问题日志…', 'plain', '诊断包包含版本、系统信息、处理状态和错误记录。')) + status('issueExportStatus'), '高级选项')]
   ];
@@ -128,6 +144,7 @@
   const pending = new Map();
   let flags = {};
   let editRevision = 0;
+  let textServiceAddress;
   let actionActive = false;
   let testingAction = null;
   let activeGroup = 'recording';
@@ -181,7 +198,8 @@
       const options = loading ? null : view?.options;
       if (picker.shownOptions !== options) {
         select.replaceChildren(new Option('请选择模型', ''));
-        for (const name of options || []) select.add(new Option(name, name));
+        for (const [index, name] of (options || []).entries())
+          select.add(new Option(view?.labels?.[index] || name, name));
         picker.shownOptions = options;
       }
       const draft = document.getElementById(picker.field).value;
@@ -209,14 +227,20 @@
       if (action === 'cancel-install') item.disabled = !flags.cancelInstall;
       else if (action.endsWith('-usage') || action === 'open-data') item.disabled = actionActive;
       else if (action === 'licenses') item.disabled = actionActive || !flags.licenses;
+      else if (action.startsWith('database-')) item.disabled = actionActive || !flags.databaseActions;
       else if (action === 'export-issue-log') item.disabled = actionActive || !flags.exportIssueLog;
       else if (action === 'test-speech') item.disabled = actionActive || !flags.editable || !flags.testSpeech;
       else if (action === 'install') item.disabled = actionActive || !flags.editable || !flags.install;
       else if (action === 'test') item.disabled = actionActive || !flags.editable || !flags.test;
+      else if (action === 'use-backup') item.disabled = actionActive || !flags.editable || !flags.canUseBackup || !$('#TextBackupModel').value.trim();
+      else if (action === 'resume-text') item.disabled = actionActive || !flags.editable || !flags.textPauseReason;
       else if (action === 'clear-memories') item.disabled = actionActive || !flags.companionEditable;
       else item.disabled = actionActive || !flags.editable;
     });
     $$('[data-remove-folder]').forEach(item => { item.disabled = actionActive || !flags.editable; });
+    $('#textPausePanel').hidden = !flags.textPauseReason;
+    $('#textPauseStatus').textContent = flags.textPauseReason
+      ? flags.textPauseReason + '。恢复后可发起新请求，失败项需手动重试。' : '';
     $('#folderGroup').setAttribute('aria-invalid', String(flags.invalid === 'InputDirectories'));
     for (const [id, action, hint] of connectionServices) {
       const button = $(`[data-action="${action}"]`);
@@ -235,8 +259,15 @@
 
   function applyState(state) {
     if (!state) return;
+    // A queued full form from the previous provider can arrive before or after
+    // the URL acknowledgement. It must not restore the old backup or its button.
+    if (state.flags?.textModels?.revision < modelPickers.get('list-text-models').view?.revision) {
+      // Also restore controls if the stale form was the result of a completed action.
+      updateFlags(flags);
+      return;
+    }
     for (const field of fields) {
-      if (pending.has(field.id)) continue;
+      if (pending.has(field.id) || (field.id === 'TextBackupModel' && pending.has('TextApiBaseUrl'))) continue;
       const value = state.fields[field.id];
       if (field.type === 'checkbox') field.checked = value === true;
       else if (field.type === 'password') { if (!value) field.value = ''; }
@@ -249,9 +280,12 @@
       field.title = state[key]?.startsWith('已保存') ? `${state[key]}。留空保留已保存的密钥。` : state[key] ?? '';
       field.setAttribute('aria-description', field.title);
     }
+    textServiceAddress = $('#TextApiBaseUrl').value;
     const componentDetails = $('#group-about > details > summary');
     componentDetails.title = state.componentStatus ?? '';
     componentDetails.setAttribute('aria-description', componentDetails.title);
+    $('#databaseStatus').textContent = state.databaseStatus ?? '';
+    $('#databaseStatus').dataset.tone = state.databaseFailed ? 'error' : '';
     $('#issueExportStatus').textContent = state.issueExportStatus ?? '';
     $('#issueExportStatus').dataset.tone = state.issueExportTone ?? '';
     const paths = $('#InputDirectories').value;
@@ -264,8 +298,14 @@
 
   function edit(field) {
     if (field.disabled) return;
-    const revision = ++editRevision;
     const value = field.type === 'checkbox' ? field.checked : field.tagName === 'SELECT' ? Number(field.value) : field.value;
+    if (field.id === 'TextApiBaseUrl') {
+      if (value === textServiceAddress) return;
+      textServiceAddress = value;
+      $('#TextBackupModel').value = '';
+      $('[data-action=use-backup]').disabled = true;
+    }
+    const revision = ++editRevision;
     const request = bridge.call('edit', { name: field.id, value });
     pending.set(field.id, request);
     for (const picker of modelPickers.values()) {
@@ -323,7 +363,7 @@
       await Promise.all(pending.values());
       state = await bridge.call('action', action);
       if (!state) return;
-      if (['save', 'cancel', 'install', 'clear-asr-key'].includes(action) && state.notice)
+      if (['save', 'cancel', 'install', 'clear-asr-key', 'use-backup', 'resume-text'].includes(action) && state.notice)
         toast(state.notice, null, state.flags.invalid ? 'error' : undefined);
     } catch (error) {
       toast(error.message, null, 'error');

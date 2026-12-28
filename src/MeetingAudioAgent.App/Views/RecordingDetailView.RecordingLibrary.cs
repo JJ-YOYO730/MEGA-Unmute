@@ -10,6 +10,7 @@ public partial class RecordingDetailView
         StopPlayback();
         _navigationRevision++;
         _document = null;
+        ForgetWebRecording(document);
         _lastSelections.Remove(document.Recording.Id);
         _readingOffsets.Remove(document.Recording.Id);
         foreach (var line in document.AllUtterances.Concat(document.Utterances))
